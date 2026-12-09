@@ -222,6 +222,8 @@ interface DrawnProfile {
   sell: Float64Array;
   max: number;
   maxDelta: number;
+  total: number;
+  delta: number;
   poc: number;
   val: number;
   vah: number;
@@ -269,7 +271,7 @@ export class VolumeProfileLayer implements Layer, FlowReadout, AskSource {
   private footprints: FootprintStore | null = null;
   private host: LayerHost | null = null;
   private visibleSpan: { from: number; to: number | null } | null = null;
-  private readonly merged = new WeakMap<SessionProfileData, { key: string; p: DrawnProfile }>();
+  private readonly merged = new WeakMap<SessionProfileData, { key: string; volume: Float64Array; p: DrawnProfile }>();
   private developing: { key: string; lines: Map<number, DevelopingLines> } | null = null;
   private readonly measurer = new TextMeasurer();
   private lastRc: RenderContext | null = null;
@@ -353,7 +355,7 @@ export class VolumeProfileLayer implements Layer, FlowReadout, AskSource {
     const ink = this.style.poc.visible ? this.style.poc.color : theme.subtleText;
     const values = [{ text: `POC ${format.grouped(p.poc)}`, color: ink }];
     if (!showsDelta(this.options.show)) return values;
-    const d = deltaOf(p);
+    const d = p.delta;
     const tone = d > 0 ? theme.flow.deltaUp : d < 0 ? theme.flow.deltaDown : theme.subtleText;
     return [...values, { text: `Δ ${signedCount(d)}`, color: tone }];
   }
@@ -460,11 +462,11 @@ export class VolumeProfileLayer implements Layer, FlowReadout, AskSource {
   private mergedProfile(s: SessionProfileData, rowTicks: number): DrawnProfile {
     const size = Math.max(1, Math.ceil(rowTicks / s.rowTicks) * s.rowTicks);
     const share = this.options.valueArea;
-    const key = `${String(size)}|${String(share)}|${String(s.rows)}|${String(totalOf(s.volume))}|${s.levels ? `${String(s.levels.poc)},${String(s.levels.vah)},${String(s.levels.val)}` : ''}`;
+    const key = `${String(size)}|${String(share)}|${String(s.rows)}|${s.levels ? `${String(s.levels.poc)},${String(s.levels.vah)},${String(s.levels.val)}` : ''}`;
     const held = this.merged.get(s);
-    if (held?.key === key) return held.p;
+    if (held?.key === key && held.volume === s.volume) return held.p;
     const p = merge(s, size, share, this.grid);
-    this.merged.set(s, { key, p });
+    this.merged.set(s, { key, volume: s.volume, p });
     return p;
   }
 
@@ -536,8 +538,8 @@ export class VolumeProfileLayer implements Layer, FlowReadout, AskSource {
       poc: fin(p.poc),
       vah: fin(p.vah),
       val: fin(p.val),
-      volume: totalOf(p.volume),
-      delta: deltaOf(p),
+      volume: p.total,
+      delta: p.delta,
       partial,
     });
   }
@@ -955,7 +957,7 @@ export class VolumeProfileLayer implements Layer, FlowReadout, AskSource {
       to: s.to,
       low,
       high,
-      detail: `POC ${fmt(p.poc)}, VAH ${fmt(p.vah)}, VAL ${fmt(p.val)}, volume ${formatCount(totalOf(p.volume))}, delta ${signedCount(deltaOf(p))}`,
+      detail: `POC ${fmt(p.poc)}, VAH ${fmt(p.vah)}, VAL ${fmt(p.val)}, volume ${formatCount(p.total)}, delta ${signedCount(p.delta)}`,
     };
   }
 }
@@ -1040,16 +1042,6 @@ function viewSpan(rc: RenderContext): { from: number; to: number | null } | null
   return { from, to: last === n - 1 ? null : barEnd(store, last, rc.timeframeMs) };
 }
 
-function totalOf(a: Float64Array): number {
-  let t = 0;
-  for (const v of a) t += v;
-  return t;
-}
-
-function deltaOf(p: { buy: Float64Array; sell: Float64Array }): number {
-  return totalOf(p.buy) - totalOf(p.sell);
-}
-
 function merge(s: SessionProfileData, size: number, share: number, grid: TickGrid): DrawnProfile {
   let volume = s.volume;
   let buy = s.buy;
@@ -1072,23 +1064,27 @@ function merge(s: SessionProfileData, size: number, share: number, grid: TickGri
   }
   let max = 0;
   let maxDelta = 0;
+  let total = 0;
+  let delta = 0;
   for (let r = 0; r < rows; r++) {
     max = Math.max(max, volume[r]!);
     maxDelta = Math.max(maxDelta, Math.abs(buy[r]! - sell[r]!));
+    total += volume[r]!;
+    delta += buy[r]! - sell[r]!;
   }
   let poc = Number.NaN;
   let val = Number.NaN;
   let vah = Number.NaN;
   if (s.levels && Math.abs(share - 0.7) < 1e-9) {
     ({ poc, val, vah } = s.levels);
-  } else if (s.rows > 0 && totalOf(s.volume) > 0) {
+  } else if (s.rows > 0 && total > 0) {
     const pi = pointOfControl(s.volume);
     const [a, b] = valueAreaBand(s.volume, pi, share);
     poc = grid.toPrice(s.lowTick + pi * s.rowTicks);
     val = grid.toPrice(s.lowTick + a * s.rowTicks);
     vah = grid.toPrice(s.lowTick + b * s.rowTicks + s.rowTicks - 1);
   }
-  return { rowTicks: size, lowTick, rows, volume, buy, sell, max, maxDelta, poc, val, vah };
+  return { rowTicks: size, lowTick, rows, volume, buy, sell, max, maxDelta, total, delta, poc, val, vah };
 }
 
 class Rects {

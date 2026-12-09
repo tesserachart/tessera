@@ -1,5 +1,5 @@
 import type { Quote } from '@tessera/protocol';
-import { useCallback, useEffect, useEffectEvent, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useEffectEvent, useMemo, useSyncExternalStore } from 'react';
 import { useSight } from '../app/inSight.ts';
 import { animationFrame, type FrameScheduler } from '../app/frame.ts';
 import { Lifetime } from '../app/lifetime.ts';
@@ -152,10 +152,10 @@ export class QuoteStore {
 
 export const quoteStore = new QuoteStore({ keepMs: QUOTES_KEEP_MS });
 
-export function useQuote(instrument: string | null): Quote | undefined {
+function useQuoteSubscribe(instrument: string | null): (cb: () => void) => () => void {
   const sight = useSight();
   useEffect(() => (instrument ? quoteStore.watch(instrument) : undefined), [instrument]);
-  const subscribe = useCallback(
+  return useCallback(
     (cb: () => void) => {
       if (!instrument) return () => undefined;
       const offQuotes = quoteStore.listen(instrument, () => {
@@ -171,7 +171,45 @@ export function useQuote(instrument: string | null): Quote | undefined {
     },
     [instrument, sight],
   );
+}
+
+export function useQuote(instrument: string | null): Quote | undefined {
+  const subscribe = useQuoteSubscribe(instrument);
   const snapshot = useCallback(() => (instrument ? quoteStore.get(instrument) : undefined), [instrument]);
+  return useSyncExternalStore(subscribe, snapshot);
+}
+
+export interface TouchQuote {
+  readonly bid: number | null;
+  readonly ask: number | null;
+  readonly last: number | null;
+  readonly provider: string | null;
+}
+
+export function touchQuote(q: Quote | undefined, withLast: boolean): TouchQuote | undefined {
+  if (!q) return undefined;
+  const bid = q.bid ?? null;
+  const ask = q.ask ?? null;
+  const last = withLast || bid === null || ask === null ? (q.last ?? null) : null;
+  return { bid, ask, last, provider: q.source?.provider ?? null };
+}
+
+function sameTouch(a: TouchQuote | undefined, b: TouchQuote | undefined): boolean {
+  if (a === undefined || b === undefined) return a === b;
+  return a.bid === b.bid && a.ask === b.ask && a.last === b.last && a.provider === b.provider;
+}
+
+export function useTouchQuote(instrument: string | null, withLast = false): TouchQuote | undefined {
+  const subscribe = useQuoteSubscribe(instrument);
+  const snapshot = useMemo(() => {
+    let held: { touch: TouchQuote | undefined } | null = null;
+    return () => {
+      const touch = touchQuote(instrument ? quoteStore.get(instrument) : undefined, withLast);
+      if (held && sameTouch(held.touch, touch)) return held.touch;
+      held = { touch };
+      return touch;
+    };
+  }, [instrument, withLast]);
   return useSyncExternalStore(subscribe, snapshot);
 }
 

@@ -39,10 +39,10 @@ const { values: args } = parseArgs({
 const repo = resolve(import.meta.dirname, '../../..');
 const seconds = Number(args.seconds);
 const settleMs = Number(args.settle) * 1000;
-const scenes = args.scenes.split(',').map((s) => {
+const asked = args.scenes.split(',');
+for (const s of asked)
   if (!(SCENES as readonly string[]).includes(s)) throw new Error(`unknown scene ${s}; scenes: ${SCENES.join(', ')}`);
-  return s as Scene;
-});
+const scenes = SCENES.filter((s) => asked.includes(s));
 if (args.shots) mkdirSync(args.shots, { recursive: true });
 if (args.profile) mkdirSync(args.profile, { recursive: true });
 if (args.trace) mkdirSync(args.trace, { recursive: true });
@@ -69,10 +69,16 @@ interface Measured extends Usage {
 const runtimes = args.runtime?.length
   ? args.runtime.map((path) => resolve(path))
   : [resolveRuntimeBinary(repo, { quiet: true, target: TEST_RUNTIME }).path];
-const sides = (args.ui?.length ? args.ui : [buildUi()]).map((dir, i) => {
+const uis = (args.ui?.length ? args.ui : [buildUi()]).map((dir) => {
   const ui = resolve(dir);
   if (!existsSync(join(ui, 'index.html'))) throw new Error(`no built UI at ${ui}`);
-  return { name: args.ui && args.ui.length > 1 ? basename(ui) : 'ui', ui, runtime: runtimes[i] ?? runtimes[0]! };
+  return ui;
+});
+const sides = Array.from({ length: Math.max(uis.length, runtimes.length) }, (_, i) => {
+  const ui = uis[i] ?? uis[0]!;
+  const runtime = runtimes[i] ?? runtimes[0]!;
+  const name = uis.length > 1 ? basename(ui) : runtimes.length > 1 ? basename(runtime) : 'ui';
+  return { name, ui, runtime };
 });
 const results: Measured[] = [];
 

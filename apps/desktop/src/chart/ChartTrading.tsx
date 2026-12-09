@@ -43,7 +43,7 @@ import { flushSync } from 'react-dom';
 import { ordersElsewhere, useLiveDrafts } from '../app/orders.ts';
 import { useTopicEffect } from '../app/useTopic.ts';
 import { displaySymbol, withPresets } from '../market/instruments.ts';
-import { useQuote } from '../market/quotes.ts';
+import { quoteStore, touchQuote, useQuoteSource, useTouchQuote } from '../market/quotes.ts';
 import { pricesStale, useFeeds } from '../shell/freshness.ts';
 import { useShellData } from '../shell/shellData.ts';
 import {
@@ -293,15 +293,15 @@ export function ChartTrading(props: ChartTradingProps) {
   const exec = useTicketInstrument({ layoutId, tileId, instrument }, accountId);
   const live = useLiveDrafts();
   const drafts = useMemo(() => (live === null ? null : draftsFor(live, accountId)), [live, accountId]);
-  const quote = useQuote(exec.instrument);
-  const chartQuote = useQuote(instrument);
   const feeds = useFeeds();
-  const stale = pricesStale(feeds, (quote ?? chartQuote)?.source?.provider ?? null)?.words ?? null;
   const mode = useBracketMode();
   const version = useGeometry(chart);
   const [fanned, setFanned] = useState<{ id: string; pinned: boolean } | null>(null);
   const [hover, setHover] = useState<string | null>(null);
   const [held, setDrag] = useState<Drag | null>(null);
+  const execSource = useQuoteSource(exec.instrument);
+  const chartSource = useQuoteSource(instrument);
+  const stale = pricesStale(feeds, execSource ?? chartSource)?.words ?? null;
   const playing = accountUpdate?.account.displayName ?? null;
   const setShelf = (r: ActionResult | null) => {
     if (r) noteOnChart({ layoutId, tileId }, r, { account: playing });
@@ -316,6 +316,10 @@ export function ChartTrading(props: ChartTradingProps) {
     }
   });
   const [menu, setMenu] = useState<MenuTarget | null>(null);
+  const placingAny = usePlacement((st) => st.placing !== null);
+  const pricing = held !== null || placingAny || menu !== null;
+  const quote = useTouchQuote(pricing ? exec.instrument : null, true);
+  const chartQuote = useTouchQuote(pricing ? instrument : null, true);
   const pointer = useRef<{ x: number; y: number } | null>(null);
   const hostRef = useRef<HTMLDivElement>(null);
   const tagRefs = useRef(new Map<string, HTMLDivElement>());
@@ -490,7 +494,7 @@ export function ChartTrading(props: ChartTradingProps) {
       math: mathOf(exec.spec ?? null, exec.instrument),
       setup,
       oco: resolveOco(read(tradeSettingsStore), accountId ?? '', root),
-      quote: quote ?? chartQuote,
+      quote: touchQuote(quoteStore.get(exec.instrument), true) ?? touchQuote(quoteStore.get(instrument), true),
       brackets: execBrackets,
       mode,
       tile: { layoutId, tileId },

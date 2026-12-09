@@ -13,7 +13,7 @@ import {
   parseStep,
   toneOf,
 } from '@tessera/ui';
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { memo, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { AccountSwitcher } from '../../accounts/AccountSwitcher.tsx';
 import { copiesTip, groupOn, useCopyGroups } from '../../accounts/copy.ts';
 import { orThrow, switchEdits, useConnectionCall } from '../../accounts/connectionCall.ts';
@@ -131,19 +131,35 @@ function Entry({
   const [draftFold, setDraftFold] = useState<{ waiting: string; open: boolean } | null>(null);
   const bracketOpen = waiting ? draftFold?.waiting === waiting && draftFold.open : setup.bracket === 'open';
   const why = m.runtimeWhy ?? (disabled ? null : inst.unavailable);
+  const { tileId } = chart;
+  const onOpen = useCallback(
+    (open: boolean) => {
+      if (waiting) setDraftFold({ waiting, open });
+      else patchTicket(tileId, { bracket: open ? 'open' : 'closed' });
+    },
+    [waiting, tileId],
+  );
+  const onRulesOpen = useCallback(
+    (open: boolean) => patchTicket(tileId, { rules: open ? 'open' : 'closed' }),
+    [tileId],
+  );
   return (
     <div className="tk-body" aria-disabled={disabled || undefined}>
-      {m.update ? (
-        <DayReadout update={m.update} position={m.position} stale={m.stale}>
-          <CopiesRow accountId={m.update.account.id} />
-        </DayReadout>
-      ) : null}
+      {m.update ? <AccountReadout update={m.update} position={m.position} stale={m.stale} /> : null}
       <section className="tk-sec tk-act" aria-label="Order">
-        <SizeRow m={m} tileId={chart.tileId} disabled={disabled} />
-        <OrderGrid m={m} tileId={chart.tileId} />
+        <SizeRow
+          tileId={tileId}
+          risking={m.risking}
+          risk={setup.risk}
+          qty={setup.qty}
+          stepQty={m.stepQty}
+          stepRisk={m.stepRisk}
+          disabled={disabled}
+        />
+        <OrderGrid m={m} tileId={tileId} />
         <OrderNote why={why} m={m} />
       </section>
-      <BracketSection
+      <ShownBracket
         oco={m.oco}
         onChange={m.setOco}
         plan={m.plan}
@@ -151,19 +167,35 @@ function Entry({
         entry={m.buyAt}
         riskSizing={m.risking}
         open={bracketOpen}
-        onOpen={(open) => {
-          if (waiting) setDraftFold({ waiting, open });
-          else patchTicket(chart.tileId, { bracket: open ? 'open' : 'closed' });
-        }}
+        onOpen={onOpen}
         rulesOpen={setup.rules === 'open'}
-        onRulesOpen={(open) => patchTicket(chart.tileId, { rules: open ? 'open' : 'closed' })}
+        onRulesOpen={onRulesOpen}
         extraErrors={m.shownErrors}
         disabled={disabled}
       />
-      <TicketOrders rows={m.rows} symbol={m.symbol} onCancel={m.cancelRows} merge={m.merge} />
+      <ShownOrders rows={m.rows} symbol={m.symbol} onCancel={m.cancelRows} merge={m.merge} />
     </div>
   );
 }
+
+const ShownBracket = memo(BracketSection);
+const ShownOrders = memo(TicketOrders);
+
+const AccountReadout = memo(function AccountReadout({
+  update,
+  position,
+  stale,
+}: {
+  update: AccountUpdate;
+  position: PositionReadout;
+  stale: ReadoutStale;
+}) {
+  return (
+    <DayReadout update={update} position={position} stale={stale}>
+      <CopiesRow accountId={update.account.id} />
+    </DayReadout>
+  );
+});
 
 export function OrderNote({
   why,
@@ -193,22 +225,37 @@ function whole(text: string): number | null {
   return n === null ? null : Math.floor(n);
 }
 
-function SizeRow({ m, tileId, disabled }: { m: TicketModel; tileId: string; disabled: boolean }) {
-  const { setup } = m;
+const SizeRow = memo(function SizeRow({
+  tileId,
+  risking,
+  risk,
+  qty,
+  stepQty,
+  stepRisk,
+  disabled,
+}: {
+  tileId: string;
+  risking: boolean;
+  risk: number;
+  qty: number;
+  stepQty: (n: number) => void;
+  stepRisk: (n: number) => void;
+  disabled: boolean;
+}) {
   return (
     <div className="tk-size">
-      {m.risking ? (
+      {risking ? (
         <Stepper
           className="tk-amount"
           size="s"
           label="Money at risk"
           prefix="$"
-          value={setup.risk}
+          value={risk}
           min={0.01}
           format={(v) => formatPrice(v, Number.isInteger(v) ? 0 : 2)}
           fit
           onValueChange={(risk) => patchTicket(tileId, { risk })}
-          onStep={m.stepRisk}
+          onStep={stepRisk}
           disabled={disabled}
         />
       ) : (
@@ -217,20 +264,20 @@ function SizeRow({ m, tileId, disabled }: { m: TicketModel; tileId: string; disa
             className="tk-amount"
             size="s"
             label="Contracts"
-            value={setup.qty}
+            value={qty}
             min={1}
             shiftSteps={5}
             inputMode="numeric"
             parse={whole}
             onValueChange={(qty) => patchTicket(tileId, { qty })}
-            onStep={m.stepQty}
+            onStep={stepQty}
             disabled={disabled}
           />
           <Segmented
             className="tk-presets"
             label="Contract presets"
             options={QTY_PRESETS.map((q) => ({ value: q, label: q, disabled }))}
-            value={QTY_PRESETS.find((q) => q === String(setup.qty)) ?? null}
+            value={QTY_PRESETS.find((q) => q === String(qty)) ?? null}
             onChange={(q) => patchTicket(tileId, { qty: Number(q) })}
           />
         </>
@@ -238,7 +285,7 @@ function SizeRow({ m, tileId, disabled }: { m: TicketModel; tileId: string; disa
       <Tooltip content="Size by the money risked at the stop you click">
         <span className="tk-risk">
           <Switch
-            checked={m.risking}
+            checked={risking}
             disabled={disabled}
             onCheckedChange={(on) => patchTicket(tileId, { sizing: on ? 'risk' : 'qty' })}
           >
@@ -248,7 +295,7 @@ function SizeRow({ m, tileId, disabled }: { m: TicketModel; tileId: string; disa
       </Tooltip>
     </div>
   );
-}
+});
 
 export function DayReadout({
   update,

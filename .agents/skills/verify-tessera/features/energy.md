@@ -15,8 +15,8 @@ What the desk costs a laptop's battery: the CPU time and wake-ups per minute of 
 `bun run bench:energy` builds the UI, starts the sim runtime (`TESSERA_TEST_MARKET=busy` for the live scenes) and a Chromium of its own, and prints, per scene, the median CPU milliseconds per minute and wake-ups (voluntary context switches) per minute of the runtime, renderer, GPU, browser and other processes, with the range over the runs. It exits non-zero if the page threw or the market did not move during a live scene.
 
 - `--ui <dir>` measures a built UI; give it twice (`--ui main-dist --ui pr-dist`) to alternate two builds run by run, each run starting with the other one, so neither drift nor going second favours either.
-- `--runtime <path>` measures with a given `tessera-test-runtime`; give one per `--ui` to compare two runtimes. Use a release build for numbers you report: `cargo build --release -p tessera-testkit --bin tessera-test-runtime`.
-- `--runs`, `--seconds`, `--settle` (15 s, for the runtime's start-up work to finish) and `--scenes idle,live,behind,hidden,popout`.
+- `--runtime <path>` measures with a given `tessera-test-runtime`; give it twice to compare two runtimes on one UI, or one per `--ui`. Use a release build for numbers you report: `cargo build --release -p tessera-testkit --bin tessera-test-runtime`.
+- `--runs`, `--seconds`, `--settle` (15 s, for the runtime's start-up work to finish) and `--scenes idle,live,behind,hidden,popout`, which always run in that order, so the pop-out window opens after every scene it would skew.
 - `--shots <dir>` saves each scene's screenshot, `--profile <dir>` a 10 s CPU profile of each page and `--trace <dir>` a 5 s Chromium trace, taken after the measured window so they never count.
 
 The hidden scene opens a background tab in the window, and the behind scene a second window over it, after Playwright has let go of the page: Playwright's focus emulation keeps a page visible.

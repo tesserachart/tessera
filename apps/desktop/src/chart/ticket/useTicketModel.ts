@@ -1,12 +1,12 @@
 import type { Order, Side } from '@tessera/protocol';
 import { formatPrice, formatMoney } from '@tessera/ui';
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { limitLine, limitLockWords } from '../../accounts/limits.ts';
 import type { ContractSpec } from '@tessera/protocol';
 import { useAccountContract } from '../../market/contracts.ts';
 import { familyOf, mirrors, rootFor, siblingOf, type ExecuteAs } from '../../market/families.ts';
 import { displaySymbol, useInstrumentSpec } from '../../market/instruments.ts';
-import { useQuote } from '../../market/quotes.ts';
+import { useTouchQuote } from '../../market/quotes.ts';
 import { pricesDown, pricesStale, streamStale, useFeeds } from '../../shell/freshness.ts';
 import {
   bracketSideErrors,
@@ -157,22 +157,23 @@ export function useBracketMode(): BracketMode {
 export function useTicketModel(chart: TicketChart, trade: TicketTrade, inst: TicketInstrument, disabled = false) {
   const { setup, update, positions, orders } = trade;
   const { spec, instrument, ids, symbol } = inst;
-  const tradedQuote = useQuote(instrument);
-  const chartQuote = useQuote(inst.charted.instrument);
+  const tradedQuote = useTouchQuote(instrument);
+  const chartQuote = useTouchQuote(inst.charted.instrument);
   const quote = tradedQuote ?? chartQuote;
   const feeds = useFeeds();
-  const stale = {
-    position: streamStale(feeds),
-    prices: pricesStale(feeds, quote?.source?.provider ?? null),
-  };
+  const provider = quote?.provider ?? null;
+  const stale = useMemo(
+    () => ({ position: streamStale(feeds), prices: pricesStale(feeds, provider) }),
+    [feeds, provider],
+  );
   const accountId = update?.account.id ?? null;
   const root = instrument ? instrumentRoot(instrument, spec?.root ?? null) : null;
-  const math = mathOf(spec ?? null, instrument);
+  const math = useMemo(() => mathOf(spec ?? null, instrument), [spec, instrument]);
   const dp = math?.decimals ?? 2;
   const { oco, set: setOco } = useOco(accountId, root);
   const risking = setup.sizing === 'risk';
   const qty = risking ? 1 : setup.qty;
-  const market = ocoMarket(math, qty, update);
+  const market = useMemo(() => ocoMarket(math, qty, update), [math, qty, update]);
   const report = (r: ActionResult | null, retry?: () => void) => {
     if (r) noteOnChart(chart, r, { account: update?.account.displayName ?? null, retry });
   };
@@ -194,14 +195,16 @@ export function useTicketModel(chart: TicketChart, trade: TicketTrade, inst: Tic
   const bid = quote?.bid ?? null;
   const ask = quote?.ask ?? null;
   const priced = last !== null || bid !== null || ask !== null;
-  const plan = market ? planOco(oco, market) : null;
+  const plan = useMemo(() => (market ? planOco(oco, market) : null), [oco, market]);
   const buyAt = marketReference('buy', quote);
   const sideErrors = (side: Side) => {
     if (!market) return [];
     const at = marketReference(side, quote);
     return bracketSideErrors(side, at, ocoBracket(side, at, oco, market), dp);
   };
-  const shownErrors = [...new Set([...sideErrors('buy'), ...sideErrors('sell')])];
+  const errorsNow = [...new Set([...sideErrors('buy'), ...sideErrors('sell')])];
+  const errorsKey = errorsNow.join('\n');
+  const shownErrors = useMemo(() => (errorsKey ? errorsKey.split('\n') : []), [errorsKey]);
   const lockedLine = limitLockWords(update);
   const planBlocks = plan !== null && oco.on && !planOk(plan);
   const blocked =
@@ -323,7 +326,7 @@ export function useTicketModel(chart: TicketChart, trade: TicketTrade, inst: Tic
   };
 
   const marketWaits = (side: Side, o: GridOrder): boolean =>
-    o === 'market' && pricesDown(feeds, quote?.source?.provider ?? null) && opensContracts(side, qty, position.qty);
+    o === 'market' && pricesDown(feeds, quote?.provider ?? null) && opensContracts(side, qty, position.qty);
 
   const off = (side: Side, o: GridOrder): boolean => {
     if (blocked || marketWaits(side, o)) return true;
@@ -422,26 +425,42 @@ export function useTicketModel(chart: TicketChart, trade: TicketTrade, inst: Tic
       },
     );
   };
-  const cancelRows = (list: readonly Order[]) => void cancelOrders(list).then((r) => r.tone === 'err' && report(r));
-  const toMerge = disabled ? null : mergeOffer(brackets, mode);
+  const accountName = update?.account.displayName ?? null;
+  const cancelRows = useCallback(
+    (list: readonly Order[]) =>
+      void cancelOrders(list).then((r) => r.tone === 'err' && noteOnChart(chart, r, { account: accountName })),
+    [chart, accountName],
+  );
+  const toMerge = useMemo(() => (disabled ? null : mergeOffer(brackets, mode)), [disabled, brackets, mode]);
   const [merging, setMerging] = useState(false);
-  const merge = toMerge
-    ? {
-        pairs: protectionPairs(toMerge).length,
-        busy: merging,
-        onMerge: () => {
-          if (!accountId || merging) return;
-          setMerging(true);
-          void mergeBrackets(accountId, toMerge.instrument, symbol).then((r) => {
-            setMerging(false);
-            report(r);
-          });
-        },
-      }
-    : null;
+  const merge = useMemo(
+    () =>
+      toMerge
+        ? {
+            pairs: protectionPairs(toMerge).length,
+            busy: merging,
+            onMerge: () => {
+              if (!accountId || merging) return;
+              setMerging(true);
+              void mergeBrackets(accountId, toMerge.instrument, symbol).then((r) => {
+                setMerging(false);
+                noteOnChart(chart, r, { account: accountName });
+              });
+            },
+          }
+        : null,
+    [toMerge, merging, accountId, symbol, chart, accountName],
+  );
 
-  const stepQty = (n: number) => patchTicket(chart.tileId, { qty: Math.max(1, setup.qty + n) });
-  const stepRisk = (n: number) => patchTicket(chart.tileId, { risk: Math.max(5, setup.risk + n * 25) });
+  const { tileId: ticketTile } = chart;
+  const stepQty = useCallback(
+    (n: number) => patchTicket(ticketTile, { qty: Math.max(1, setup.qty + n) }),
+    [ticketTile, setup.qty],
+  );
+  const stepRisk = useCallback(
+    (n: number) => patchTicket(ticketTile, { risk: Math.max(5, setup.risk + n * 25) }),
+    [ticketTile, setup.risk],
+  );
 
   return {
     setup,
