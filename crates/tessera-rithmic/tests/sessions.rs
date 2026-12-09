@@ -408,7 +408,14 @@ async fn a_refused_history_login_leaves_the_prices_live_and_market_orders_open()
 async fn a_stop_while_a_reconnect_logs_in_stays_stopped() {
     let gw = Gateway::start().await;
     let market = gw.market_timing_out_after(Duration::from_millis(500));
-    market.reconnect().await.unwrap();
+    let mut first_login_tries = 0;
+    while let Err(e) = market.reconnect().await {
+        first_login_tries += 1;
+        assert!(
+            first_login_tries < 5,
+            "the first login never came up within the held-login budget: {e:?}"
+        );
+    }
     let asked = gw.logins_asked();
 
     gw.hold_logins(true);

@@ -220,12 +220,13 @@ describe('the workflows', () => {
     expect(changed).toMatch(/^\s+printf '.*e2e=%s\\n' .*"\$e2e" >> "\$GITHUB_OUTPUT"$/m);
   });
 
-  it('start one metered sandbox per push, and only that one', () => {
-    const today = runners({ vars: {}, event: 'push' });
-    const metered = Object.entries(today).filter(([, label]) => label === 'boat' || label === 'boat-large');
-    expect(metered).toEqual([['ci.yml check', 'boat-large']]);
-    const ci = Object.entries(today).filter(([at]) => at.startsWith('ci.yml '));
-    expect(ci.filter(([, label]) => Array.isArray(label) && label.includes('boat'))).toEqual([]);
+  it('start no metered sandbox: every Linux job runs on our own runners', () => {
+    for (const event of ['push', 'pull_request'] as const) {
+      const metered = Object.entries(runners({ vars: {}, event })).filter(
+        ([, label]) => label === 'boat' || label === 'boat-large' || (Array.isArray(label) && label.includes('boat')),
+      );
+      expect(metered, event).toEqual([]);
+    }
   });
 
   it('run every job on our own runners until the HOSTED_RUNNERS variable is true', () => {
@@ -236,17 +237,17 @@ describe('the workflows', () => {
       'build.yml build mac': 'macos-15',
       'build.yml build windows': 'tessera-win',
       'build.yml publish': 'tessera-vm',
-      'ci.yml check': 'boat-large',
+      'ci.yml check': 'tessera-vm',
       'ci.yml windows': 'tessera-win',
       'cloud.yml deploy': 'tessera-vm',
       'keychain.yml macos': 'macos-15',
       'main-build.yml plan': 'tessera-vm',
-      'perf.yml perf': ['self-hosted', 'boat'],
+      'perf.yml perf': 'tessera-vm',
       'release.yml plan': 'tessera-vm',
       'rerun.yml rerun': 'ubuntu-latest',
       'site.yml deploy': 'tessera-vm',
     });
-    expect(runners({ vars: {}, event: 'pull_request' })['ci.yml check']).toBe('boat-large');
+    expect(runners({ vars: {}, event: 'pull_request' })['ci.yml check']).toBe('tessera-vm');
   });
 
   it('run every job on GitHub-hosted runners once the HOSTED_RUNNERS variable is true', () => {
