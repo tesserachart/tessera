@@ -1,5 +1,7 @@
 import { execFile } from 'node:child_process';
 import { readdirSync, readFileSync } from 'node:fs';
+import { mkdtemp } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { describe, expect, it } from 'vitest';
@@ -248,6 +250,38 @@ describe('the workflows', () => {
       'site.yml deploy': 'tessera-vm',
     });
     expect(runners({ vars: {}, event: 'pull_request' })['ci.yml check']).toBe('tessera-vm');
+  });
+
+  it('give each of our runners its own sccache server and cargo home, so one job ending never breaks another’s builds', async () => {
+    const rust = steps(action('rust'));
+    const at = (name: string) => rust.findIndex((step) => step.includes(`- name: ${name}`));
+    const script = (step: string) => {
+      const block = /run: \|\n((?: {8}.*(?:\n|$))+)/.exec(step);
+      return block ? block[1]!.replace(/^ {8}/gm, '') : /run: (.+)$/m.exec(step)![1]!;
+    };
+    const sccache = at("An sccache server of this runner's own");
+    const cargoHome = at("A cargo home of this runner's own");
+    expect(sccache, 'before anything builds').toBe(rust.findIndex((step) => step.trimStart().startsWith('- ')));
+    expect(cargoHome, 'before rust-cache restores or cleans it').toBeLessThan(
+      rust.findIndex((step) => step.includes('Swatinem/rust-cache')),
+    );
+    const home = await mkdtemp(join(tmpdir(), 'runner-home-'));
+    const set = async (step: number, runner: string) => {
+      const env = join(await mkdtemp(join(tmpdir(), 'runner-env-')), 'env');
+      await execFileAsync('bash', ['-c', script(rust[step]!)], {
+        env: { ...process.env, HOME: home, RUNNER_NAME: runner, GITHUB_ENV: env },
+      });
+      return readFileSync(env, 'utf8').trim();
+    };
+    const runnerNames = ['tessera-vm', 'tessera-vm-2'];
+    const ports = await Promise.all(runnerNames.map((runner) => set(sccache, runner)));
+    expect(new Set(ports).size).toBe(2);
+    expect(ports).not.toContain('SCCACHE_SERVER_PORT=4226');
+    expect(await set(sccache, 'tessera-vm')).toBe(ports[0]);
+    const homes = await Promise.all(runnerNames.map((runner) => set(cargoHome, runner)));
+    expect(new Set(homes).size).toBe(2);
+    expect(homes).not.toContain(`CARGO_HOME=${home}/.cargo`);
+    for (const line of homes) expect(line.startsWith(`CARGO_HOME=${home}/`), line).toBe(true);
   });
 
   it('run every job on GitHub-hosted runners once the HOSTED_RUNNERS variable is true', () => {

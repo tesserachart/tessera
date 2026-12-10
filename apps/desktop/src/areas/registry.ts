@@ -117,13 +117,19 @@ export function areaDef(id: AreaId): AreaDef {
   return AREAS.find((a) => a.id === id) ?? AREAS[0]!;
 }
 
+const PRELOADS: readonly (() => Promise<unknown>)[] = [
+  () => import('./markets/MarketsPage.tsx'),
+  () => import('./agents/AgentsPage.tsx'),
+  () => import('./indicators/IndicatorsPage.tsx'),
+  () => import('./research/ResearchPage.tsx'),
+  () => import('./journal/JournalPage.tsx'),
+  () => import('./copy/CopyPage.tsx'),
+  () => import('./settings/SettingsPage.tsx'),
+  () => import('./profile/ProfilePage.tsx'),
+];
+
+const openingTheAreaLoadsItAgain = () => undefined;
+
 export function preloadAreas(): void {
-  void import('./markets/MarketsPage.tsx');
-  void import('./agents/AgentsPage.tsx');
-  void import('./indicators/IndicatorsPage.tsx');
-  void import('./research/ResearchPage.tsx');
-  void import('./journal/JournalPage.tsx');
-  void import('./copy/CopyPage.tsx');
-  void import('./settings/SettingsPage.tsx');
-  void import('./profile/ProfilePage.tsx');
+  for (const preload of PRELOADS) preload().catch(openingTheAreaLoadsItAgain);
 }

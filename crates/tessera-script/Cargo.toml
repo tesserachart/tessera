@@ -12,6 +12,7 @@ tessera-core.workspace = true
 tessera-protocol.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true
+cpu-time = "1.0.0"
 rquickjs = { version = "0.14.0", features = ["array-buffer"] }
 schemars.workspace = true
 serde.workspace = true

@@ -1,5 +1,5 @@
 name: Rust
-description: Updates Rust's stable toolchain (installing rustup on a runner without one on its PATH) and gives cargo warm target directories, the Windows runner's kept one or the dependencies' builds from rust-cache in both workspaces (docs/dev.md §8)
+description: Gives the runner an sccache server of its own, updates Rust's stable toolchain (installing rustup on a runner without one on its PATH) and gives cargo warm target directories, the Windows runner's kept one or the dependencies' builds from rust-cache in both workspaces (docs/dev.md §8)
 
 inputs:
   cache-key:
@@ -12,6 +12,10 @@ inputs:
 runs:
   using: composite
   steps:
+    - name: An sccache server of this runner's own
+      shell: bash
+      run: echo "SCCACHE_SERVER_PORT=$((20000 + $(printf '%s' "$RUNNER_NAME" | cksum | cut -d' ' -f1) % 10000))" >> "$GITHUB_ENV"
+
     - name: Rust toolchain
       shell: bash
       run: |
@@ -25,6 +29,15 @@ runs:
         fi
         rustup update --no-self-update stable
         rustup show active-toolchain
+
+    - name: A cargo home of this runner's own
+      if: runner.os != 'Windows'
+      shell: bash
+      run: |
+        home="$HOME/.cargo-$(printf '%s' "$RUNNER_NAME" | tr -c 'A-Za-z0-9_-' '_')"
+        mkdir -p "$home"
+        if [ -f "$HOME/.cargo/config.toml" ]; then ln -sf "$HOME/.cargo/config.toml" "$home/config.toml"; fi
+        echo "CARGO_HOME=$home" >> "$GITHUB_ENV"
 
     - name: Cargo target directory
       if: runner.os == 'Windows'

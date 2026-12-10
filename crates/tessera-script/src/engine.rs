@@ -1,6 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rquickjs::context::intrinsic;
 use rquickjs::{
@@ -191,6 +191,10 @@ pub(crate) struct Loaded<'js> {
     pub module: Module<'js, rquickjs::module::Evaluated>,
 }
 
+fn thread_cpu_time() -> Duration {
+    cpu_time::ThreadTime::now().as_duration()
+}
+
 pub(crate) fn run<T>(
     source: &str,
     limits: Limits,
@@ -201,11 +205,15 @@ pub(crate) fn run<T>(
     rt.set_memory_limit(limits.memory);
     rt.set_max_stack_size(STACK);
     let fired = Rc::new(Cell::new(false));
-    let deadline = Instant::now() + limits.time;
+    let script_started: Rc<Cell<Option<Duration>>> = Rc::new(Cell::new(None));
     {
         let fired = Rc::clone(&fired);
+        let script_started = Rc::clone(&script_started);
         rt.set_interrupt_handler(Some(Box::new(move || {
-            if fired.get() || Instant::now() >= deadline {
+            let over = script_started
+                .get()
+                .is_some_and(|at| thread_cpu_time().saturating_sub(at) >= limits.time);
+            if fired.get() || over {
                 fired.set(true);
                 true
             } else {
@@ -227,7 +235,10 @@ pub(crate) fn run<T>(
     .map_err(|e| ScriptError::internal(e.to_string()))?;
     let logs = Rc::new(RefCell::new(Logs::default()));
     let out = ctx.with(|ctx| {
-        let result = load(&ctx, source, &host, &logs).and_then(|loaded| f(&ctx, loaded));
+        let result = load(&ctx, source, &host, &logs, || {
+            script_started.set(Some(thread_cpu_time()))
+        })
+        .and_then(|loaded| f(&ctx, loaded));
         result
             .catch(&ctx)
             .map_err(|e| caught(e, source, &fired, limits))
@@ -244,6 +255,7 @@ fn load<'js>(
     source: &str,
     host: &Host,
     logs: &Rc<RefCell<Logs>>,
+    start_the_scripts_clock: impl FnOnce(),
 ) -> rquickjs::Result<Loaded<'js>> {
     let g = ctx.globals();
     {
@@ -285,6 +297,7 @@ fn load<'js>(
     opts.filename = Some("tessera.js".into());
     ctx.eval_with_options::<(), _>(PRELUDE, opts)?;
     let runner: Object<'js> = g.get("__tessera")?;
+    start_the_scripts_clock();
     let (module, done) = Module::declare(ctx.clone(), FILENAME, source)?.eval()?;
     done.finish::<()>()?;
     Ok(Loaded { runner, module })
@@ -406,4 +419,50 @@ fn frames(stack: &str, source: &str) -> Vec<(u32, Option<u32>, String)> {
         out.push((line, column, function.to_owned()));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn time_the_machine_spends_elsewhere_does_not_count_against_the_script() {
+        let limits = Limits {
+            time: Duration::from_millis(200),
+            ..Limits::INDICATOR
+        };
+        let source =
+            "export function spin(n) { let s = 0; for (let i = 0; i < n; i++) s += i; return s; }";
+        let (sum, _) = run(source, limits, Host::default(), |_, loaded| {
+            std::thread::sleep(limits.time * 2);
+            let spin: Function<'_> = loaded.module.get("spin")?;
+            spin.call::<_, f64>((100_000,))
+        })
+        .unwrap();
+        assert_eq!(sum, 4_999_950_000.0);
+    }
+
+    #[test]
+    fn the_engine_loading_itself_does_not_count_against_the_script() {
+        let limits = Limits {
+            time: Duration::from_millis(1),
+            ..Limits::INDICATOR
+        };
+        let source = "export function forever() {\n  while (true) {}\n}";
+        let error = run(source, limits, Host::default(), |_, loaded| {
+            let forever: Function<'_> = loaded.module.get("forever")?;
+            forever.call::<_, ()>(())
+        })
+        .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ScriptError::Timeout {
+                    line: Some(1 | 2),
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+    }
 }

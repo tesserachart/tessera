@@ -8,6 +8,7 @@ shift 2
   for a in "$@"; do printf '%s\n' "$a"; done
   echo "CLAUDE_CONFIG_DIR=${CLAUDE_CONFIG_DIR:-}"
   env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/ENV \1/p' | sort
+  echo "-- logged"
 } >>"$log"
 case "$1" in
 --version)

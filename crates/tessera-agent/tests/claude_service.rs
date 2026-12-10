@@ -136,14 +136,20 @@ fn service_off(bin: &Path, home: &Path, dir: &Path, store: &Store) -> Arc<AgentS
     service
 }
 
-fn invocations(log: &Path) -> Vec<Vec<String>> {
+fn logged(log: &Path) -> Vec<Vec<String>> {
     let text = std::fs::read_to_string(log).unwrap_or_default();
     text.split("-- invocation\n")
-        .filter(|inv| !inv.is_empty())
+        .filter_map(|inv| inv.split_once("-- logged\n"))
+        .map(|(inv, _)| inv.lines().map(str::to_owned).collect())
+        .collect()
+}
+
+fn invocations(log: &Path) -> Vec<Vec<String>> {
+    logged(log)
+        .into_iter()
         .map(|inv| {
-            inv.lines()
+            inv.into_iter()
                 .take_while(|l| !l.starts_with("CLAUDE_CONFIG_DIR="))
-                .map(str::to_owned)
                 .collect()
         })
         .collect()
@@ -189,9 +195,8 @@ async fn runs_reach(log: &Path, n: usize) -> Vec<Vec<String>> {
 }
 
 fn runs(log: &Path) -> Vec<Vec<String>> {
-    let text = std::fs::read_to_string(log).unwrap_or_default();
-    text.split("-- invocation\n")
-        .map(|inv| inv.lines().map(str::to_owned).collect::<Vec<_>>())
+    logged(log)
+        .into_iter()
         .filter(|lines| lines.first().is_some_and(|l| l == "-p"))
         .collect()
 }
