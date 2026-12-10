@@ -34,6 +34,10 @@ fn trades_replayed() -> bool {
     std::env::var("TESSERA_TEST_TRADES").is_ok_and(|v| v == "replay")
 }
 
+fn profile_minutes_served() -> bool {
+    !std::env::var("TESSERA_TEST_PROFILE_MINUTES").is_ok_and(|v| v == "off")
+}
+
 fn replays_refused() -> bool {
     std::env::var("TESSERA_TEST_REPLAY").is_ok_and(|v| v == "refuse")
 }
@@ -150,6 +154,7 @@ fn main() -> ExitCode {
                         .unwrap_or(rithmic::REPLAY_PAUSE),
                     refuses_replays: replays_refused(),
                     prints_per_second: prints_per_second(),
+                    profile_minutes: profile_minutes_served(),
                     ..rithmic::Serves::default()
                 }),
                 rithmic_after_login(),

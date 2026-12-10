@@ -73,7 +73,9 @@ async fn each_tick_pull_is_one_uncapped_replay_asked_back_to_back_one_at_a_time(
             "one replay per pull: {:?}",
             seen.asked
         );
+        assert_eq!(seen.resumed, 0, "a tick replay is never paused");
         for a in &seen.asked {
+            assert_eq!(a.template, 206);
             assert_eq!((a.from, a.to), (START, START + SPAN + 1));
             assert!(a.resume, "the 10,000-row cap is lifted");
             assert_eq!(

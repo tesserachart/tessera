@@ -568,6 +568,7 @@ async fn pull(
         };
         f.shown.lock().pin(disk, chunk);
         drop(f);
+        router.minute_fills().idle().await;
         let answer = super::once_served(router, id, || saved::ask(router, id, chunk)).await;
         let Some(f) = flow.upgrade() else { return };
         match answer {

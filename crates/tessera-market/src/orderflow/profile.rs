@@ -4,6 +4,7 @@ use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use tessera_core::market::{Aggressor, FootprintCell, Trade};
 use tessera_core::money::decimal_from_f64;
+use tessera_core::profile_minute::ProfileMinute;
 use tessera_core::time::NANOS_PER_MINUTE;
 use tessera_core::{Price, Qty, Timestamp};
 
@@ -99,6 +100,29 @@ impl ProfileBuilder {
         self.prints += 1;
         self.first = Some(self.first.map_or(t.ts, |f| f.min(t.ts)));
         self.last = Some(self.last.map_or(t.ts, |l| l.max(t.ts)));
+    }
+
+    pub fn push_minute(&mut self, m: &ProfileMinute) {
+        let (Some(low), Some(high)) = (m.low(), m.high()) else {
+            return;
+        };
+        for r in &m.rows {
+            let v = self.ticks.entry(self.index(r.price)).or_default();
+            v.buy = v.buy + r.buy;
+            v.sell = v.sell + r.sell;
+            v.unknown = v.unknown + r.unknown;
+        }
+        let at = TickRange {
+            low: self.index(low),
+            high: self.index(high),
+        };
+        self.minutes
+            .entry(m.t.0.div_euclid(NANOS_PER_MINUTE))
+            .and_modify(|r| r.widen(at))
+            .or_insert(at);
+        self.prints += m.trades();
+        self.first = Some(self.first.map_or(m.t, |f| f.min(m.t)));
+        self.last = Some(self.last.map_or(m.t, |l| l.max(m.t)));
     }
 
     pub fn push_cell(&mut self, c: &FootprintCell) {

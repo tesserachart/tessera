@@ -9,6 +9,7 @@ use parking_lot::Mutex;
 use rithmic_rs::rti::messages::RithmicMessage;
 use rithmic_rs::{
     RithmicError, RithmicHistoryPlantHandle, TickBarReplayRequest, TimeBarReplayRequest,
+    VolumeProfileMinuteBarsRequest,
 };
 use tessera_core::capabilities::MarketCapabilities;
 use tessera_core::health::{ConnectionPhase, ProviderHealth};
@@ -18,6 +19,7 @@ use tessera_core::instrument::{
 use tessera_core::market::{AggressorSource, Bar, Quote, Trade};
 use tessera_core::money::Qty;
 use tessera_core::products::Product;
+use tessera_core::profile_minute::{ProfileMinute, minute_after, minute_of};
 use tessera_core::session::SessionCalendar;
 use tessera_core::time::{NANOS_PER_SEC, Timestamp};
 use tessera_core::timeframe::Timeframe;
@@ -511,6 +513,56 @@ async fn replay_ticks(
         .await
 }
 
+async fn replay_minutes(
+    session: &Arc<Session>,
+    key: &FeedKey,
+    window: Window,
+) -> Result<Vec<ProfileMinute>, MarketError> {
+    let (s, key) = (Arc::clone(session), key.clone());
+    session
+        .with_history(move |h| async move {
+            let req = VolumeProfileMinuteBarsRequest::new()
+                .symbol(key.0.clone())
+                .exchange(key.1.clone())
+                .bar_type_period(1)
+                .start_time_sec(clamp_i32(window.start))
+                .end_time_sec(clamp_i32(window.end))
+                .resume_bars(true);
+            s.history_use.lock().requests += 1;
+            let rows = s
+                .request_within(
+                    Template::VolumeProfileMinuteBars,
+                    history::TICK_REPLY_DEADLINE,
+                    async { Ok(h.load_volume_profile_minute_bars(req).await) },
+                )
+                .await?
+                .map_err(|e| replay_failure(&s, "volume-profile replay", &e))?;
+            count_history(&s, &rows);
+            if let Some(e) = rows.last().and_then(|r| r.error.as_ref()) {
+                return Err(replay_failure(&s, "volume-profile replay", e));
+            }
+            let grid = s.feeds.grid(&key).unwrap_or_default();
+            let (lo, hi) = (
+                Timestamp::from_secs(window.start),
+                Timestamp::from_secs(window.end),
+            );
+            let mut minutes: Vec<ProfileMinute> = rows
+                .iter()
+                .filter_map(|r| match &r.message {
+                    RithmicMessage::ResponseVolumeProfileMinuteBars(b) => {
+                        map::profile_minute(b, grid)
+                    }
+                    _ => None,
+                })
+                .filter(|m| m.t >= lo && m.t < hi)
+                .collect();
+            minutes.sort_by_key(|m| m.t);
+            minutes.dedup_by_key(|m| m.t);
+            Ok(minutes)
+        })
+        .await
+}
+
 const FRAME_LENGTH_PREFIX_BYTES: u64 = 4;
 
 fn count_history(session: &Session, rows: &[rithmic_rs::RithmicResponse]) {
@@ -521,6 +573,7 @@ fn count_history(session: &Session, rows: &[rithmic_rs::RithmicResponse]) {
             let body = match &r.message {
                 RithmicMessage::ResponseTimeBarReplay(b) => b.encoded_len(),
                 RithmicMessage::ResponseTickBarReplay(t) => t.encoded_len(),
+                RithmicMessage::ResponseVolumeProfileMinuteBars(m) => m.encoded_len(),
                 _ => 0,
             };
             body as u64 + FRAME_LENGTH_PREFIX_BYTES
@@ -816,6 +869,33 @@ impl MarketDataProvider for RithmicMarket {
         out.retain(|t| t.ts >= from && t.ts < to);
         out.sort_by_key(|t| t.ts);
         Ok(out)
+    }
+
+    fn serves_profile_minutes(&self) -> bool {
+        true
+    }
+
+    async fn replay_profile_minutes(
+        &self,
+        req: TradesRequest,
+    ) -> Result<Vec<ProfileMinute>, MarketError> {
+        let (Some(from), Some(to)) = (req.from, req.to) else {
+            return Err(MarketError::InvalidRequest(
+                "a volume-profile replay needs from and to".into(),
+            ));
+        };
+        let key = self.key(&req.instrument)?;
+        if self.session.feeds.grid(&key).is_none() {
+            let _ = self.load_spec(&req.instrument).await;
+        }
+        let window = Window {
+            start: minute_after(from).secs(),
+            end: minute_of(to).secs(),
+        };
+        if window.is_empty() {
+            return Ok(Vec::new());
+        }
+        replay_minutes(&self.session, &key, window).await
     }
 
     async fn quote(&self, instrument: &InstrumentId) -> Result<Quote, MarketError> {

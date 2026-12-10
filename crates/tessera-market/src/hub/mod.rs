@@ -3,6 +3,7 @@ pub mod depth;
 pub mod depth_history;
 mod disk;
 mod gaps;
+pub mod minutes;
 mod past;
 pub mod tape;
 
@@ -419,6 +420,7 @@ pub struct MarketHub {
     bus: Arc<EventBus>,
     pumps: Pumps<PumpKey>,
     flows: Mutex<HashMap<InstrumentId, Arc<Flow>>>,
+    minute_fills: minutes::MinuteFills,
     latest: LatestMap,
     use_ticks: AtomicU64,
     pump_generations: AtomicU64,
@@ -1163,7 +1165,12 @@ async fn fill_session(
     let join_at = join_at.min(session.close).0;
     let join_at = join_at - join_at.rem_euclid(NANOS_PER_MICRO);
     let mut foreground = None;
+    let mut steps = 0u32;
     loop {
+        if steps > 0 {
+            router.minute_fills().idle().await;
+        }
+        steps += 1;
         let (gap, studied) = {
             let Some(f) = flow.upgrade().filter(|f| f.recording(generation)) else {
                 return Ok(());
@@ -1389,6 +1396,7 @@ impl MarketHub {
             bus,
             pumps: Pumps::new(),
             flows: Mutex::new(HashMap::new()),
+            minute_fills: minutes::MinuteFills::default(),
             latest: Arc::new(Mutex::new(HashMap::new())),
             use_ticks: AtomicU64::new(0),
             pump_generations: AtomicU64::new(0),

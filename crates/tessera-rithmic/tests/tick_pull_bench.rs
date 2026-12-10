@@ -156,10 +156,11 @@ async fn measure(scene: &Scene) {
         );
         assert_eq!(pulled, whole, "every print once, as many as one full pull");
         assert_eq!(seen.most_in_flight, 1, "one replay at a time");
+        assert_eq!(seen.resumed, 0, "a tick replay is never paused");
         assert!(
             seen.asked
                 .iter()
-                .all(|a| a.resume && a.max_count.is_some() && a.from < a.to),
+                .all(|a| a.template == 206 && a.resume && a.max_count.is_some() && a.from < a.to),
             "every replay lifts the 10,000-row cap and says how many prints it takes"
         );
         assert!(longest < HEARTBEAT_DROP, "a reply took {longest:?}");

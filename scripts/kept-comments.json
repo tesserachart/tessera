@@ -262,7 +262,7 @@
     "A Rithmic time-bar replay returns at most 10,000 rows and says nothing when it stops there. Rithmic's intraday time bars are aligned to the clock."
   ],
   "crates/tessera-rithmic/src/map.rs": [
-    "`LastTrade.aggressor` is the exchange's own aggressor flag. The `LastTrade` answering a subscription (`is_snapshot`) restates the last print. A replayed bar's `marker` is its close in Unix seconds; daily and weekly bars use `YYYYMMDD`. Rithmic's price doubles are not always the double nearest the exchange's price.",
+    "`LastTrade.aggressor` is the exchange's own aggressor flag. The `LastTrade` answering a subscription (`is_snapshot`) restates the last print. A replayed bar's `marker` is its close in Unix seconds; daily and weekly bars use `YYYYMMDD`. A volume-profile minute's per-price bid volume is the buyers', as on a replayed tick. Rithmic's price doubles are not always the double nearest the exchange's price.",
     "The live feed sends `source_nsecs` as the whole nanosecond-of-second.",
     "The finest futures tick, 1/256, has 8 decimal places.",
     "Rithmic's `net_change` is the last price minus the prior settlement.",

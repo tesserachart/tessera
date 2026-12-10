@@ -6,8 +6,10 @@ use futures::{SinkExt, StreamExt};
 use parking_lot::Mutex;
 use rithmic_rs::prost::Message as _;
 use rithmic_rs::rti::{
-    RequestLogin, RequestReferenceData, RequestTickBarReplay, ResponseHeartbeat, ResponseLogin,
-    ResponseLogout, ResponseReferenceData, ResponseTickBarReplay,
+    RequestLogin, RequestReferenceData, RequestResumeBars, RequestTickBarReplay,
+    RequestVolumeProfileMinuteBars, ResponseHeartbeat, ResponseLogin, ResponseLogout,
+    ResponseReferenceData, ResponseResumeBars, ResponseTickBarReplay,
+    ResponseVolumeProfileMinuteBars,
 };
 use tessera_core::market::Aggressor;
 use tessera_core::time::{NANOS_PER_MICRO, NANOS_PER_SEC, Timestamp};
@@ -17,6 +19,8 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
 pub const ROWS_WITHOUT_RESUME: usize = 10_000;
+pub const MINUTES_BEFORE_A_PAUSE: usize = 600;
+pub const PRICE: f64 = 7_745.25;
 pub const SILENT_STOP: usize = 500_000;
 const SEND_BATCH: usize = 500;
 
@@ -59,6 +63,7 @@ impl Feed {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Asked {
+    pub template: i32,
     pub at: Instant,
     pub from: i64,
     pub to: i64,
@@ -69,6 +74,7 @@ pub struct Asked {
 #[derive(Default)]
 pub struct Seen {
     pub asked: Vec<Asked>,
+    pub resumed: usize,
     pub answered: Vec<(Instant, usize)>,
     pub most_in_flight: usize,
 }
@@ -89,6 +95,18 @@ fn replay_of(bytes: &[u8]) -> Option<RequestTickBarReplay> {
     RequestTickBarReplay::decode(bytes.get(4..)?)
         .ok()
         .filter(|r| r.template_id == 206)
+}
+
+fn profile_of(bytes: &[u8]) -> Option<RequestVolumeProfileMinuteBars> {
+    RequestVolumeProfileMinuteBars::decode(bytes.get(4..)?)
+        .ok()
+        .filter(|r| r.template_id == 208)
+}
+
+fn resume_of(bytes: &[u8]) -> Option<RequestResumeBars> {
+    RequestResumeBars::decode(bytes.get(4..)?)
+        .ok()
+        .filter(|r| r.template_id == 210)
 }
 
 fn served_rows(req: &RequestTickBarReplay) -> usize {
@@ -164,6 +182,110 @@ where
     Some(sent)
 }
 
+fn minute_row(req: &RequestVolumeProfileMinuteBars, feed: &Feed, open: i64) -> Option<Message> {
+    let prints = feed.prints_between(open, open + 60);
+    if prints.is_empty() {
+        return None;
+    }
+    let bought = |a: &Aggressor| *a == Aggressor::Buy;
+    let buys = i32::try_from(prints.iter().filter(|(_, a)| bought(a)).count()).ok()?;
+    let sells = i32::try_from(prints.len()).ok()? - buys;
+    let mut r = ResponseVolumeProfileMinuteBars::default();
+    r.template_id = 209;
+    r.user_msg = req.user_msg.clone();
+    r.rq_handler_rp_code = vec!["0".into()];
+    r.symbol = req.symbol.clone();
+    r.exchange = req.exchange.clone();
+    r.marker = i32::try_from(open + 60).ok();
+    r.num_trades = Some(prints.len() as u64);
+    r.volume = Some(2 * prints.len() as u64);
+    r.profile_price = vec![PRICE];
+    r.profile_bid_volume = vec![2 * buys];
+    r.profile_ask_volume = vec![2 * sells];
+    r.profile_no_aggressor_volume = vec![0];
+    r.profile_bid_aggressor_trades = vec![buys];
+    r.profile_ask_aggressor_trades = vec![sells];
+    r.profile_no_aggressor_trades = vec![0];
+    Some(frame(&r))
+}
+
+fn profile_end(req: &RequestVolumeProfileMinuteBars, key: Option<String>) -> Message {
+    let mut end = ResponseVolumeProfileMinuteBars::default();
+    end.template_id = 209;
+    end.user_msg = req.user_msg.clone();
+    match key {
+        Some(k) => end.request_key = Some(k),
+        None => end.rp_code = vec!["0".into()],
+    }
+    frame(&end)
+}
+
+async fn await_resume<S>(
+    out: &mut S,
+    todo: &mut mpsc::UnboundedReceiver<Vec<u8>>,
+    seen: &Mutex<Seen>,
+    key: &str,
+) -> Option<()>
+where
+    S: futures::Sink<Message> + Unpin,
+{
+    while let Some(bytes) = todo.recv().await {
+        if let Some(r) = resume_of(&bytes) {
+            if r.request_key.as_deref() != Some(key) {
+                return None;
+            }
+            seen.lock().resumed += 1;
+            let mut ack = ResponseResumeBars::default();
+            ack.template_id = 211;
+            ack.user_msg = r.user_msg;
+            ack.rp_code = vec!["0".into()];
+            out.send(frame(&ack)).await.ok()?;
+            return Some(());
+        }
+        if let Some(reply) = session_reply(&bytes) {
+            out.send(reply).await.ok()?;
+        }
+    }
+    None
+}
+
+async fn stream_profile<S>(
+    feed: &Feed,
+    req: &RequestVolumeProfileMinuteBars,
+    out: &mut S,
+    todo: &mut mpsc::UnboundedReceiver<Vec<u8>>,
+    seen: &Mutex<Seen>,
+) -> Option<usize>
+where
+    S: futures::Sink<Message> + Unpin,
+{
+    tokio::time::sleep(feed.first_answer).await;
+    let (from, to) = (
+        i64::from(req.start_index.unwrap_or(0)),
+        i64::from(req.finish_index.unwrap_or(0)),
+    );
+    let resumes = req.resume_bars == Some(true);
+    let mut sent = 0usize;
+    let mut open = from.div_euclid(60) * 60;
+    while open + 60 <= to {
+        if let Some(row) = minute_row(req, feed, open) {
+            out.feed(row).await.ok()?;
+            sent += 1;
+            if !resumes && sent == ROWS_WITHOUT_RESUME {
+                break;
+            }
+            if resumes && sent.is_multiple_of(MINUTES_BEFORE_A_PAUSE) {
+                let key = format!("pause-{sent}");
+                out.send(profile_end(req, Some(key.clone()))).await.ok()?;
+                await_resume(out, todo, seen, &key).await?;
+            }
+        }
+        open += 60;
+    }
+    out.send(profile_end(req, None)).await.ok()?;
+    Some(sent)
+}
+
 fn session_reply(bytes: &[u8]) -> Option<Message> {
     let req = RequestLogin::decode(bytes.get(4..)?).ok()?;
     let user_msg = req.user_msg.clone();
@@ -231,6 +353,17 @@ impl Gateway {
                         let (seen, in_flight) = (Arc::clone(&seen), Arc::clone(&in_flight));
                         tokio::spawn(async move {
                             while let Some(bytes) = todo.recv().await {
+                                if let Some(req) = profile_of(&bytes) {
+                                    let Some(rows) =
+                                        stream_profile(&feed, &req, &mut out, &mut todo, &seen)
+                                            .await
+                                    else {
+                                        return;
+                                    };
+                                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                                    seen.lock().answered.push((Instant::now(), rows));
+                                    continue;
+                                }
                                 if let Some(req) = replay_of(&bytes) {
                                     let Some(rows) = stream_reply(&feed, &req, &mut out).await
                                     else {
@@ -252,16 +385,38 @@ impl Gateway {
                         let Message::Binary(bytes) = msg else {
                             continue;
                         };
-                        if let Some(req) = replay_of(&bytes) {
+                        let asked = replay_of(&bytes)
+                            .map(|r| {
+                                (
+                                    206,
+                                    r.start_index,
+                                    r.finish_index,
+                                    r.user_max_count,
+                                    r.resume_bars,
+                                )
+                            })
+                            .or_else(|| {
+                                profile_of(&bytes).map(|r| {
+                                    (
+                                        208,
+                                        r.start_index,
+                                        r.finish_index,
+                                        r.user_max_count,
+                                        r.resume_bars,
+                                    )
+                                })
+                            });
+                        if let Some((template, from, to, max_count, resume)) = asked {
                             let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
                             let mut s = seen.lock();
                             s.most_in_flight = s.most_in_flight.max(now);
                             s.asked.push(Asked {
+                                template,
                                 at: Instant::now(),
-                                from: i64::from(req.start_index.unwrap_or(0)),
-                                to: i64::from(req.finish_index.unwrap_or(0)),
-                                max_count: req.user_max_count,
-                                resume: req.resume_bars == Some(true),
+                                from: i64::from(from.unwrap_or(0)),
+                                to: i64::from(to.unwrap_or(0)),
+                                max_count,
+                                resume: resume == Some(true),
                             });
                         }
                         if jobs.send(bytes.to_vec()).is_err() {

@@ -1,15 +1,18 @@
 //! `LastTrade.aggressor` is the exchange's own aggressor flag.
 //! The `LastTrade` answering a subscription (`is_snapshot`) restates the last print.
 //! A replayed bar's `marker` is its close in Unix seconds; daily and weekly bars use `YYYYMMDD`.
+//! A volume-profile minute's per-price bid volume is the buyers', as on a replayed tick.
 //! Rithmic's price doubles are not always the double nearest the exchange's price.
 
 use rithmic_rs::rti::{
-    BestBidOffer, LastTrade, ResponseTickBarReplay, ResponseTimeBarReplay, TradeStatistics,
+    BestBidOffer, LastTrade, ResponseTickBarReplay, ResponseTimeBarReplay,
+    ResponseVolumeProfileMinuteBars, TradeStatistics,
 };
 use rust_decimal::Decimal;
 use tessera_core::instrument::InstrumentId;
 use tessera_core::market::{Aggressor, AggressorSource, Bar, Quote, SessionStats, Trade};
 use tessera_core::money::{Price, Qty, Rounding, decimal_from_f64, quantize};
+use tessera_core::profile_minute::{MinuteRow, ProfileMinute};
 use tessera_core::session::SessionCalendar;
 use tessera_core::time::{NANOS_PER_MICRO, NANOS_PER_SEC, Timestamp, local_to_timestamp};
 
@@ -157,6 +160,50 @@ pub fn replayed_trade(
         aggressor_source: AggressorSource::ReplayMapped,
         order_key: None,
         source: None,
+    })
+}
+
+pub fn profile_minute(b: &ResponseVolumeProfileMinuteBars, grid: Grid) -> Option<ProfileMinute> {
+    let close = i64::from(b.marker.filter(|m| *m > 0)?);
+    let volume = |v: &[i32], i: usize| Qty::from(i64::from(v.get(i).copied().unwrap_or(0).max(0)));
+    let trades = |v: &[i32], i: usize| u32::try_from(v.get(i).copied().unwrap_or(0)).unwrap_or(0);
+    let mut rows: Vec<MinuteRow> = b
+        .profile_price
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| {
+            let row = MinuteRow {
+                price: grid.price(Some(*p))?,
+                buy: volume(&b.profile_bid_volume, i),
+                sell: volume(&b.profile_ask_volume, i),
+                unknown: volume(&b.profile_no_aggressor_volume, i),
+                buy_trades: trades(&b.profile_bid_aggressor_trades, i),
+                sell_trades: trades(&b.profile_ask_aggressor_trades, i),
+                unknown_trades: trades(&b.profile_no_aggressor_trades, i),
+            };
+            (!row.is_empty()).then_some(row)
+        })
+        .collect();
+    if rows.is_empty() {
+        return None;
+    }
+    rows.sort_by_key(|r| r.price);
+    rows.dedup_by(|later, kept| {
+        let same = later.price == kept.price;
+        if same {
+            kept.buy = kept.buy + later.buy;
+            kept.sell = kept.sell + later.sell;
+            kept.unknown = kept.unknown + later.unknown;
+            kept.buy_trades += later.buy_trades;
+            kept.sell_trades += later.sell_trades;
+            kept.unknown_trades += later.unknown_trades;
+        }
+        same
+    });
+    Some(ProfileMinute {
+        t: Timestamp((close - 60) * NANOS_PER_SEC),
+        rows,
+        aggressor_source: AggressorSource::ReplayMapped,
     })
 }
 
@@ -396,6 +443,54 @@ mod tests {
         assert_eq!(
             replayed_trade(&id(), &first, grid).unwrap().ts,
             Timestamp(1_791_388_297 * NANOS_PER_SEC)
+        );
+    }
+
+    #[test]
+    fn a_profile_minute_is_stamped_at_its_open_with_the_buyers_on_the_bid_side() {
+        let grid = Grid::of("0.25".parse().unwrap());
+        let mut b = ResponseVolumeProfileMinuteBars::default();
+        b.marker = Some(1_791_388_320);
+        b.profile_price = vec![29_683.250_000_001, 29_683.0, 29_683.5, 29_683.0];
+        b.profile_bid_volume = vec![4, 3, 0, 1];
+        b.profile_ask_volume = vec![1, 0, 0, 2];
+        b.profile_no_aggressor_volume = vec![0, 2, 0, 0];
+        b.profile_bid_aggressor_trades = vec![2, 1, 0, 1];
+        b.profile_ask_aggressor_trades = vec![1, 0, 0, 1];
+        b.profile_no_aggressor_trades = vec![0, 1, 0, 0];
+        let m = profile_minute(&b, grid).unwrap();
+        assert_eq!(m.t, Timestamp(1_791_388_260 * NANOS_PER_SEC));
+        assert_eq!(m.aggressor_source, AggressorSource::ReplayMapped);
+        assert_eq!(
+            m.rows,
+            vec![
+                MinuteRow {
+                    price: "29683".parse().unwrap(),
+                    buy: Qty::from(4),
+                    sell: Qty::from(2),
+                    unknown: Qty::from(2),
+                    buy_trades: 2,
+                    sell_trades: 1,
+                    unknown_trades: 1,
+                },
+                MinuteRow {
+                    price: "29683.25".parse().unwrap(),
+                    buy: Qty::from(4),
+                    sell: Qty::from(1),
+                    unknown: Qty::ZERO,
+                    buy_trades: 2,
+                    sell_trades: 1,
+                    unknown_trades: 0,
+                },
+            ],
+            "rows sorted by price, a price sent twice summed, an empty price dropped"
+        );
+        let mut end = ResponseVolumeProfileMinuteBars::default();
+        end.request_key = Some("k".into());
+        assert_eq!(
+            profile_minute(&end, grid),
+            None,
+            "a pause frame carries no data"
         );
     }
 

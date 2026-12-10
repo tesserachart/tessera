@@ -140,6 +140,14 @@ where
                 Some(o) => {
                     let heard_at = heard.as_ref().map(|at| *at + SILENT_MAX);
                     tokio::select! {
+                        biased;
+                        r = changes.changed() => {
+                            r.ok()?;
+                            if !o.serving(router, instrument) {
+                                return self.lost_to_another_route();
+                            }
+                            continue;
+                        }
                         item = o.stream.next() => match item {
                             Some(x) => {
                                 *heard = Some(Instant::now());
@@ -149,13 +157,6 @@ where
                             None => return self.lost_until_it_reconnects(),
                         },
                         () = tokio::time::sleep_until(heard_at.unwrap_or_else(Instant::now)), if heard_at.is_some() => {}
-                        r = changes.changed() => {
-                            r.ok()?;
-                            if !o.serving(router, instrument) {
-                                return self.lost_to_another_route();
-                            }
-                            continue;
-                        }
                     }
                     let open = open_for(&self.router, &self.instrument, &self.calendar).await;
                     let since = self.heard.map_or(Duration::MAX, |at| at.elapsed());
@@ -524,6 +525,30 @@ mod tests {
         assert_eq!(next_from(&again, &nq, &mut rx).await, "same");
         assert_eq!(again.opened.load(Ordering::SeqCst), 1);
         assert_eq!(first.receivers(), 0);
+    }
+
+    #[tokio::test]
+    async fn once_the_route_has_moved_nothing_more_is_read_from_the_old_stream() {
+        let router = MarketRouter::new();
+        let mut serving = Conn::new("same");
+        router.add(serving.clone()).unwrap();
+        let nq = router.resolve("NQ").await.unwrap();
+        let mut rx = marked(&router, &nq);
+        tokio::task::yield_now().await;
+        for _ in 0..20 {
+            let q = serving.inner.quote(&nq).await.unwrap();
+            serving.send(q);
+            router.remove("same");
+            let again = Conn::new("same");
+            router.add(again.clone()).unwrap();
+            assert_eq!(
+                rx.recv().await,
+                Some(Followed::Lost),
+                "a quote the replaced connection sent was handed out after the route moved"
+            );
+            assert_eq!(rx.recv().await, Some(Followed::Reopened(label("same"))));
+            serving = again;
+        }
     }
 
     #[tokio::test]

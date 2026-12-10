@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tessera_core::settle::settle;
+use tessera_core::time::NANOS_PER_MINUTE;
 use tessera_core::{InstrumentId, Origin, Timestamp};
 use tessera_market::saved::Contract;
 use tessera_protocol::tools::ToolErrorCode;
@@ -13,7 +14,7 @@ use tessera_testkit::rithmic::{self, GOOD_PASSWORD, ReplayLog, SYSTEM, Serves};
 use tessera_testkit::{Fakes, frozen_clock};
 use tessera_tools::Invoker;
 
-use common::{call_user, try_call_code};
+use common::{call_user, try_call, try_call_code};
 
 const THROTTLED: Duration = Duration::from_millis(400);
 const FIRST_BARS_WITHIN: Duration = Duration::from_secs(5);
@@ -32,13 +33,21 @@ async fn start_with(
     replays: &ReplayLog,
     refuses_replays: bool,
 ) -> RuntimeHandle {
+    start_serving(
+        data,
+        secrets,
+        Serves {
+            replay_pause: THROTTLED,
+            replays: replays.clone(),
+            refuses_replays,
+            ..Serves::default()
+        },
+    )
+    .await
+}
+
+async fn start_serving(data: &std::path::Path, secrets: &Secrets, serves: Serves) -> RuntimeHandle {
     let clock = frozen_clock();
-    let serves = Serves {
-        replay_pause: THROTTLED,
-        replays: replays.clone(),
-        refuses_replays,
-        ..Serves::default()
-    };
     let h = Runtime::build(
         RuntimeConfig {
             data_dir: Some(data.to_path_buf()),
@@ -327,6 +336,169 @@ async fn a_seconds_chart_is_built_from_stored_one_second_bars() {
             .iter()
             .all(|(_, tf, from, _)| *tf == tessera_core::Timeframe::S1 && *from >= unsettled),
         "the second read is served from the stored one-second bars and asks only the forming minutes: {later:?}"
+    );
+    h.shutdown().await.unwrap();
+}
+
+async fn settled_answer(inv: &Invoker, tool: &str, ask: &Value) -> Value {
+    let began = Instant::now();
+    loop {
+        match try_call(inv, &Origin::User, tool, ask.clone()).await {
+            Ok(out) if out["filling"] != true && out["loading"] != true => return out,
+            Ok(_) => {}
+            Err(e) if e["code"] == json!(ToolErrorCode::Unavailable) => {}
+            Err(e) => panic!("{tool}: {e}"),
+        }
+        assert!(
+            began.elapsed() < SETTLED_WITHIN,
+            "{tool} still loading after {SETTLED_WITHIN:?}"
+        );
+        tokio::time::sleep(ASK_AGAIN).await;
+    }
+}
+
+fn flow_asks() -> [(&'static str, Value); 4] {
+    [
+        (
+            "market.get_footprint",
+            json!({"instrument": "NQ", "tf": "5m", "limit": 200, "rowTicks": 1}),
+        ),
+        (
+            "market.get_footprint",
+            json!({"instrument": "NQ", "tf": "15m", "limit": 200, "rowTicks": 4}),
+        ),
+        (
+            "market.get_volume_profile",
+            json!({"instrument": "NQ", "period": "session", "count": 2}),
+        ),
+        (
+            "market.get_delta",
+            json!({"instrument": "NQ", "tf": "15m", "limit": 200}),
+        ),
+    ]
+}
+
+fn without_print_order(mut v: Value) -> Value {
+    match &mut v {
+        Value::Object(o) => {
+            for k in ["deltaHigh", "deltaLow"] {
+                o.remove(k);
+            }
+            for k in ["firstPrint", "lastPrint"] {
+                if let Some(t) = o.get(k).and_then(Value::as_i64) {
+                    o.insert(k.into(), json!(t - t.rem_euclid(NANOS_PER_MINUTE)));
+                }
+            }
+            for (_, x) in o.iter_mut() {
+                *x = without_print_order(x.take());
+            }
+        }
+        Value::Array(a) => {
+            for x in a.iter_mut() {
+                *x = without_print_order(x.take());
+            }
+        }
+        _ => {}
+    }
+    v
+}
+
+async fn flow_of(serves: Serves) -> (Vec<Value>, ReplayLog) {
+    let dir = tempfile::tempdir().unwrap();
+    let replays = serves.replays.clone();
+    let h = start_serving(&dir.path().join("data"), &Secrets::in_memory(), serves).await;
+    let inv = h.state.invoker.clone();
+    connect(&inv).await;
+    let mut answers = Vec::new();
+    for (tool, ask) in flow_asks() {
+        answers.push(settled_answer(&inv, tool, &ask).await);
+    }
+    h.shutdown().await.unwrap();
+    (answers, replays)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn footprints_profiles_and_cvd_from_profile_minutes_equal_the_ones_built_from_ticks() {
+    let (from_ticks, tick_log) = flow_of(Serves {
+        replay_pause: Duration::ZERO,
+        profile_minutes: false,
+        ..Serves::default()
+    })
+    .await;
+    let (from_minutes, minute_log) = flow_of(Serves {
+        replay_pause: Duration::ZERO,
+        ..Serves::default()
+    })
+    .await;
+    assert!(tick_log.asked_minutes().is_empty());
+    assert!(!minute_log.asked_minutes().is_empty());
+    for ((tool, _), (ticks, minutes)) in
+        flow_asks().iter().zip(from_ticks.iter().zip(&from_minutes))
+    {
+        assert_eq!(
+            without_print_order(minutes.clone()),
+            without_print_order(ticks.clone()),
+            "{tool} from profile minutes equals the one from ticks"
+        );
+    }
+    assert_eq!(bars(&from_minutes[0]), 200);
+    let session_open = Timestamp::parse(TODAY_OPENED).unwrap().0;
+    let fifteens = from_minutes[1]["bars"].as_array().unwrap();
+    assert!(
+        fifteens.first().unwrap()["t"].as_i64().unwrap() < session_open,
+        "the 15m footprint reaches into the session before today's"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn profile_minutes_are_asked_once_and_kept_across_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let secrets = Secrets::in_memory();
+    let replays = ReplayLog::default();
+    let serves = || Serves {
+        replay_pause: Duration::ZERO,
+        replays: replays.clone(),
+        ..Serves::default()
+    };
+    let h = start_serving(&data, &secrets, serves()).await;
+    let inv = h.state.invoker.clone();
+    connect(&inv).await;
+    let mut first = Vec::new();
+    for (tool, ask) in flow_asks() {
+        first.push(settled_answer(&inv, tool, &ask).await);
+    }
+    let asked = replays.asked_minutes();
+    let mut spans: Vec<(i64, i64)> = asked.iter().map(|(_, f, t)| (*f, *t)).collect();
+    spans.sort_unstable();
+    assert!(
+        spans.windows(2).all(|w| w[0].1 <= w[1].0),
+        "no minute is asked twice: {spans:?}"
+    );
+    for (tool, ask) in flow_asks() {
+        settled_answer(&inv, tool, &ask).await;
+    }
+    assert_eq!(
+        replays.asked_minutes(),
+        asked,
+        "a second read asks no minutes"
+    );
+    h.shutdown().await.unwrap();
+
+    let h = start_serving(&data, &secrets, serves()).await;
+    let inv = h.state.invoker.clone();
+    for ((tool, ask), before) in flow_asks().iter().zip(&first) {
+        let again = settled_answer(&inv, tool, ask).await;
+        assert_eq!(
+            without_print_order(again),
+            without_print_order(before.clone()),
+            "{tool} reads back the same after a restart"
+        );
+    }
+    assert_eq!(
+        replays.asked_minutes(),
+        asked,
+        "after a restart the saved minutes are not asked again"
     );
     h.shutdown().await.unwrap();
 }

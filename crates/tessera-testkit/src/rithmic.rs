@@ -9,7 +9,8 @@ use tessera_core::accounts::Environment;
 use tessera_core::capabilities::MarketCapabilities;
 use tessera_core::health::{ConnectionPhase, HealthStatus, ProviderHealth, ProviderKind};
 use tessera_core::instrument::{AssetClass, ContractSpec, Instrument};
-use tessera_core::market::{DataSource, Quote, Trade};
+use tessera_core::market::{AggressorSource, DataSource, Quote, Trade};
+use tessera_core::profile_minute::ProfileMinute;
 use tessera_core::{InstrumentId, SharedClock, Timeframe};
 use tessera_market::mock::DEFAULT_SEED;
 use tessera_market::provider::HistoryUse;
@@ -42,6 +43,21 @@ pub fn account_name(user: &str) -> String {
 
 pub const TICK_ROW_BYTES: u64 = 64;
 pub const BAR_ROW_BYTES: u64 = 96;
+pub const LIVE_TICK_WIRE_BYTES: u64 = 175;
+pub const LIVE_MINUTE_WIRE_BYTES: u64 = 150;
+pub const LIVE_MINUTE_ROW_WIRE_BYTES: u64 = 41;
+
+pub fn minutes_on_the_wire(minutes: &[ProfileMinute]) -> u64 {
+    minutes
+        .iter()
+        .map(|m| LIVE_MINUTE_WIRE_BYTES + LIVE_MINUTE_ROW_WIRE_BYTES * m.rows.len() as u64)
+        .sum()
+}
+
+pub fn prints_on_the_wire(minutes: &[ProfileMinute]) -> usize {
+    usize::try_from(minutes_on_the_wire(minutes).div_ceil(LIVE_TICK_WIRE_BYTES))
+        .unwrap_or(usize::MAX)
+}
 
 type Asked = (InstrumentId, i64, i64);
 type AskedBars = (InstrumentId, Timeframe, i64, i64);
@@ -50,6 +66,7 @@ type AskedBars = (InstrumentId, Timeframe, i64, i64);
 pub struct ReplayLog {
     ticks: Arc<Mutex<Vec<Asked>>>,
     bars: Arc<Mutex<Vec<AskedBars>>>,
+    minutes: Arc<Mutex<Vec<Asked>>>,
 }
 
 impl ReplayLog {
@@ -67,19 +84,31 @@ impl ReplayLog {
             .clone()
     }
 
+    pub fn asked_minutes(&self) -> Vec<Asked> {
+        self.minutes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     pub fn requests(&self) -> usize {
-        self.asked().len() + self.asked_bars().len()
+        self.asked().len() + self.asked_bars().len() + self.asked_minutes().len()
     }
 
     fn push(&self, req: &TradesRequest) {
-        self.ticks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push((
-                req.instrument.clone(),
-                req.from.map_or(i64::MIN, |t| t.0),
-                req.to.map_or(i64::MAX, |t| t.0),
-            ));
+        Self::log(&self.ticks, req);
+    }
+
+    fn push_minutes(&self, req: &TradesRequest) {
+        Self::log(&self.minutes, req);
+    }
+
+    fn log(into: &Mutex<Vec<Asked>>, req: &TradesRequest) {
+        into.lock().unwrap_or_else(PoisonError::into_inner).push((
+            req.instrument.clone(),
+            req.from.map_or(i64::MIN, |t| t.0),
+            req.to.map_or(i64::MAX, |t| t.0),
+        ));
     }
 
     fn push_bars(&self, req: &BarsRequest) {
@@ -103,6 +132,7 @@ pub struct Serves {
     pub replays: ReplayLog,
     pub refuses_replays: bool,
     pub prints_per_second: Option<NonZeroU32>,
+    pub profile_minutes: bool,
 }
 
 impl Default for Serves {
@@ -114,6 +144,7 @@ impl Default for Serves {
             replays: ReplayLog::default(),
             refuses_replays: false,
             prints_per_second: None,
+            profile_minutes: true,
         }
     }
 }
@@ -190,6 +221,7 @@ impl FakeRithmic {
                     replay_pause: serves.replay_pause,
                     line: serves.prints_per_second.map(Line::new),
                     replays: serves.replays.clone(),
+                    profile_minutes: serves.profile_minutes,
                     used: Mutex::default(),
                 })
             }
@@ -404,6 +436,7 @@ struct ServesMock {
     replay_pause: Duration,
     line: Option<Line>,
     replays: ReplayLog,
+    profile_minutes: bool,
     used: Mutex<HistoryUse>,
 }
 
@@ -560,12 +593,53 @@ impl MarketDataProvider for ServesMock {
         let asked = tokio::time::Instant::now();
         let (instrument, from, to) = (req.instrument.clone(), req.from, req.to);
         tokio::time::sleep(self.replay_pause).await;
-        let trades = self.mock.replay_trades(req).await?;
+        let trades: Vec<Trade> = self
+            .mock
+            .replay_trades(req)
+            .await?
+            .into_iter()
+            .map(|t| Trade {
+                aggressor_source: AggressorSource::ReplayMapped,
+                ..t
+            })
+            .collect();
         if let Some(line) = &self.line {
             line.send(trades.len()).await;
         }
         self.answered(trades.len(), TICK_ROW_BYTES);
         tracing::debug!(%instrument, ?from, ?to, prints = trades.len(), ms = asked.elapsed().as_millis() as u64, "fake gateway served a tick replay");
         Ok(trades)
+    }
+
+    fn serves_profile_minutes(&self) -> bool {
+        self.profile_minutes
+    }
+
+    async fn replay_profile_minutes(
+        &self,
+        req: TradesRequest,
+    ) -> Result<Vec<ProfileMinute>, MarketError> {
+        self.up()?;
+        self.replays.push_minutes(&req);
+        self.sent();
+        let asked = tokio::time::Instant::now();
+        let (instrument, from, to) = (req.instrument.clone(), req.from, req.to);
+        tokio::time::sleep(self.replay_pause).await;
+        let minutes: Vec<ProfileMinute> = self
+            .mock
+            .replay_profile_minutes(req)
+            .await?
+            .into_iter()
+            .map(|m| ProfileMinute {
+                aggressor_source: AggressorSource::ReplayMapped,
+                ..m
+            })
+            .collect();
+        if let Some(line) = &self.line {
+            line.send(prints_on_the_wire(&minutes)).await;
+        }
+        self.answered(1, minutes_on_the_wire(&minutes));
+        tracing::debug!(%instrument, ?from, ?to, minutes = minutes.len(), ms = asked.elapsed().as_millis() as u64, "fake gateway served volume-profile minutes");
+        Ok(minutes)
     }
 }

@@ -21,6 +21,7 @@ pub mod orders;
 pub mod origin;
 pub mod private;
 pub mod products;
+pub mod profile_minute;
 pub mod session;
 #[cfg(any(test, feature = "test-support"))]
 pub mod settle;

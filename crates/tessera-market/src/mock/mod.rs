@@ -26,8 +26,9 @@ use tessera_core::market::{
     Trade,
 };
 use tessera_core::money::decimal_from_f64;
+use tessera_core::profile_minute::{ProfileMinute, minute_after, minute_of};
 use tessera_core::session::SessionCalendar;
-use tessera_core::time::{NANOS_PER_MICRO, NANOS_PER_MINUTE, NANOS_PER_SEC};
+use tessera_core::time::{NANOS_PER_HOUR, NANOS_PER_MICRO, NANOS_PER_MINUTE, NANOS_PER_SEC};
 use tessera_core::{InstrumentId, Price, Qty, SharedClock, Timeframe, Timestamp};
 use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
@@ -1414,6 +1415,44 @@ impl MarketDataProvider for MockMarket {
             )));
         }
         self.recorded_trades(req).await
+    }
+
+    fn serves_profile_minutes(&self) -> bool {
+        !self.keeps_trade_history()
+    }
+
+    async fn replay_profile_minutes(
+        &self,
+        req: TradesRequest,
+    ) -> Result<Vec<ProfileMinute>, MarketError> {
+        let (Some(from), Some(to)) = (req.from, req.to) else {
+            return Err(MarketError::InvalidRequest(
+                "a volume-profile replay needs from and to".into(),
+            ));
+        };
+        let (from, to) = (
+            minute_after(from),
+            minute_of(to.min(self.inner.config.clock.now())),
+        );
+        if to <= from {
+            return Ok(Vec::new());
+        }
+        let mut minutes = Vec::new();
+        let mut start = from;
+        while start < to {
+            let end = Timestamp((start.0 + NANOS_PER_HOUR).min(to.0));
+            let trades = self
+                .replay_trades(TradesRequest {
+                    from: Some(start),
+                    to: Some(end),
+                    limit: Some(usize::MAX),
+                    ..req.clone()
+                })
+                .await?;
+            minutes.extend(ProfileMinute::of_trades(&trades));
+            start = end;
+        }
+        Ok(minutes)
     }
 
     async fn quote(&self, instrument: &InstrumentId) -> Result<Quote, MarketError> {

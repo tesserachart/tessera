@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use tessera_core::market::{Aggressor, AggressorSource, Bar, FootprintBar, FootprintCell, Trade};
+use tessera_core::profile_minute::{MinuteRow, ProfileMinute};
 use tessera_core::session::SessionCalendar;
 use tessera_core::{Price, Qty, Timeframe, Timestamp};
 
@@ -116,6 +117,29 @@ struct Forming {
     ask: Qty,
     delta_high: Qty,
     delta_low: Qty,
+    path_known: bool,
+}
+
+impl Forming {
+    fn new(t: Timestamp, source: AggressorSource) -> Self {
+        Self {
+            t,
+            source,
+            cells: BTreeMap::new(),
+            changed: BTreeSet::new(),
+            bid: Qty::ZERO,
+            ask: Qty::ZERO,
+            delta_high: Qty::ZERO,
+            delta_low: Qty::ZERO,
+            path_known: true,
+        }
+    }
+
+    fn take_source(&mut self, source: AggressorSource) {
+        if self.source == AggressorSource::Exchange {
+            self.source = source;
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -180,19 +204,10 @@ impl FootprintBuilder {
             _ => self.current.take().map(|c| self.bar_of(&c, None)),
         };
         let row = self.row_of(trade.price);
-        let cur = self.current.get_or_insert_with(|| Forming {
-            t: key,
-            source: trade.aggressor_source,
-            cells: BTreeMap::new(),
-            changed: BTreeSet::new(),
-            bid: Qty::ZERO,
-            ask: Qty::ZERO,
-            delta_high: Qty::ZERO,
-            delta_low: Qty::ZERO,
-        });
-        if cur.source == AggressorSource::Exchange {
-            cur.source = trade.aggressor_source;
-        }
+        let cur = self
+            .current
+            .get_or_insert_with(|| Forming::new(key, trade.aggressor_source));
+        cur.take_source(trade.aggressor_source);
         let cell = cur.cells.entry(row).or_insert(RowVolume::ZERO);
         cell.trades = cell.trades.saturating_add(1);
         if side {
@@ -206,6 +221,41 @@ impl FootprintBuilder {
         cur.delta_high = cur.delta_high.max(delta);
         cur.delta_low = cur.delta_low.min(delta);
         cur.changed.insert(row);
+        closed
+    }
+
+    pub fn push_minute(&mut self, minute: &ProfileMinute) -> Option<FootprintBar> {
+        let sided: Vec<&MinuteRow> = minute
+            .rows
+            .iter()
+            .filter(|r| r.buy_trades > 0 || r.sell_trades > 0)
+            .collect();
+        if sided.is_empty() {
+            return None;
+        }
+        let key = self.key_of(minute.t);
+        let closed = match &self.current {
+            Some(cur) if cur.t == key => None,
+            _ => self.current.take().map(|c| self.bar_of(&c, None)),
+        };
+        let rows: Vec<i64> = sided.iter().map(|r| self.row_of(r.price)).collect();
+        let cur = self
+            .current
+            .get_or_insert_with(|| Forming::new(key, minute.aggressor_source));
+        cur.take_source(minute.aggressor_source);
+        cur.path_known = false;
+        for (r, row) in sided.into_iter().zip(rows) {
+            let cell = cur.cells.entry(row).or_insert(RowVolume::ZERO);
+            cell.trades = cell
+                .trades
+                .saturating_add(r.buy_trades)
+                .saturating_add(r.sell_trades);
+            cell.ask = cell.ask + r.buy;
+            cell.bid = cell.bid + r.sell;
+            cur.ask = cur.ask + r.buy;
+            cur.bid = cur.bid + r.sell;
+            cur.changed.insert(row);
+        }
         closed
     }
 
@@ -237,8 +287,8 @@ impl FootprintBuilder {
             bucket: self.row,
             poc,
             cells,
-            delta_high: Some(f.delta_high),
-            delta_low: Some(f.delta_low),
+            delta_high: f.path_known.then_some(f.delta_high),
+            delta_low: f.path_known.then_some(f.delta_low),
             aggressor_source: f.source,
         }
     }

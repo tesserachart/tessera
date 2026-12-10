@@ -30,6 +30,7 @@ use super::print_bars::{FlowBar, PRINT_BAR_SIZE_MAX, PrintBarBuilder, PrintBars}
 use super::profile::{DEFAULT_VALUE_AREA, ProfileBuilder, VolumeProfile, auto_row_ticks};
 use super::tpo::{MAX_TPO_MINUTES, TpoClock, TpoProfile, tpo_clock, tpo_profile};
 use crate::aggregate::{FootprintBuilder, bar_range, regroup};
+use crate::hub::minutes::FlowPiece;
 use crate::hub::{CHUNK, Gaps, MarketHub, Pulls, PumpKey, Read};
 use crate::io::{
     BigTrade, BigTradeMode, BigTradeOutcome, BigTradeRule, BigTradeThreshold, BigTradeTier,
@@ -111,6 +112,10 @@ async fn each_held_print(
         .map_err(market_error)
 }
 
+fn whole_minutes(tf: Timeframe) -> bool {
+    tf.nanos() % NANOS_PER_MINUTE == 0
+}
+
 fn stretch(from: Timestamp, to: Timestamp) -> tessera_store::ticks::Span {
     tessera_store::ticks::Span::new(from.0, to.0)
 }
@@ -180,10 +185,19 @@ pub(crate) async fn footprint_bars(
         let start = range(wanted[0]).0;
         let mut b = FootprintBuilder::new(ask.tf, ask.calendar, row(ask.base_ticks));
         let mut bars = Vec::new();
-        let r = hub
-            .read_prints(ask.id, start, end, ask.pulls, |t| bars.extend(b.push(t)))
+        let r = if whole_minutes(ask.tf) {
+            hub.read_flow(ask.id, start, end, ask.now, ask.pulls, |p| {
+                bars.extend(match p {
+                    FlowPiece::Print(t) => b.push(t),
+                    FlowPiece::Minute(m) => b.push_minute(m),
+                });
+            })
             .await
-            .map_err(market_error)?;
+        } else {
+            hub.read_prints(ask.id, start, end, ask.pulls, |t| bars.extend(b.push(t)))
+                .await
+        }
+        .map_err(market_error)?;
         bars.extend(b.current());
         bars.retain(|b| wanted.contains(&b.t));
         read += r.prints;
@@ -565,8 +579,8 @@ impl GetVolumeProfile {
         &self,
         s: &Subject,
         b: &mut ProfileBuilder,
-        from: Timestamp,
-        to: Timestamp,
+        (from, to): (Timestamp, Timestamp),
+        now: Timestamp,
         pulls: Pulls,
         source: &mut Option<AggressorSource>,
     ) -> Result<Read, ToolError> {
@@ -575,7 +589,10 @@ impl GetVolumeProfile {
         }
         let read = self
             .hub
-            .read_prints(&s.id, from, to, pulls, |t| b.push_trade(t))
+            .read_flow(&s.id, from, to, now, pulls, |p| match p {
+                FlowPiece::Print(t) => b.push_trade(t),
+                FlowPiece::Minute(m) => b.push_minute(m),
+            })
             .await
             .map_err(market_error)?;
         *source = read.aggressor_source.or(*source);
@@ -603,7 +620,7 @@ impl GetVolumeProfile {
             }
             let mut b = ProfileBuilder::new(s.spec.tick_size);
             let read = self
-                .read_into(s, &mut b, p.from, p.to, pulls, source)
+                .read_into(s, &mut b, (p.from, p.to), now, pulls, source)
                 .await?;
             let b = Arc::new(b);
             if read.gaps.is_empty() {
@@ -629,7 +646,7 @@ impl GetVolumeProfile {
             None => (p.from, ProfileBuilder::new(s.spec.tick_size)),
         };
         let head = self
-            .read_into(s, &mut b, read_to, cut, pulls, source)
+            .read_into(s, &mut b, (read_to, cut), now, pulls, source)
             .await?;
         if head.gaps.is_empty() && cut > read_to {
             let mut open = self.open.lock();
@@ -644,7 +661,9 @@ impl GetVolumeProfile {
                 },
             );
         }
-        let tail = self.read_into(s, &mut b, cut, p.to, pulls, source).await?;
+        let tail = self
+            .read_into(s, &mut b, (cut, p.to), now, pulls, source)
+            .await?;
         Ok(Measured {
             builder: Arc::new(b),
             gaps: head.gaps.merged(tail.gaps),

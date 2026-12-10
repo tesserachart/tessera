@@ -5,6 +5,7 @@ use tessera_core::capabilities::MarketCapabilities;
 use tessera_core::health::{HealthStatus, ProviderHealth};
 use tessera_core::instrument::{AssetClass, ContractSpec, ExchangeContract, Instrument};
 use tessera_core::market::{Bar, BookSnapshot, Quote, Trade};
+use tessera_core::profile_minute::ProfileMinute;
 use tessera_core::{InstrumentId, Price, Qty, Timeframe, Timestamp};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -314,6 +315,21 @@ pub trait MarketDataProvider: Send + Sync + 'static {
     async fn replay_trades(&self, req: TradesRequest) -> Result<Vec<Trade>, MarketError> {
         Err(MarketError::Unsupported(format!(
             "{} replays no prints of {}",
+            self.id(),
+            req.instrument
+        )))
+    }
+
+    fn serves_profile_minutes(&self) -> bool {
+        false
+    }
+
+    async fn replay_profile_minutes(
+        &self,
+        req: TradesRequest,
+    ) -> Result<Vec<ProfileMinute>, MarketError> {
+        Err(MarketError::Unsupported(format!(
+            "{} replays no volume-profile minutes of {}",
             self.id(),
             req.instrument
         )))

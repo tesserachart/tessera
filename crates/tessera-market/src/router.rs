@@ -277,6 +277,7 @@ pub struct MarketRouter {
     replays: RwLock<Option<Arc<Replays>>>,
     paces: Paces,
     foreground: Gate,
+    minute_fills: Gate,
 }
 
 impl std::fmt::Debug for MarketRouter {
@@ -356,11 +357,16 @@ impl MarketRouter {
             replays: RwLock::new(None),
             paces: Paces::default(),
             foreground: Gate::default(),
+            minute_fills: Gate::default(),
         })
     }
 
     pub fn foreground(&self) -> &Gate {
         &self.foreground
+    }
+
+    pub fn minute_fills(&self) -> &Gate {
+        &self.minute_fills
     }
 
     pub fn paces(&self) -> &Paces {

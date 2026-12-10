@@ -1,0 +1,464 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Weak};
+
+use parking_lot::Mutex;
+use tessera_core::market::Trade;
+use tessera_core::profile_minute::{ProfileMinute, minute_after, minute_of};
+use tessera_core::time::NANOS_PER_HOUR;
+use tessera_core::{InstrumentId, Timestamp};
+use tessera_store::ticks::{Span, holes};
+
+use super::disk::Disk;
+use super::gaps::session_parts;
+use super::{Flow, MarketHub, Pulls, Read, disk_of, once_served};
+use crate::provider::{MarketError, TradesRequest};
+use crate::router::MarketRouter;
+use crate::saved::{Contract, by_trade_date};
+
+pub const FIRST_MINUTE_ASK: i64 = 3 * NANOS_PER_HOUR;
+pub const MINUTE_ASK: i64 = 24 * NANOS_PER_HOUR;
+
+#[derive(Clone, Copy, Debug)]
+pub enum FlowPiece<'a> {
+    Print(&'a Trade),
+    Minute(&'a ProfileMinute),
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct MinuteFills(Mutex<HashMap<Contract, Arc<Mutex<Fill>>>>);
+
+impl MinuteFills {
+    fn of(&self, contract: &Contract) -> Arc<Mutex<Fill>> {
+        Arc::clone(self.0.lock().entry(contract.clone()).or_default())
+    }
+}
+
+#[derive(Debug, Default)]
+struct Fill {
+    wanted: Vec<Span>,
+    asking: Option<Span>,
+    by_ticks: Vec<Span>,
+    through: Option<i64>,
+    running: bool,
+    asks: u32,
+}
+
+fn sorted_union(spans: impl IntoIterator<Item = Span>) -> Vec<Span> {
+    let mut all: Vec<Span> = spans.into_iter().filter(|s| !s.is_empty()).collect();
+    all.sort_by_key(|s| s.start);
+    let mut out: Vec<Span> = Vec::with_capacity(all.len());
+    for s in all {
+        match out.last_mut() {
+            Some(last) if last.end >= s.start => last.end = last.end.max(s.end),
+            _ => out.push(s),
+        }
+    }
+    out
+}
+
+fn minus(spans: &[Span], cut: &[Span]) -> Vec<Span> {
+    spans.iter().flat_map(|s| holes(cut, *s)).collect()
+}
+
+fn within(spans: &[Span], part: Span) -> Vec<Span> {
+    spans
+        .iter()
+        .map(|s| Span::new(s.start.max(part.start), s.end.min(part.end)))
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+impl Fill {
+    fn ticks_only(&self) -> Vec<Span> {
+        let after = self.through.map(|t| Span::new(t, i64::MAX));
+        sorted_union(self.by_ticks.iter().copied().chain(after))
+    }
+
+    fn want(&mut self, spans: &[Span]) -> bool {
+        let skip = sorted_union(self.ticks_only().into_iter().chain(self.asking));
+        let fresh = minus(spans, &skip);
+        if fresh.is_empty() {
+            return false;
+        }
+        self.wanted = sorted_union(self.wanted.drain(..).chain(fresh));
+        let start = !self.running;
+        self.running = true;
+        start
+    }
+
+    fn busy(&self) -> bool {
+        self.running && (self.asking.is_some() || !self.wanted.is_empty())
+    }
+
+    fn next(&mut self, calendar: tessera_core::session::SessionCalendar) -> Option<Span> {
+        let Some(newest) = self.wanted.iter().copied().max_by_key(|s| s.end) else {
+            self.running = false;
+            return None;
+        };
+        let size = if self.asks == 0 {
+            FIRST_MINUTE_ASK
+        } else {
+            MINUTE_ASK
+        };
+        let day = by_trade_date(calendar, newest)
+            .last()
+            .map_or(newest, |(_, part)| *part);
+        let chunk = Span::new(day.start.max(newest.end - size), newest.end);
+        self.wanted = minus(&self.wanted, &[chunk]);
+        self.asking = Some(chunk);
+        self.asks += 1;
+        Some(chunk)
+    }
+
+    fn answered(&mut self, chunk: Span, covered_to: i64) {
+        self.asking = None;
+        let uncovered = Span::new(covered_to.max(chunk.start), chunk.end);
+        self.by_ticks = sorted_union(self.by_ticks.drain(..).chain([uncovered]));
+    }
+
+    fn published(&mut self, chunk: Span, minutes: &[ProfileMinute]) -> i64 {
+        let newest = minutes.iter().map(|m| m.end().0).max();
+        if let Some(n) = newest {
+            self.through = Some(self.through.map_or(n, |t| t.max(n)));
+        }
+        if self.through.is_some_and(|t| chunk.end <= t) {
+            chunk.end
+        } else {
+            newest.unwrap_or(chunk.start).clamp(chunk.start, chunk.end)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    Minutes,
+    Prints,
+    Held,
+}
+
+fn plan(
+    from: Timestamp,
+    to: Timestamp,
+    now: Timestamp,
+    covered: &[Span],
+    calendar: tessera_core::session::SessionCalendar,
+    ticks_only: &[Span],
+) -> Vec<(Span, Source)> {
+    let lo = minute_after(from).min(to);
+    let hi = minute_of(to.min(now)).max(lo);
+    let mut out = vec![
+        (Span::new(from.0, lo.0), Source::Prints),
+        (Span::new(hi.0, to.0), Source::Prints),
+    ];
+    let middle = Span::new(lo.0, hi.0);
+    out.extend(
+        within(covered, middle)
+            .into_iter()
+            .map(|s| (s, Source::Minutes)),
+    );
+    for hole in holes(covered, middle) {
+        for part in session_parts(calendar, hole) {
+            let ticks = within(ticks_only, part);
+            out.extend(ticks.iter().map(|s| (*s, Source::Prints)));
+            out.extend(holes(&ticks, part).into_iter().map(|s| (s, Source::Held)));
+        }
+    }
+    out.retain(|(s, _)| !s.is_empty());
+    out.sort_by_key(|(s, _)| s.start);
+    out
+}
+
+impl MarketHub {
+    pub(crate) async fn read_flow(
+        &self,
+        id: &InstrumentId,
+        from: Timestamp,
+        to: Timestamp,
+        now: Timestamp,
+        pulls: Pulls,
+        mut f: impl FnMut(FlowPiece<'_>),
+    ) -> Result<Read, MarketError> {
+        let Some(disk) = self.minute_disk(id).await else {
+            return self
+                .read_prints(id, from, to, pulls, |t| f(FlowPiece::Print(t)))
+                .await;
+        };
+        let fill = self.minute_fill_of(&disk);
+        let covered = {
+            let (d, span) = (disk.clone(), Span::new(from.0, to.0));
+            tokio::task::spawn_blocking(move || {
+                d.saved
+                    .store()
+                    .minutes_covered(d.contract.key(), span.start, span.end)
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default()
+        };
+        let ticks_only = fill.lock().ticks_only();
+        let pieces = plan(from, to, now, &covered, disk.calendar, &ticks_only);
+        let mut read = Read::default();
+        let mut pending = Vec::new();
+        for (span, source) in pieces {
+            let (lo, hi) = (Timestamp(span.start), Timestamp(span.end));
+            match source {
+                Source::Minutes => {
+                    let d = disk.clone();
+                    let minutes = tokio::task::spawn_blocking(move || {
+                        d.saved
+                            .store()
+                            .read_minutes(d.contract.key(), span.start, span.end)
+                    })
+                    .await
+                    .map_err(|e| {
+                        MarketError::Unavailable(format!("saved minutes were not read: {e}"))
+                    })?
+                    .map_err(|e| {
+                        MarketError::Unavailable(format!("saved minutes were not read: {e}"))
+                    })?;
+                    for m in &minutes {
+                        read.prints += m.rows.len() as u64;
+                        read.aggressor_source = read.aggressor_source.or(Some(m.aggressor_source));
+                        f(FlowPiece::Minute(m));
+                    }
+                }
+                Source::Prints | Source::Held => {
+                    let asked = if source == Source::Held {
+                        Pulls::Never
+                    } else {
+                        pulls
+                    };
+                    let r = self
+                        .read_prints(id, lo, hi, asked, |t| f(FlowPiece::Print(t)))
+                        .await?;
+                    read.prints += r.prints;
+                    read.seq = read.seq.max(r.seq);
+                    read.aggressor_source = read.aggressor_source.or(r.aggressor_source);
+                    read.filling |= r.filling;
+                    if source == Source::Held {
+                        pending.extend(r.gaps.spans().iter().copied());
+                    }
+                    read.gaps = std::mem::take(&mut read.gaps).merged(r.gaps);
+                }
+            }
+        }
+        let wanted: Vec<Span> = sorted_union(pending)
+            .into_iter()
+            .filter_map(|s| pulls.within(s))
+            .collect();
+        if !wanted.is_empty() {
+            let start = fill.lock().want(&wanted);
+            if start {
+                self.spawn_minute_fill(disk, id.clone(), fill.clone());
+            }
+        }
+        read.filling |= !read.gaps.is_empty() && fill.lock().busy();
+        Ok(read)
+    }
+
+    pub async fn each_flow(
+        &self,
+        id: &InstrumentId,
+        from: Timestamp,
+        to: Timestamp,
+        now: Timestamp,
+        f: impl FnMut(FlowPiece<'_>),
+    ) -> Result<Read, MarketError> {
+        self.read_flow(id, from, to, now, Pulls::ALWAYS, f).await
+    }
+
+    async fn minute_disk(&self, id: &InstrumentId) -> Option<Disk> {
+        let saved = self.saved_trades()?;
+        let p = self.router().route(id).ok()?;
+        if !p.serves_profile_minutes() {
+            return None;
+        }
+        disk_of(self.router(), &saved, id)
+            .await
+            .filter(|d| !d.contract.is_replay())
+    }
+
+    fn minute_fill_of(&self, disk: &Disk) -> Arc<Mutex<Fill>> {
+        self.minute_fills.of(&disk.contract)
+    }
+
+    fn spawn_minute_fill(&self, disk: Disk, id: InstrumentId, fill: Arc<Mutex<Fill>>) {
+        let router = Arc::clone(self.router());
+        let flow = self.recorded(&id).map(|f| Arc::downgrade(&f));
+        tokio::spawn(async move {
+            run_fill(&router, &disk, &id, &fill, flow.as_ref()).await;
+        });
+    }
+}
+
+async fn run_fill(
+    router: &Arc<MarketRouter>,
+    disk: &Disk,
+    id: &InstrumentId,
+    fill: &Mutex<Fill>,
+    flow: Option<&Weak<Flow>>,
+) {
+    let _foreground = router.foreground().enter();
+    let _minutes = router.minute_fills().enter();
+    loop {
+        let next = fill.lock().next(disk.calendar);
+        let Some(chunk) = next else {
+            return;
+        };
+        let req = TradesRequest {
+            instrument: id.clone(),
+            from: Some(Timestamp(chunk.start)),
+            to: Some(Timestamp(chunk.end)),
+            limit: None,
+        };
+        let answer = once_served(router, id, || async {
+            let p = router.route_async(id).await?;
+            p.replay_profile_minutes(req.clone()).await
+        })
+        .await;
+        let covered_to = match answer {
+            Ok(minutes) => {
+                let covered_to = fill.lock().published(chunk, &minutes);
+                let covered = Span::new(chunk.start, covered_to);
+                let d = disk.clone();
+                let saved = tokio::task::spawn_blocking(move || {
+                    for (date, part) in by_trade_date(d.calendar, covered) {
+                        d.saved
+                            .store()
+                            .write_minutes(d.contract.key(), date, &minutes, part)?;
+                    }
+                    Ok::<(), tessera_store::StoreError>(())
+                })
+                .await;
+                match saved {
+                    Ok(Ok(())) => covered_to,
+                    other => {
+                        tracing::warn!(%id, ?other, "volume-profile minutes were not saved");
+                        chunk.start
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::info!(%id, error = %e, "the connection gave no volume-profile minutes; prints stand in");
+                chunk.start
+            }
+        };
+        fill.lock().answered(chunk, covered_to);
+        if let Some(f) = flow.and_then(Weak::upgrade) {
+            f.filled.send_modify(|n| *n += 1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tessera_core::session::SessionCalendar;
+    use tessera_core::time::NANOS_PER_MINUTE;
+
+    const CAL: SessionCalendar = SessionCalendar::CmeEquityIndex;
+    const M: i64 = NANOS_PER_MINUTE;
+
+    fn at(s: &str) -> Timestamp {
+        Timestamp::parse(s).unwrap()
+    }
+
+    #[test]
+    fn a_read_takes_whole_minutes_from_minutes_and_its_edges_from_prints() {
+        let from = at("2026-10-07T10:00:30-04:00");
+        let to = at("2026-10-07T10:30:00-04:00");
+        let now = at("2026-10-07T10:20:40-04:00");
+        let covered = [Span::new(from.0 - 10 * M, from.0 + 10 * M)];
+        let p = plan(from, to, now, &covered, CAL, &[]);
+        let lo = from.0 + 30 * 1_000_000_000;
+        let hi = at("2026-10-07T10:20:00-04:00").0;
+        assert_eq!(
+            p,
+            vec![
+                (Span::new(from.0, lo), Source::Prints),
+                (Span::new(lo, from.0 + 10 * M), Source::Minutes),
+                (Span::new(from.0 + 10 * M, hi), Source::Held),
+                (Span::new(hi, to.0), Source::Prints),
+            ],
+            "the forming minute and everything after it are prints"
+        );
+        let after = [Span::new(hi - 5 * M, i64::MAX)];
+        let p = plan(from, to, now, &covered, CAL, &after);
+        assert_eq!(p[2], (Span::new(from.0 + 10 * M, hi - 5 * M), Source::Held));
+        assert_eq!(p[3], (Span::new(hi - 5 * M, hi), Source::Prints));
+    }
+
+    #[test]
+    fn closed_hours_are_never_asked() {
+        let from = at("2026-10-07T16:00:00-04:00");
+        let to = at("2026-10-07T19:00:00-04:00");
+        let p = plan(from, to, to, &[], CAL, &[]);
+        assert_eq!(
+            p,
+            vec![
+                (
+                    Span::new(from.0, at("2026-10-07T17:00:00-04:00").0),
+                    Source::Held
+                ),
+                (
+                    Span::new(at("2026-10-07T18:00:00-04:00").0, to.0),
+                    Source::Held
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_fill_asks_newest_first_small_then_a_day_and_never_twice() {
+        let mut fill = Fill::default();
+        let open = at("2026-10-05T18:00:00-04:00").0;
+        let now = at("2026-10-07T11:00:00-04:00").0;
+        assert!(fill.want(&[Span::new(open, now)]));
+        assert!(!fill.want(&[Span::new(open, now)]), "one fill at a time");
+        let first = fill.next(CAL).unwrap();
+        assert_eq!(first, Span::new(now - FIRST_MINUTE_ASK, now));
+        assert!(
+            !fill.want(&[first]),
+            "a span being asked is not wanted again"
+        );
+        let minutes = [ProfileMinute {
+            t: Timestamp(now - 2 * M),
+            rows: Vec::new(),
+            aggressor_source: tessera_core::market::AggressorSource::ReplayMapped,
+        }];
+        let covered_to = fill.published(first, &minutes);
+        assert_eq!(
+            covered_to,
+            now - M,
+            "the minutes not yet published stay for prints"
+        );
+        fill.answered(first, covered_to);
+        let second = fill.next(CAL).unwrap();
+        assert_eq!(
+            second,
+            Span::new(at("2026-10-06T18:00:00-04:00").0, first.start),
+            "then the rest of that trade date"
+        );
+        assert_eq!(
+            fill.published(second, &[]),
+            second.end,
+            "older than what was published"
+        );
+        fill.answered(second, second.end);
+        let third = fill.next(CAL).unwrap();
+        assert_eq!(
+            third,
+            Span::new(open, second.start),
+            "then the trade date before"
+        );
+        fill.answered(third, third.end);
+        assert_eq!(fill.next(CAL), None);
+        assert!(!fill.busy());
+        assert!(
+            !fill.want(&[Span::new(now - M, now)]),
+            "published-after is prints"
+        );
+        assert_eq!(fill.ticks_only(), vec![Span::new(now - M, i64::MAX)]);
+    }
+}

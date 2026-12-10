@@ -11,6 +11,7 @@ pub mod level_history;
 mod local;
 pub mod mcp_clients;
 pub mod migrate;
+pub mod minutes;
 pub mod repos;
 pub mod ticks;
 

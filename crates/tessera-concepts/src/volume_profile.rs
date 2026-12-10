@@ -9,6 +9,7 @@ use tessera_core::session::TradingSession;
 use tessera_core::{InstrumentId, Price, Timestamp};
 use tessera_market::MarketError;
 use tessera_market::hub::MarketHub;
+use tessera_market::hub::minutes::FlowPiece;
 use tessera_market::io::ProfilePeriod;
 use tessera_market::orderflow::periods::recent_periods;
 use tessera_market::orderflow::profile::{DEFAULT_VALUE_AREA, ProfileBuilder};
@@ -82,7 +83,10 @@ impl VolumeProfileLevels {
         let b = &mut into.builder;
         let read = self
             .hub
-            .each_print(id, from, to, |t| b.push_trade(t))
+            .each_flow(id, from, to, self.clock.now(), |p| match p {
+                FlowPiece::Print(t) => b.push_trade(t),
+                FlowPiece::Minute(m) => b.push_minute(m),
+            })
             .await?;
         into.partial |= !read.gaps.is_empty();
         Ok(())

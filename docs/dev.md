@@ -203,7 +203,9 @@ typecheck, eslint, knip, vitest, perf, cargo-test, shell and smoke. `e2e-agent` 
 order-flow-5m` measures NQ 5m with VWAP, the volume profile, Delta and CVD and the footprint against its own
   baseline; `--scenes cold,warm,added` adds each study in turn to a cold chart; `--calls` lists the desk's slow tool
   calls by tool. `--save` writes the baseline; a pull request that claims a loading time cites the bench before and
-  after.
+  after. The fake login answers volume-profile minutes at their live wire size (#623: 150 bytes a minute and 41 a
+  price, against 175 a print), paced on the same line; `TESSERA_TEST_PROFILE_MINUTES=off` measures the same build on
+  ticks alone.
 - **One target directory per checkout.** Checkouts that share a `CARGO_TARGET_DIR` get each other's builds. The
   launchers claim the directory for their checkout and check `build-info`; a runtime built from another checkout
   exits with status 4 (`TESSERA_EXPECT_CHECKOUT`).
@@ -284,6 +286,7 @@ The sim's knobs:
 | `TESSERA_TEST_RITHMIC=dropped`                    | The fake Rithmic login logs in, then reads as dropped and reconnecting on its 2nd try.      |
 | `TESSERA_TEST_HISTORY_MS=<ms>`                    | With `MARKET=rithmic`, each bar or tick replay of the fake login takes that long.           |
 | `TESSERA_TEST_PRINTS_PER_SECOND=<n>`              | With `MARKET=rithmic`, tick replays then send `n` prints a second, shared by all at once.   |
+| `TESSERA_TEST_PROFILE_MINUTES=off`                | With `MARKET=rithmic`, the fake login serves no volume-profile minutes: history is ticks.   |
 | `TESSERA_TEST_TRADES=replay`                      | No trade history; prints replay on request, as on Rithmic.                                  |
 | `TESSERA_TEST_NOW=<RFC 3339>`                     | Freeze the clock at that instant.                                                           |
 | `TESSERA_TEST_STORED=<start>/<end>,…`             | Store the mock's prints of these spans before serving.                                      |

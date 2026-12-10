@@ -27,6 +27,7 @@ pub enum Template {
     TimeBarUpdate,
     TimeBarReplay,
     TickBarReplay,
+    VolumeProfileMinuteBars,
     AccountRead(i32),
     OrderEntry(i32),
 }
@@ -47,6 +48,7 @@ impl Template {
             Template::TimeBarUpdate => 200,
             Template::TimeBarReplay => 202,
             Template::TickBarReplay => 206,
+            Template::VolumeProfileMinuteBars => 208,
             Template::AccountRead(id) | Template::OrderEntry(id) => id,
         }
     }

@@ -32,6 +32,12 @@ pub const TICK_MIGRATIONS: &[Migration] = &[
         sql: include_str!("../migrations/ticks/0002_history.sql"),
         earlier_checksums: &[],
     },
+    Migration {
+        version: 3,
+        name: "minutes",
+        sql: include_str!("../migrations/ticks/0003_minutes.sql"),
+        earlier_checksums: &[],
+    },
 ];
 
 const SETUP: Setup = Setup {
@@ -120,7 +126,7 @@ pub struct SavedContract {
 
 #[derive(Debug)]
 pub struct TickStore {
-    db: LocalDb,
+    pub(crate) db: LocalDb,
 }
 
 impl TickStore {
@@ -322,6 +328,10 @@ impl TickStore {
                 "SELECT trade_date FROM tick_coverage WHERE source = ?1 AND instrument = ?2
                  UNION
                  SELECT trade_date FROM tick_blocks WHERE source = ?1 AND instrument = ?2
+                 UNION
+                 SELECT trade_date FROM minute_coverage WHERE source = ?1 AND instrument = ?2
+                 UNION
+                 SELECT trade_date FROM minute_blocks WHERE source = ?1 AND instrument = ?2
                  ORDER BY 1 DESC",
             )?;
             stmt.query_map(params![key.source, key.instrument], |r| r.get(0))?
@@ -333,14 +343,19 @@ impl TickStore {
             if protected.contains(&d) {
                 continue;
             }
-            tx.execute(
-                "DELETE FROM tick_blocks WHERE source = ?1 AND instrument = ?2 AND trade_date = ?3",
-                params![key.source, key.instrument, date],
-            )?;
-            tx.execute(
-                "DELETE FROM tick_coverage WHERE source = ?1 AND instrument = ?2 AND trade_date = ?3",
-                params![key.source, key.instrument, date],
-            )?;
+            for table in [
+                "tick_blocks",
+                "tick_coverage",
+                "minute_blocks",
+                "minute_coverage",
+            ] {
+                tx.execute(
+                    &format!(
+                        "DELETE FROM {table} WHERE source = ?1 AND instrument = ?2 AND trade_date = ?3"
+                    ),
+                    params![key.source, key.instrument, date],
+                )?;
+            }
             gone.push(d);
         }
         tx.commit()?;
