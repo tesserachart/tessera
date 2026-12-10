@@ -15,7 +15,8 @@ use tessera_core::time::NANOS_PER_MINUTE;
 use tessera_core::{InstrumentId, Price, Qty, Timeframe, Timestamp};
 use tessera_market::aggregate::aggregate;
 use tessera_market::history::{
-    BarCache, BarsWritten, FILL_SESSIONS_PER_REQUEST, HistoryKept, Read, SETTLE, fill_sessions,
+    BarCache, BarsWritten, FILL_SESSIONS_PER_REQUEST, HistoryKept, Read, SETTLE, TAIL_FRESH,
+    fill_sessions,
 };
 use tessera_market::{
     BarSeries, BarsRequest, LiveBar, MarketDataProvider, MarketError, MarketRouter, MarketStream,
@@ -29,6 +30,18 @@ const REFUSAL: &str = "Rithmic refused the bar replay: permission denied (code 1
 
 fn et(s: &str) -> Timestamp {
     Timestamp::parse(s).unwrap()
+}
+
+fn trades_between(from: i64, to: i64) -> bool {
+    from < to
+        && CAL
+            .sessions_between(
+                CAL.trade_date(Timestamp(from)),
+                CAL.trade_date(Timestamp(to - 1)),
+            )
+            .iter()
+            .flat_map(|s| s.segments.iter())
+            .any(|w| w.start.0 < to && w.end.0 > from)
 }
 
 struct Fake {
@@ -310,6 +323,25 @@ async fn a_read_that_needs_only_bar_opens_reuses_the_forming_minutes_for_a_few_s
     assert_eq!(asked[0].from, Some(d.settled()));
 }
 
+#[tokio::test(start_paused = true)]
+async fn the_forming_minutes_go_stale_as_the_market_moves_not_as_the_wall_clock_does() {
+    let d = desk().await;
+    d.read(d.latest(Timeframe::M1, 300), Read::Recent).await;
+    d.fake.forget();
+    tokio::time::advance(Duration::from_secs(60)).await;
+    d.read(d.latest(Timeframe::M1, 300), Read::Recent).await;
+    assert_eq!(
+        d.fake.requests(),
+        vec![],
+        "a slow machine is no reason to ask for the same minutes again"
+    );
+    d.clock.advance(TAIL_FRESH);
+    d.read(d.latest(Timeframe::M1, 300), Read::Recent).await;
+    let asked = d.fake.requests();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(asked[0].from, Some(d.settled()));
+}
+
 #[tokio::test]
 async fn reads_at_once_share_one_ask_for_the_forming_minutes() {
     let d = desk_with(|f| f.delay = Duration::from_millis(50)).await;
@@ -467,6 +499,63 @@ async fn only_the_holes_are_fetched() {
     assert_eq!(all.bars, want);
 }
 
+#[tokio::test]
+async fn a_read_never_asks_the_connection_for_hours_the_market_is_closed() {
+    let d = desk().await;
+    let sessions = CAL.last_sessions(noon(), 5);
+    let (earlier, today) = sessions.split_at(4);
+    for s in earlier {
+        let day = BarsRequest {
+            instrument: d.id.clone(),
+            tf: Timeframe::M1,
+            from: Some(s.open),
+            to: Some(Timestamp(s.close.0 - 1)),
+            limit: None,
+            rth_only: false,
+        };
+        d.read(day, Read::Through).await;
+    }
+    d.fake.forget();
+    let reach = d.read(d.latest(Timeframe::M5, 1_000), Read::Through).await;
+    assert_eq!(reach.bars.len(), 1_000);
+    assert!(
+        reach.bars[0].t < earlier[2].open,
+        "the read reaches back across a weekend and the daily halts"
+    );
+    let asked = d.fake.requests();
+    assert!(!asked.is_empty(), "today's minutes are still asked");
+    for r in &asked {
+        assert!(
+            r.from.is_some_and(|f| f >= today[0].open),
+            "only today's trading is missing, yet {r:?} was asked"
+        );
+    }
+    d.fake.forget();
+    let kept = d.read(d.latest(Timeframe::M5, 1_000), Read::Kept).await;
+    assert_eq!(
+        d.fake.requests(),
+        vec![],
+        "what is kept reads back across the closed hours without asking"
+    );
+    let native = d
+        .conn
+        .get_bars(d.latest(Timeframe::M5, 1_000))
+        .await
+        .unwrap();
+    assert_eq!(reach.bars, native.bars);
+    let settled = d
+        .conn
+        .get_bars(BarsRequest {
+            to: kept.bars.last().map(|b| b.t),
+            ..d.latest(Timeframe::M5, 1_000)
+        })
+        .await
+        .unwrap();
+    let (forming, whole) = kept.bars.split_last().unwrap();
+    assert_eq!(whole, &settled.bars[..whole.len()]);
+    assert_eq!(forming.t, settled.bars.last().unwrap().t);
+}
+
 fn written_spans(
     rx: &mut tokio::sync::broadcast::Receiver<BarsWritten>,
 ) -> Vec<(Timestamp, Timestamp)> {
@@ -510,9 +599,8 @@ async fn bars_written_is_sent_once_per_stored_span() {
     d.read(page, Read::Through).await;
     let stored = written_spans(&mut written);
     assert_eq!(stored.len(), 1, "{stored:?}");
-    assert_eq!(
-        stored[0].1,
-        Timestamp(first),
+    assert!(
+        stored[0].1 <= Timestamp(first) && !trades_between(stored[0].1.0, first),
         "a scroll-back page is one span"
     );
 
@@ -760,7 +848,11 @@ async fn a_recent_stretch_the_connection_has_no_bars_for_is_asked_again() {
             .all(|r| r.from.unwrap().0 >= lag.0 - NANOS_PER_MINUTE)
     );
     let kept = d.store.covered(d.key()).unwrap();
-    assert!(kept.iter().all(|k| k.end <= lag.0), "{kept:?}");
+    assert!(
+        kept.iter()
+            .all(|k| !trades_between(k.start.max(lag.0), k.end)),
+        "{kept:?}"
+    );
     *d.fake.ends.lock() = None;
     let later = d.read(d.latest(Timeframe::M1, 300), Read::Through).await;
     assert_eq!(later.bars.last().unwrap().t, noon());
@@ -778,7 +870,12 @@ async fn a_recent_stretch_the_connection_has_no_bars_for_is_asked_again() {
     froms.dedup();
     assert_eq!(froms.len(), asked.len(), "a span asked twice: {asked:?}");
     let kept = d2.store.covered(d2.key()).unwrap();
-    assert_eq!(kept.last().unwrap().end, lag.0);
+    assert!(kept.iter().any(|k| k.end == lag.0), "{kept:?}");
+    assert!(
+        kept.iter()
+            .all(|k| !trades_between(k.start.max(lag.0), k.end)),
+        "{kept:?}"
+    );
 }
 
 #[tokio::test]

@@ -3,7 +3,8 @@ mod common;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use tessera_core::{Origin, Timestamp};
+use tessera_core::{InstrumentId, Origin, Timestamp};
+use tessera_market::saved::Contract;
 use tessera_protocol::tools::ToolErrorCode;
 use tessera_runtime::secrets::Secrets;
 use tessera_runtime::{Runtime, RuntimeConfig, RuntimeHandle};
@@ -98,6 +99,26 @@ async fn footprint_if_connected(inv: &Invoker) -> Option<Value> {
     }
 }
 
+async fn today_held_from_its_open(h: &RuntimeHandle, id: &InstrumentId) {
+    let saved = h.state.market.hub().saved_trades().unwrap();
+    let today = Contract::new(rithmic::CONNECTION_ID, id);
+    let open = Timestamp::parse(TODAY_OPENED).unwrap().0;
+    let forming = Timestamp::parse(UNSETTLED_FROM).unwrap().0;
+    let began = Instant::now();
+    loop {
+        saved.settle();
+        let missing = saved.store().missing(today.key(), open, forming).unwrap();
+        if missing.is_empty() {
+            return;
+        }
+        assert!(
+            began.elapsed() < SETTLED_WITHIN,
+            "today's prints are not all held after {SETTLED_WITHIN:?}: {missing:?}"
+        );
+        tokio::time::sleep(ASK_AGAIN).await;
+    }
+}
+
 fn footprint_ask() -> Value {
     json!({"instrument": "NQ", "tf": "1m", "limit": 200})
 }
@@ -183,7 +204,7 @@ async fn an_nq_footprint_shows_its_first_bars_within_seconds_and_a_second_open_a
         replays.asked()
     );
 
-    h.state.market.hub().saved_trades().unwrap().settle();
+    today_held_from_its_open(&h, &replays.asked()[0].0).await;
     let asked = replays.requests();
     let again = footprint(&inv).await;
     assert_eq!(again["filling"], false);
@@ -206,8 +227,10 @@ async fn an_nq_footprint_shows_its_first_bars_within_seconds_and_a_second_open_a
     let h = start(&data, &secrets, &replays).await;
     let inv = h.state.invoker.clone();
     let reopened = loop {
-        let fp = footprint(&inv).await;
-        if fp["filling"] == false && bars(&fp) == 200 {
+        if let Some(fp) = footprint_if_connected(&inv).await
+            && fp["filling"] == false
+            && bars(&fp) == 200
+        {
             break fp;
         }
         assert!(began.elapsed() < 2 * SETTLED_WITHIN);

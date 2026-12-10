@@ -1,5 +1,5 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -8,21 +8,50 @@ import { chromium, type Browser, type Page } from 'playwright';
 import type { PaintFrame } from '@tessera/chart';
 import { askRuntimeToExit, resolveRuntimeBinary, TEST_RUNTIME } from '../dev/runtime-bin.ts';
 
+const SCENES = {
+  'order-flow': {
+    tf: '1m',
+    template: 'Order flow',
+    layers: [],
+    baseline: 'load-baseline.json',
+  },
+  'order-flow-5m': {
+    tf: '5m',
+    template: null,
+    layers: ['vwap', 'volume_profile', 'delta', 'footprint'],
+    baseline: 'load-baseline.order-flow-5m.json',
+  },
+} as const satisfies Record<
+  string,
+  { tf: string; template: string | null; layers: readonly string[]; baseline: string }
+>;
+type SceneName = keyof typeof SCENES;
+
 const { values: args } = parseArgs({
   options: {
+    setup: { type: 'string', default: 'order-flow' },
     runs: { type: 'string', default: '3' },
-    tf: { type: 'string', default: '1m' },
+    tf: { type: 'string' },
     fill: { type: 'string', default: '8' },
     timeout: { type: 'string', default: '300' },
+    scenes: { type: 'string', default: 'cold,warm' },
+    calls: { type: 'boolean' },
+    log: { type: 'string' },
     shots: { type: 'string' },
     save: { type: 'boolean' },
     json: { type: 'boolean' },
   },
 });
 
+if (!(args.setup in SCENES)) {
+  console.error(`[bench] --setup is one of ${Object.keys(SCENES).join(', ')}`);
+  process.exit(2);
+}
+const scene = SCENES[args.setup as SceneName];
+
 const repo = resolve(import.meta.dirname, '../../..');
 const uiDir = join(repo, 'apps/desktop/dist');
-const baselinePath = join(repo, 'apps/desktop/bench/load-baseline.json');
+const baselinePath = join(repo, 'apps/desktop/bench', scene.baseline);
 
 // One live Rithmic connection (Apex, NQ, 26 Nov 2026, #606) answers a tick replay after about 1.2 s, then sends
 // about 9,000 prints a second, shared by every replay running at once.
@@ -33,23 +62,40 @@ const INSTRUMENT = 'NQ';
 const QUIET_MS = 3_000;
 const POLL_MS = 100;
 
-const STUDIES = [
+const ALL_STUDIES = [
   { key: 'bars', label: 'bars', kind: null },
   { key: 'footprint', label: 'footprint', kind: 'footprint' },
   { key: 'vp', label: 'VP day', kind: 'volume_profile' },
-  { key: 'cvd', label: 'CVD', kind: 'delta' },
+  { key: 'cvd', label: 'Delta/CVD', kind: 'delta' },
+  { key: 'vwap', label: 'VWAP', kind: 'vwap' },
   { key: 'bigTrades', label: 'big trades', kind: 'big_trades' },
 ] as const;
-type StudyKey = (typeof STUDIES)[number]['key'];
-const MODES = ['cold', 'warm'] as const;
-type Mode = (typeof MODES)[number];
+type StudyKey = (typeof ALL_STUDIES)[number]['key'];
+const TEMPLATE_KINDS: Record<string, readonly string[]> = {
+  'Order flow': ['footprint', 'volume_profile', 'big_trades', 'delta'],
+};
+const sceneKinds: readonly string[] = scene.template ? (TEMPLATE_KINDS[scene.template] ?? []) : scene.layers;
+const STUDIES = ALL_STUDIES.filter((s) => s.kind === null || sceneKinds.includes(s.kind));
+type Mode = 'cold' | 'warm' | 'added';
+const MODES = (['cold', 'warm', 'added'] as const).filter((m) => args.scenes.split(',').includes(m));
+if (MODES.length === 0 || (MODES.includes('warm') && !MODES.includes('cold'))) {
+  console.error('[bench] --scenes lists cold, warm or added; warm needs cold');
+  process.exit(2);
+}
+const ADD_QUIET_MS = 1_500;
 
 interface Timing {
   drawn: number | null;
   settled: number | null;
   refines: number;
 }
-type Sheet = Record<Mode, Record<StudyKey, Timing>>;
+type Sheet = Partial<Record<Mode, Partial<Record<StudyKey, Timing>>>>;
+
+interface Call {
+  name: string;
+  at: number;
+  ms: number | null;
+}
 
 interface Fill {
   days: number;
@@ -59,7 +105,8 @@ interface Fill {
 
 interface Run {
   sheet: Sheet;
-  fills: Record<Mode, Fill>;
+  fills: Partial<Record<Mode, Fill>>;
+  calls: Partial<Record<Mode, Call[]>>;
 }
 
 interface Baseline {
@@ -72,7 +119,8 @@ interface Baseline {
 interface Setup {
   instrument: string;
   tf: string;
-  template: string;
+  template?: string;
+  layers?: readonly string[];
   feed: typeof LIVE_FEED;
   fillDays: number;
   runs: number;
@@ -81,8 +129,8 @@ interface Setup {
 
 const setup: Setup = {
   instrument: INSTRUMENT,
-  tf: args.tf,
-  template: 'Order flow',
+  tf: args.tf ?? scene.tf,
+  ...(scene.template ? { template: scene.template } : { layers: scene.layers }),
   feed: LIVE_FEED,
   fillDays: Number(args.fill),
   runs: Number(args.runs),
@@ -108,9 +156,9 @@ class Sim {
     this.ticket = ready.ticket;
   }
 
-  static async start(dataDir: string): Promise<Sim> {
+  static async start(dataDir: string, log: string | null): Promise<Sim> {
     const child = spawn(bin, ['serve', '--port', '0', '--ui-dir', uiDir, '--data-dir', dataDir, '--launch-tickets'], {
-      stdio: ['pipe', 'pipe', 'ignore'],
+      stdio: ['pipe', 'pipe', log ? openSync(log, 'a') : 'ignore'],
       env: {
         ...process.env,
         TESSERA_TEST_MARKET: 'rithmic',
@@ -121,7 +169,7 @@ class Sim {
     const ready = await new Promise<{ port: number; token: string; ticket: string }>((done, fail) => {
       child.once('exit', (code) => fail(new Error(`the sim runtime exited (${String(code)})`)));
       const seen: { port?: number; token?: string; ticket?: string } = {};
-      createInterface({ input: child.stdout }).on('line', (line) => {
+      createInterface({ input: child.stdout! }).on('line', (line) => {
         try {
           Object.assign(seen, JSON.parse(line) as object);
         } catch {
@@ -197,18 +245,25 @@ function tradeDatesBefore(last: string, count: number, skip: number): { from: st
   return { from: range.at(-1)!, to: range[0]! };
 }
 
+async function chartLayers(sim: Sim): Promise<Map<string, string>> {
+  const layout = await sim.tool<ChartModel>('layout.get', { layoutId: TILE.layoutId });
+  return new Map((layout.charts[TILE.tileId]?.layers ?? []).map((l) => [`model:${l.id}`, l.kind] as const));
+}
+
 async function openChart(sim: Sim, mode: Mode): Promise<{ layerKinds: Map<string, string>; fill: string | null }> {
   await sim.tool('connections.add_rithmic', LOGIN);
   await sim.tool('chart.set_symbol', { ...TILE, instrument: INSTRUMENT });
   await sim.tool('chart.set_timeframe', { ...TILE, tf: setup.tf });
-  await sim.tool('chart.apply_template', { ...TILE, template: setup.template });
+  if (mode !== 'added') {
+    if (setup.template) await sim.tool('chart.apply_template', { ...TILE, template: setup.template });
+    for (const kind of setup.layers ?? []) await sim.tool('chart.add_layer', { ...TILE, kind });
+  }
   await sim.tool('workspace.save', { layoutId: TILE.layoutId });
-  const layout = await sim.tool<ChartModel>('layout.get', { layoutId: TILE.layoutId });
-  const layerKinds = new Map((layout.charts[TILE.tileId]?.layers ?? []).map((l) => [`model:${l.id}`, l.kind] as const));
+  const layerKinds = await chartLayers(sim);
   let fill: string | null = null;
   if (setup.fillDays > 0) {
     const estimate = await sim.tool<{ request: { to: string } }>('market.estimate_pull', { instrument: INSTRUMENT });
-    const skip = mode === 'cold' ? 1 : 1 + setup.fillDays;
+    const skip = mode === 'warm' ? 1 + setup.fillDays : 1;
     const range = tradeDatesBefore(estimate.request.to, setup.fillDays, skip);
     const pull = await sim.tool<PullSummary>('market.pull_trades', {
       instrument: INSTRUMENT,
@@ -233,16 +288,29 @@ class Watch {
   private readonly last = new Map<StudyKey, { print: string; data: number }>();
   private readonly loading = new Map<StudyKey, boolean>();
   readonly timings = Object.fromEntries(
-    STUDIES.map((s) => [s.key, { drawn: null, settled: null, refines: 0 }]),
+    ALL_STUDIES.map((s) => [s.key, { drawn: null, settled: null, refines: 0 }]),
   ) as Record<StudyKey, Timing>;
   lastChange = 0;
-  private readonly layerKinds: Map<string, string>;
+  barsSeen = false;
+  private layerKinds: Map<string, string>;
 
   constructor(layerKinds: Map<string, string>) {
     this.layerKinds = layerKinds;
   }
 
+  see(layerKinds: Map<string, string>): void {
+    this.layerKinds = layerKinds;
+  }
+
+  done(key: StudyKey): boolean {
+    return this.timings[key].drawn !== null && this.loading.get(key) === false;
+  }
+
   take(frame: PaintFrame): void {
+    if (frame.bars.count > 0 && !this.barsSeen) {
+      this.barsSeen = true;
+      this.lastChange = frame.at;
+    }
     if (this.chart === null && frame.layers.some((l) => this.studyOf(l.id) !== null)) this.chart = frame.chart;
     if (frame.chart !== this.chart) return;
     if (frame.bars.count > 0) {
@@ -259,7 +327,7 @@ class Watch {
       const key = this.studyOf(l.id);
       if (!key) continue;
       if (frame.bars.count === 0) this.furniture.set(l.id, Math.max(this.furniture.get(l.id) ?? 0, l.ops));
-      const drew = l.ops > (this.furniture.get(l.id) ?? 0);
+      const drew = l.ops > (this.furniture.get(l.id) ?? 0) && (this.furniture.has(l.id) || l.data > 0);
       const s = byStudy.get(key) ?? { ops: 0, print: '', data: 0, loading: false };
       byStudy.set(key, {
         ops: s.ops + (drew ? l.ops : 0),
@@ -275,15 +343,22 @@ class Watch {
   }
 
   settled(): boolean {
-    return STUDIES.every((s) => this.timings[s.key].drawn !== null && this.loading.get(s.key) === false);
+    return STUDIES.every((s) => this.done(s.key));
   }
 
-  finish(): Record<StudyKey, Timing> {
+  finish(since: Partial<Record<StudyKey, number>> = {}): Partial<Record<StudyKey, Timing>> {
+    const out: Partial<Record<StudyKey, Timing>> = {};
     for (const s of STUDIES) {
+      if (s.kind === null && Object.keys(since).length > 0) continue;
       const t = this.timings[s.key];
-      if (this.loading.get(s.key) !== false) t.settled = null;
+      const from = since[s.key] ?? 0;
+      out[s.key] = {
+        drawn: t.drawn === null ? null : t.drawn - from,
+        settled: t.settled === null || this.loading.get(s.key) !== false ? null : t.settled - from,
+        refines: t.refines,
+      };
     }
-    return this.timings;
+    return out;
   }
 
   private saw(key: StudyKey, at: number, print: string, data: number): void {
@@ -301,8 +376,55 @@ class Watch {
   private studyOf(layerId: string): StudyKey | null {
     const model = layerId.split(':').slice(0, 2).join(':');
     const kind = this.layerKinds.get(model);
-    return STUDIES.find((s) => s.kind !== null && s.kind === kind)?.key ?? null;
+    return ALL_STUDIES.find((s) => s.kind !== null && s.kind === kind)?.key ?? null;
   }
+}
+
+function recordFramesAndCalls(): void {
+  const frames: unknown[] = [];
+  const calls: { name: string; at: number; ms: number | null }[] = [];
+  Object.assign(window, { __benchFrames: frames, __benchCalls: calls });
+  globalThis.__TESSERA_PAINT_HOOK__ = (f) => frames.push(f);
+  const open = new WeakMap<WebSocket, Map<unknown, { name: string; at: number; ms: number | null }>>();
+  const send = Object.getOwnPropertyDescriptor(WebSocket.prototype, 'send')!.value as WebSocket['send'];
+  WebSocket.prototype.send = function (this: WebSocket, data: Parameters<WebSocket['send']>[0]) {
+    let waiting = open.get(this);
+    if (!waiting) {
+      const mine = new Map<unknown, { name: string; at: number; ms: number | null }>();
+      waiting = mine;
+      open.set(this, mine);
+      this.addEventListener('message', (e: MessageEvent) => {
+        if (typeof e.data !== 'string' || !e.data.includes('"id"')) return;
+        try {
+          const m = JSON.parse(e.data) as { id?: unknown } | { id?: unknown }[];
+          for (const r of Array.isArray(m) ? m : [m]) {
+            const c = mine.get(r.id);
+            if (!c) continue;
+            c.ms = performance.now() - c.at;
+            mine.delete(r.id);
+          }
+        } catch {
+          return;
+        }
+      });
+    }
+    if (typeof data === 'string' && data.includes('tools.invoke')) {
+      try {
+        const m = JSON.parse(data) as
+          | { id?: unknown; method?: string; params?: { name?: string } }
+          | { id?: unknown; method?: string; params?: { name?: string } }[];
+        for (const r of Array.isArray(m) ? m : [m]) {
+          if (r.method !== 'tools.invoke' || r.id === undefined) continue;
+          const c = { name: r.params?.name ?? '?', at: performance.now(), ms: null };
+          calls.push(c);
+          waiting.set(r.id, c);
+        }
+      } catch {
+        return send.call(this, data);
+      }
+    }
+    return send.call(this, data);
+  };
 }
 
 async function measure(
@@ -310,14 +432,10 @@ async function measure(
   sim: Sim,
   mode: Mode,
   run: number,
-): Promise<{ timings: Record<StudyKey, Timing>; fill: Fill }> {
+): Promise<{ timings: Partial<Record<StudyKey, Timing>>; fill: Fill; calls: Call[] }> {
   const { layerKinds, fill } = await openChart(sim, mode);
   const context = await browser.newContext({ viewport: { width: 1600, height: 1000 } });
-  await context.addInitScript(() => {
-    const frames: unknown[] = [];
-    Object.assign(window, { __benchFrames: frames });
-    globalThis.__TESSERA_PAINT_HOOK__ = (f) => frames.push(f);
-  });
+  await context.addInitScript(recordFramesAndCalls);
   const page = await context.newPage();
   page.on('pageerror', (e) => console.error('[bench] page error:', e.message));
   const watch = new Watch(layerKinds);
@@ -330,40 +448,63 @@ async function measure(
   };
   await page.goto(`${sim.origin}/#ticket=${sim.ticket}`);
   const limit = setup.timeoutS * 1000;
-  for (;;) {
-    const now = await drain(page);
-    if (watch.settled() && now - watch.lastChange >= QUIET_MS) break;
-    if (now >= limit) break;
-    await page.waitForTimeout(POLL_MS);
+  const added: Partial<Record<StudyKey, number>> = {};
+  const until = async (done: (now: number) => boolean, cap: number) => {
+    for (;;) {
+      const now = await drain(page);
+      if (done(now) || now >= cap) return now;
+      await page.waitForTimeout(POLL_MS);
+    }
+  };
+  if (mode === 'added') {
+    const opened = await until((now) => watch.barsSeen && now - watch.lastChange >= QUIET_MS, limit);
+    for (const kind of sceneKinds) {
+      const key = ALL_STUDIES.find((s) => s.kind === kind)!.key;
+      const at = await page.evaluate(() => performance.now());
+      added[key] = at;
+      await sim.tool('chart.add_layer', { ...TILE, kind });
+      watch.see(await chartLayers(sim));
+      await until((now) => watch.timings[key].drawn !== null && now - watch.lastChange >= ADD_QUIET_MS, at + limit);
+    }
+    await until((now) => watch.settled() && now - watch.lastChange >= QUIET_MS, opened + limit);
+  } else {
+    await until((now) => watch.settled() && now - watch.lastChange >= QUIET_MS, limit);
   }
   if (args.shots) {
     mkdirSync(args.shots, { recursive: true });
     await page.screenshot({ path: join(args.shots, `run${String(run + 1)}-${mode}.png`) });
   }
+  const calls = await page.evaluate(() => (window as unknown as { __benchCalls: Call[] }).__benchCalls);
   const filled = await fillState(sim, fill);
   await context.close();
-  return { timings: watch.finish(), fill: filled };
+  return { timings: watch.finish(added), fill: filled, calls };
 }
 
 async function oneRun(browser: Browser, run: number): Promise<Run> {
-  const dataDir = mkdtempSync(join(tmpdir(), 'tessera-bench-load-'));
-  const sheet = {} as Sheet;
-  const fills = {} as Record<Mode, Fill>;
+  const sheet: Sheet = {};
+  const fills: Run['fills'] = {};
+  const calls: Run['calls'] = {};
+  let dataDir = '';
   try {
     for (const mode of MODES) {
-      const sim = await Sim.start(dataDir);
+      if (mode !== 'warm') {
+        if (dataDir) rmSync(dataDir, { recursive: true, force: true });
+        dataDir = mkdtempSync(join(tmpdir(), 'tessera-bench-load-'));
+      }
+      const sim = await Sim.start(dataDir, args.log ? `${args.log}.run${String(run + 1)}-${mode}.log` : null);
       try {
-        const { timings, fill } = await measure(browser, sim, mode, run);
-        sheet[mode] = timings;
-        fills[mode] = fill;
+        const m = await measure(browser, sim, mode, run);
+        sheet[mode] = m.timings;
+        fills[mode] = m.fill;
+        calls[mode] = m.calls;
       } finally {
         await sim.stop();
       }
     }
   } finally {
-    rmSync(dataDir, { recursive: true, force: true });
+    if (dataDir) rmSync(dataDir, { recursive: true, force: true });
   }
-  return { sheet, fills };
+  return { sheet, fills, calls };
 }
 
 function median(xs: readonly (number | null)[]): number | null {
@@ -373,19 +514,51 @@ function median(xs: readonly (number | null)[]): number | null {
 }
 
 function medianSheet(runs: readonly Run[]): Sheet {
-  const out = {} as Sheet;
+  const out: Sheet = {};
   for (const mode of MODES) {
-    out[mode] = {} as Record<StudyKey, Timing>;
+    const row: Partial<Record<StudyKey, Timing>> = {};
     for (const s of STUDIES) {
-      const ts = runs.map((r) => r.sheet[mode][s.key]);
-      out[mode][s.key] = {
+      if (runs.every((r) => r.sheet[mode]?.[s.key] === undefined)) continue;
+      const ts = runs.map((r) => r.sheet[mode]?.[s.key] ?? { drawn: null, settled: null, refines: 0 });
+      row[s.key] = {
         drawn: median(ts.map((t) => t.drawn)),
         settled: median(ts.map((t) => t.settled)),
         refines: median(ts.map((t) => t.refines)) ?? 0,
       };
     }
+    out[mode] = row;
   }
   return out;
+}
+
+function reportCalls(runs: readonly Run[]): void {
+  const SLOW_MS = 1_000;
+  for (const mode of MODES) {
+    const calls = runs[0]?.calls[mode] ?? [];
+    const end = Math.max(0, ...calls.map((c) => c.at + (c.ms ?? 0)));
+    const byTool = new Map<string, { count: number; slow: number; ms: number[]; open: number }>();
+    for (const c of calls) {
+      const t = byTool.get(c.name) ?? { count: 0, slow: 0, ms: [], open: 0 };
+      t.count++;
+      if (c.ms === null) t.open++;
+      else {
+        t.ms.push(c.ms);
+        if (c.ms >= SLOW_MS) t.slow++;
+      }
+      byTool.set(c.name, t);
+    }
+    const rows = [...byTool]
+      .map(([name, t]) => ({ name, ...t, max: Math.max(0, ...t.ms), median: median(t.ms) ?? 0 }))
+      .filter((t) => t.slow > 0 || t.open > 0)
+      .sort((a, b) => b.max - a.max);
+    console.info(
+      `\n${mode}: ${String(calls.length)} tool calls from the desk, ${String(calls.filter((c) => (c.ms ?? Infinity) >= SLOW_MS).length)} took 1 s or more (run 1)`,
+    );
+    for (const r of rows)
+      console.info(
+        `  ${r.name.padEnd(34)} ${String(r.count).padStart(4)} calls  ${String(r.slow).padStart(3)} slow  median ${(r.median / 1000).toFixed(1).padStart(5)} s  max ${(r.max / 1000).toFixed(1).padStart(5)} s${r.open ? `  ${String(r.open)} unanswered at ${(end / 1000).toFixed(0)} s` : ''}`,
+      );
+  }
 }
 
 function seconds(ms: number | null): string {
@@ -400,14 +573,19 @@ function delta(now: number | null, before: number | null): string {
 
 function report(sheet: Sheet, runs: readonly Run[], baseline: Baseline | null): void {
   const feed = `${(LIVE_FEED.requestMs / 1000).toFixed(1)} s a request, ${LIVE_FEED.printsPerSecond.toLocaleString('en-US')} prints/s`;
+  const studies = setup.template ?? (setup.layers ?? []).join(', ');
   console.info(
-    `chart load: ${INSTRUMENT} ${setup.tf} with ${setup.template} on the default desk, sim on the fake Rithmic login ` +
+    `chart load: ${INSTRUMENT} ${setup.tf} with ${studies} on the default desk, sim on the fake Rithmic login ` +
       `at the live pace (${feed}), ${String(setup.fillDays)} days of history filling, median of ${String(runs.length)}`,
   );
   console.info(
     'seconds from opening the app to each study drawn (its first picture, partial or not) and settled (its last refine, done loading);',
   );
   console.info('cold: an empty data directory; warm: the same directory opened again right after the cold measure');
+  if (MODES.includes('added'))
+    console.info(
+      'added: an empty data directory, the chart open with bars only, then each study added in turn once the one before drew; seconds from its add',
+    );
   const pad = (s: string, n: number) => s.padStart(n);
   const head = (base: boolean) => MODES.map((m) => m.padEnd(base ? 34 : 24)).join('  ');
   const sub = (base: boolean) =>
@@ -421,8 +599,9 @@ function report(sheet: Sheet, runs: readonly Run[], baseline: Baseline | null): 
   console.info(`${''.padEnd(12)}${sub(b !== null)}`);
   for (const s of STUDIES) {
     const cells = MODES.map((m) => {
-      const t = sheet[m][s.key];
-      const was = b?.[m][s.key];
+      const t = sheet[m]?.[s.key];
+      const was = b?.[m]?.[s.key];
+      if (!t) return ''.padEnd(was ? 34 : 24);
       return was
         ? `${pad(seconds(t.drawn), 7)}${pad(delta(t.drawn, was.drawn), 6)}${pad(seconds(t.settled), 9)}${pad(delta(t.settled, was.settled), 6)}${pad(String(t.refines), 8)}`
         : `${pad(seconds(t.drawn), 7)}${pad(seconds(t.settled), 9)}${pad(String(t.refines), 8)}`;
@@ -430,7 +609,7 @@ function report(sheet: Sheet, runs: readonly Run[], baseline: Baseline | null): 
     console.info(`${s.label.padEnd(12)}${cells.join('  ')}`);
   }
   const fills = MODES.map((m) => {
-    const f = runs[0]!.fills[m];
+    const f = runs[0]!.fills[m] ?? { saved: 0, days: 0, prints: 0 };
     return `${m} ${String(f.saved)} of ${String(f.days)} days saved (${f.prints.toLocaleString('en-US')} prints fetched)`;
   });
   console.info(`\nhistory fill when each measure ended (run 1): ${fills.join(', ')}`);
@@ -460,7 +639,10 @@ try {
 }
 const sheet = medianSheet(runs);
 if (args.json) console.info(JSON.stringify({ setup, sheet, runs }, null, 2));
-else report(sheet, runs, args.save ? null : comparable);
+else {
+  report(sheet, runs, args.save ? null : comparable);
+  if (args.calls) reportCalls(runs);
+}
 if (baseline && !comparable && !args.save)
   console.info('the committed baseline was measured with other settings: no Δ');
 if (args.save) {

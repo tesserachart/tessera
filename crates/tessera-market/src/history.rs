@@ -42,7 +42,7 @@ pub const MAX_WIDENINGS: usize = 3;
 
 pub const CHART_MAX_BARS: usize = 50_000;
 
-pub const TAIL_FRESH: Duration = Duration::from_secs(5);
+pub const TAIL_FRESH: i64 = 5 * NANOS_PER_SEC;
 
 pub const UNTRUSTED_EMPTY_WITHIN_NS: i64 = 14 * NANOS_PER_DAY;
 
@@ -274,6 +274,7 @@ impl Drop for GateGuard<'_> {
 struct Tail {
     kept_before: i64,
     at: tokio::time::Instant,
+    as_of: Timestamp,
     bars: Vec<Bar>,
 }
 
@@ -533,7 +534,7 @@ impl BarCache {
         let mut asked: Vec<Span> = Vec::new();
         for round in 0..=MAX_WIDENINGS {
             let want = Span::new(start, kept_end);
-            let missing = self.missing(s, &asked, want).await?;
+            let missing = self.missing(s, cal, &asked, want).await?;
             if !s.base.foreground_reach(cal, &missing) {
                 debug!(instrument = %s.instrument, "a cold read: the connection answers as asked");
                 return Ok(None);
@@ -541,7 +542,7 @@ impl BarCache {
             if !missing.is_empty() {
                 let lock = self.lock(s);
                 let _one = lock.lock().await;
-                for hole in self.missing(s, &asked, want).await? {
+                for hole in self.missing(s, cal, &asked, want).await? {
                     for chunk in chunks(s.base, hole) {
                         match self.fetch(conn, s, cal, chunk).await {
                             Ok(_) => {}
@@ -610,7 +611,7 @@ impl BarCache {
             .flatten()
             .filter(|t| {
                 let fresh = match plan.read {
-                    Read::Recent => t.at.elapsed() < TAIL_FRESH,
+                    Read::Recent => now.0.saturating_sub(t.as_of.0) < TAIL_FRESH,
                     Read::Through | Read::Kept => t.at >= waited_from,
                 };
                 t.kept_before == plan.kept_before && fresh
@@ -635,6 +636,7 @@ impl BarCache {
                         Tail {
                             kept_before: plan.kept_before,
                             at: tokio::time::Instant::now(),
+                            as_of: self.clock.now(),
                             bars: tail.bars.clone(),
                         },
                     );
@@ -648,11 +650,41 @@ impl BarCache {
             .collect())
     }
 
-    async fn missing(&self, s: &Series, asked: &[Span], want: Span) -> Result<Vec<Span>, Failure> {
+    async fn missing(
+        &self,
+        s: &Series,
+        cal: SessionCalendar,
+        asked: &[Span],
+        want: Span,
+    ) -> Result<Vec<Span>, Failure> {
         let mut known = self.covered(s).await.map_err(Failure::Store)?;
         known.extend_from_slice(asked);
         known.sort();
-        Ok(holes(&known, want))
+        self.trading_holes(s, cal, &known, want)
+            .await
+            .map_err(Failure::Store)
+    }
+
+    async fn trading_holes(
+        &self,
+        s: &Series,
+        cal: SessionCalendar,
+        known: &[Span],
+        want: Span,
+    ) -> Result<Vec<Span>, String> {
+        let mut trading = Vec::new();
+        for hole in holes(known, want) {
+            let part = trading_part(cal, s.base, hole);
+            let closed = match part {
+                Some(t) => [Span::new(hole.start, t.start), Span::new(t.end, hole.end)],
+                None => [hole, Span::new(hole.end, hole.end)],
+            };
+            for c in closed.into_iter().filter(|c| !c.is_empty()) {
+                self.keep(s, cal, Vec::new(), Some(c)).await?;
+            }
+            trading.extend(part);
+        }
+        Ok(trading)
     }
 
     async fn fetch(
@@ -955,7 +987,9 @@ impl BarCache {
         let mut known = self.covered(&s).await?;
         known.extend(run.asked.iter().copied());
         known.sort();
-        let missing = holes(&known, Span::new(start, settled));
+        let missing = self
+            .trading_holes(&s, cal, &known, Span::new(start, settled))
+            .await?;
         let Some(hole) = missing.last().copied() else {
             return Ok(Step::Done);
         };
@@ -1203,6 +1237,23 @@ pub(crate) fn trading_minutes(cal: SessionCalendar, span: Span) -> i64 {
             (seg.end.0.min(span.end) - seg.start.0.max(span.start)).max(0) / NANOS_PER_MINUTE
         })
         .sum()
+}
+
+fn trading_part(cal: SessionCalendar, base: Base, hole: Span) -> Option<Span> {
+    if hole.is_empty() {
+        return None;
+    }
+    if base == Base::Daily {
+        return trades_in(cal, base, hole).then_some(hole);
+    }
+    let first = cal.trade_date(Timestamp(hole.start));
+    let last = cal.trade_date(Timestamp(hole.end - 1));
+    cal.sessions_between(first, last)
+        .iter()
+        .flat_map(|s| s.segments.iter())
+        .map(|seg| Span::new(seg.start.0.max(hole.start), seg.end.0.min(hole.end)))
+        .filter(|t| !t.is_empty())
+        .reduce(|a, b| Span::new(a.start.min(b.start), a.end.max(b.end)))
 }
 
 fn chunks(base: Base, hole: Span) -> Vec<Span> {

@@ -1,0 +1,3 @@
+[[profile.default.overrides]]
+filter = 'package(tessera-runtime) & binary(first_week) & test(=the_first_week_downloads_across_a_restart_and_fills_the_charts_and_replay)'
+threads-required = "num-test-threads"

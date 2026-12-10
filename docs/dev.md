@@ -192,8 +192,11 @@ typecheck, eslint, knip, vitest, perf, cargo-test, shell and smoke. `e2e-agent` 
   longer loading), cold (an empty data directory) and warm (the same directory, the runtime started again), and the
   change against `apps/desktop/bench/load-baseline.json`. The chart engine reports each layer's painted frames to
   `globalThis.__TESSERA_PAINT_HOOK__` when a page sets it (`packages/chart/src/paintProbe.ts`), so a study counts as
-  drawn when it paints, partial or not, and each later picture that new data changes is a refine. `--save` writes the
-  baseline; a pull request that claims a loading time cites the bench before and after.
+  drawn when it paints, partial or not, and each later picture that new data changes is a refine. `--setup
+order-flow-5m` measures NQ 5m with VWAP, the volume profile, Delta and CVD and the footprint against its own
+  baseline; `--scenes cold,warm,added` adds each study in turn to a cold chart; `--calls` lists the desk's slow tool
+  calls by tool. `--save` writes the baseline; a pull request that claims a loading time cites the bench before and
+  after.
 - **One target directory per checkout.** Checkouts that share a `CARGO_TARGET_DIR` get each other's builds. The
   launchers claim the directory for their checkout and check `build-info`; a runtime built from another checkout
   exits with status 4 (`TESSERA_EXPECT_CHECKOUT`).

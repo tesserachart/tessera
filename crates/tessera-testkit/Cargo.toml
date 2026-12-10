@@ -27,6 +27,7 @@ tessera-runtime = { path = "../tessera-runtime" }
 tessera-store.workspace = true
 tessera-tools.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

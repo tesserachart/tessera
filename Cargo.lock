@@ -3750,6 +3750,7 @@ dependencies = [
  "tessera-store",
  "tessera-tools",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

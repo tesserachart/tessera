@@ -491,9 +491,12 @@ impl MarketDataProvider for ServesMock {
         self.up()?;
         self.replays.push_bars(&req);
         self.sent();
+        let asked = tokio::time::Instant::now();
+        let (instrument, tf, from, to) = (req.instrument.clone(), req.tf, req.from, req.to);
         tokio::time::sleep(self.replay_pause).await;
         let series = self.mock.get_bars(req).await?;
         self.answered(series.bars.len(), BAR_ROW_BYTES);
+        tracing::debug!(%instrument, %tf, ?from, ?to, bars = series.bars.len(), ms = asked.elapsed().as_millis() as u64, "fake gateway served bars");
         Ok(series)
     }
 
@@ -554,12 +557,15 @@ impl MarketDataProvider for ServesMock {
         self.up()?;
         self.replays.push(&req);
         self.sent();
+        let asked = tokio::time::Instant::now();
+        let (instrument, from, to) = (req.instrument.clone(), req.from, req.to);
         tokio::time::sleep(self.replay_pause).await;
         let trades = self.mock.replay_trades(req).await?;
         if let Some(line) = &self.line {
             line.send(trades.len()).await;
         }
         self.answered(trades.len(), TICK_ROW_BYTES);
+        tracing::debug!(%instrument, ?from, ?to, prints = trades.len(), ms = asked.elapsed().as_millis() as u64, "fake gateway served a tick replay");
         Ok(trades)
     }
 }
