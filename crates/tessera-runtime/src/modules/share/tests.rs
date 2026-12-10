@@ -1,6 +1,8 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use tessera_protocol::tools::ToolErrorCode;
+
 use super::*;
 
 const PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUg==";
@@ -11,6 +13,7 @@ struct FakeCloud {
     sent: Mutex<Vec<NewShare>>,
     links: Mutex<Vec<SharedLink>>,
     down: AtomicBool,
+    full: AtomicBool,
 }
 
 #[async_trait]
@@ -22,6 +25,12 @@ impl ShareCloud for FakeCloud {
     async fn create(&self, share: &NewShare) -> Result<SharedLink, CloudError> {
         if self.down.load(Ordering::SeqCst) {
             return Err(CloudError::Unreachable("connection refused".into()));
+        }
+        if self.full.load(Ordering::SeqCst) {
+            return Err(CloudError::Server {
+                status: 429,
+                code: Some("share_limit".into()),
+            });
         }
         self.sent.lock().unwrap().push(share.clone());
         let mut links = self.links.lock().unwrap();
@@ -155,6 +164,18 @@ async fn an_unreachable_cloud_says_so_in_plain_words() {
     assert_eq!(
         e.message,
         "Tessera Cloud can’t be reached. Try again in a moment."
+    );
+}
+
+#[tokio::test]
+async fn an_account_with_every_link_it_can_keep_is_told_how_to_share_again() {
+    let (s, cloud) = service();
+    cloud.full.store(true, Ordering::SeqCst);
+    let e = s.chart(&chart(PNG_BASE64, "image/png")).await.unwrap_err();
+    assert_eq!(e.code, ToolErrorCode::Rejected);
+    assert_eq!(
+        e.message,
+        "You have as many shared links as an account keeps. Delete one in Settings › App › Shares, then share again."
     );
 }
 

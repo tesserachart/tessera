@@ -1,4 +1,4 @@
-export const LEGAL_VERSION = '2026-11-04';
+export const LEGAL_VERSION = '2026-12-09';
 
 export const LEGAL_UPDATED = new Date(`${LEGAL_VERSION}T00:00:00Z`).toLocaleDateString('en-GB', {
   day: 'numeric',

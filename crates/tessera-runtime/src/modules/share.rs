@@ -39,6 +39,8 @@ const CREATE_RATE: RateLimit = RateLimit::new(0.2, 5);
 
 const UNREACHABLE: &str = "Tessera Cloud can’t be reached. Try again in a moment.";
 
+const KEPT_ALL_LINKS: &str = "You have as many shared links as an account keeps. Delete one in Settings › App › Shares, then share again.";
+
 /// A picture of a chart, already redacted by the window that took it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -257,6 +259,9 @@ fn cloud_error(e: CloudError) -> ToolError {
     } = e
     {
         ToolError::unavailable("Sharing isn’t on for this account.")
+    } else if matches!(&e, CloudError::Server { status: 429, code: Some(c) } if c == "share_limit")
+    {
+        ToolError::rejected(KEPT_ALL_LINKS)
     } else {
         tracing::warn!(error = %e, "Tessera Cloud refused a share");
         ToolError::unavailable("Tessera Cloud couldn’t take the share. Try again in a moment.")

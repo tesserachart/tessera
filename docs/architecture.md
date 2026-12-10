@@ -104,7 +104,7 @@ Every per-bar series a chart draws (built-in studies, session VWAP, volume, delt
 
 ## Tessera Cloud
 
-`apps/cloud` is one Cloudflare Worker (Hono, D1), the only server Tessera has. It knows people, not trading: who someone is, their alpha application, their entitlements (`early_access` today) and a check-in per app launch. It never sees broker credentials, trades or market data, and exits, flatten and cancels never depend on it. The identity provider (WorkOS AuthKit) sits behind its `Identity` interface. Its pages: `/apply` (sign in and apply), `/admin` (approve, decline, invite) and `/invite/<token>`. It also files testers' feedback as GitHub issues labelled `feedback`. Development: `docs/dev.md` §15.
+`apps/cloud` is one Cloudflare Worker (Hono, D1), the only server Tessera has. It knows people, not trading: who someone is, their entitlements and a check-in per app launch. The alpha is open: every signed-in account has `access: full`, which installed apps still read. It never sees broker credentials, trades or market data, and exits, flatten and cancels never depend on it. The identity provider (WorkOS AuthKit) sits behind its `Identity` interface. Its pages: `/apply` (the download, signed in), `/admin` (people and invites) and `/invite/<token>`. It also files testers' feedback as GitHub issues labelled `feedback`, at most `FEEDBACK_LIMIT` reports an account a day, and keeps at most `MAX_SHARES_KEPT` share links an account. Development: `docs/dev.md` §15.
 
 In the app, `crates/tessera-cloud` is Cloud's client and the runtime's `account` module holds the account: sign-in through the system browser (PKCE), the session in the OS keychain. A build without `TESSERA_CLOUD_URL` has no accounts.
 

@@ -18,7 +18,7 @@ Sign in to Tessera. Share a chart from its menu or with ⌘⇧S, a conversation 
 
 ## Driving it
 
-The sim has no Tessera account, so a session alone cannot share. `../scripts/share.ts [evidence dir] [ui dir] [pr|main]` proves it end to end without a login. It starts `share-cloud.ts` (run by Bun): the real Cloud app (`apps/cloud/src/app.ts`) on a Miniflare D1 with bodies kept in memory and an identity that signs in at once and grants `early_access`. It starts the sim runtime with `TESSERA_TEST_ACCOUNTS=1` and `TESSERA_CLOUD_URL` at it, signs in through `account.sign_in`, and holds a bracketed 2-lot NQ position and a working limit on Paper. Then, on the desk:
+The sim has no Tessera account, so a session alone cannot share. `../scripts/share.ts [evidence dir] [ui dir] [pr|main]` proves it end to end without a login. It starts `share-cloud.ts` (run by Bun): the real Cloud app (`apps/cloud/src/app.ts`) on a Miniflare D1 with bodies kept in memory and an identity that signs in at once. It starts the sim runtime with `TESSERA_TEST_ACCOUNTS=1` and `TESSERA_CLOUD_URL` at it, signs in through `account.sign_in`, and holds a bracketed 2-lot NQ position and a working limit on Paper. Then, on the desk:
 
 - the chart: ⌘⇧S, Copy picture (the clipboard holds a PNG, saved as `copied-picture.png`), Create link, the page signed out at desktop and phone width;
 - the conversation: the analyst runs on `stand-in-claude.mjs`, whose `Share proof:` turn reads Paper's positions and answers with the account id, `long 2 contracts` and the open P&L; the preview hides all three, Show P/L brings back only the amount, the page holds none;

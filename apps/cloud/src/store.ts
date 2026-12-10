@@ -11,26 +11,13 @@ export interface User {
   role: 'member' | 'admin';
 }
 
-export type ApplicationStatus = 'pending' | 'approved' | 'declined';
-
-export type Access = 'full' | 'pending' | 'declined' | 'none';
-
-export interface Standing {
-  access: Access;
-  entitlements: string[];
-}
+type ApplicationStatus = 'pending' | 'approved' | 'declined';
 
 export interface Checkin {
   appVersion: string;
   platform: string;
   arch: string;
   channel: string;
-}
-
-export interface Answers {
-  propFirm: string;
-  platform: Platform;
-  trading: string;
 }
 
 export interface Application {
@@ -63,17 +50,16 @@ export interface SignIn {
   invited: boolean;
 }
 
-export interface Applicant {
+export interface Person {
   user: User;
-  access: Access;
-  since: string;
+  joinedAt: string;
   invitedAt: string | null;
   application: (Omit<Application, 'createdAt'> & { decidedAt: string | null }) | null;
   approvalEmail: ApprovalEmail | null;
   lastCheckin: (Checkin & { at: string }) | null;
 }
 
-interface ApplicantRow {
+interface PersonRow {
   id: string;
   email: string;
   name: string | null;
@@ -83,12 +69,10 @@ interface ApplicantRow {
   platform: Platform | null;
   trading: string | null;
   status: ApplicationStatus | null;
-  applied_at: string | null;
   decided_at: string | null;
   approval_email: ApprovalEmail['state'] | null;
   approval_email_at: string | null;
   approval_email_error: string | null;
-  early_access: number;
   invited_at: string | null;
   checkin_at: string | null;
   app_version: string | null;
@@ -211,14 +195,12 @@ export function store(db: D1Database) {
       return db.prepare('SELECT id, email, name, role FROM users WHERE id = ?1').bind(id).first<User>();
     },
 
-    async standing(userId: string): Promise<Standing> {
-      const [entitlements, application] = await db.batch<{ key: string } | { status: ApplicationStatus }>([
-        db.prepare('SELECT key FROM entitlements WHERE user_id = ?1 ORDER BY key').bind(userId),
-        db.prepare('SELECT status FROM applications WHERE user_id = ?1').bind(userId),
-      ]);
-      const keys = (entitlements?.results as { key: string }[] | undefined)?.map((row) => row.key) ?? [];
-      const status = (application?.results as { status: ApplicationStatus }[] | undefined)?.[0]?.status;
-      return { access: accessOf(keys, status), entitlements: keys };
+    async entitlements(userId: string): Promise<string[]> {
+      const { results } = await db
+        .prepare('SELECT key FROM entitlements WHERE user_id = ?1 ORDER BY key')
+        .bind(userId)
+        .all<{ key: string }>();
+      return results.map((row) => row.key);
     },
 
     async application(userId: string): Promise<Application | null> {
@@ -232,29 +214,12 @@ export function store(db: D1Database) {
       return row;
     },
 
-    async apply(userId: string, answers: Answers, name: string | null, now: Date): Promise<void> {
-      const statements = [
-        db
-          .prepare(
-            `INSERT INTO applications (user_id, prop_firm, platform, trading, status, created_at)
-             VALUES (?1, ?2, ?3, ?4, 'pending', ?5)
-             ON CONFLICT (user_id) DO UPDATE SET
-               prop_firm = excluded.prop_firm, platform = excluded.platform, trading = excluded.trading
-             WHERE applications.status = 'pending'`,
-          )
-          .bind(userId, answers.propFirm, answers.platform, answers.trading, now.toISOString()),
-      ];
-      if (name !== null) statements.push(db.prepare('UPDATE users SET name = ?2 WHERE id = ?1').bind(userId, name));
-      await db.batch(statements);
-    },
-
-    async applicants(): Promise<Applicant[]> {
+    async people(): Promise<Person[]> {
       const { results } = await db
         .prepare(
           `SELECT u.id, u.email, u.name, u.role, u.created_at,
-             a.prop_firm, a.platform, a.trading, a.status, a.created_at AS applied_at, a.decided_at,
+             a.prop_firm, a.platform, a.trading, a.status, a.decided_at,
              a.approval_email, a.approval_email_at, a.approval_email_error,
-             EXISTS (SELECT 1 FROM entitlements e WHERE e.user_id = u.id AND e.key = 'early_access') AS early_access,
              (SELECT i.created_at FROM invites i WHERE i.used_by = u.id ORDER BY i.used_at LIMIT 1) AS invited_at,
              c.at AS checkin_at, c.app_version, c.platform AS checkin_platform, c.arch, c.channel
            FROM users u
@@ -262,44 +227,10 @@ export function store(db: D1Database) {
            LEFT JOIN checkins c ON c.id = (
              SELECT id FROM checkins WHERE user_id = u.id ORDER BY at DESC, id DESC LIMIT 1
            )
-           ORDER BY COALESCE(a.created_at, u.created_at) DESC, u.id`,
+           ORDER BY u.created_at DESC, u.id`,
         )
-        .all<ApplicantRow>();
-      return results.map(applicantOf);
-    },
-
-    async approve(userId: string, by: string, now: Date): Promise<void> {
-      const at = now.toISOString();
-      await db.batch([
-        db
-          .prepare(
-            `INSERT INTO applications (user_id, status, created_at, decided_at, decided_by)
-             VALUES (?1, 'approved', ?3, ?3, ?2)
-             ON CONFLICT (user_id) DO UPDATE SET
-               status = 'approved', decided_at = excluded.decided_at, decided_by = excluded.decided_by
-             WHERE applications.status != 'approved'`,
-          )
-          .bind(userId, by, at),
-        db
-          .prepare(
-            `INSERT INTO entitlements (user_id, key, source, granted_at) VALUES (?1, 'early_access', 'approval', ?2)
-             ON CONFLICT (user_id, key) DO NOTHING`,
-          )
-          .bind(userId, at),
-      ]);
-    },
-
-    async decline(userId: string, by: string, now: Date): Promise<void> {
-      await db
-        .prepare(
-          `INSERT INTO applications (user_id, status, created_at, decided_at, decided_by)
-           VALUES (?1, 'declined', ?3, ?3, ?2)
-           ON CONFLICT (user_id) DO UPDATE SET
-             status = 'declined', decided_at = excluded.decided_at, decided_by = excluded.decided_by
-           WHERE applications.status = 'pending'`,
-        )
-        .bind(userId, by, now.toISOString())
-        .run();
+        .all<PersonRow>();
+      return results.map(personOf);
     },
 
     async claimApprovalEmail(userId: string, now: Date, resend?: { staleBefore: Date }): Promise<boolean> {
@@ -337,6 +268,29 @@ export function store(db: D1Database) {
           .bind(userId, at, checkin.appVersion, checkin.platform, checkin.arch, checkin.channel),
         db.prepare('UPDATE users SET seen_at = ?2 WHERE id = ?1').bind(userId, at),
       ]);
+    },
+
+    async takeFeedback(userId: string, reportId: string, now: Date, limit: RollingLimit): Promise<boolean> {
+      const since = new Date(now.getTime() - limit.windowMs).toISOString();
+      const [, owner] = await db.batch<{ user_id: string }>([
+        db
+          .prepare(
+            `INSERT INTO feedback_reports (id, user_id, at)
+             SELECT ?1, ?2, ?3 WHERE (SELECT COUNT(*) FROM feedback_reports WHERE user_id = ?2 AND at > ?4) < ?5
+             ON CONFLICT (id) DO NOTHING`,
+          )
+          .bind(reportId, userId, now.toISOString(), since, limit.most),
+        db.prepare('SELECT user_id FROM feedback_reports WHERE id = ?1').bind(reportId),
+      ]);
+      return owner?.results[0]?.user_id === userId;
+    },
+
+    async shareCount(userId: string): Promise<number> {
+      const row = await db
+        .prepare('SELECT COUNT(*) AS n FROM shares WHERE user_id = ?1')
+        .bind(userId)
+        .first<{ n: number }>();
+      return row?.n ?? 0;
     },
 
     async addShare(share: Share): Promise<void> {
@@ -392,17 +346,15 @@ function shareOf(row: ShareRow): Share {
 
 export type Store = ReturnType<typeof store>;
 
-export function accessOf(entitlements: readonly string[], application: ApplicationStatus | undefined): Access {
-  if (entitlements.includes('early_access')) return 'full';
-  if (application === 'pending' || application === 'declined') return application;
-  return 'none';
+export interface RollingLimit {
+  most: number;
+  windowMs: number;
 }
 
-function applicantOf(row: ApplicantRow): Applicant {
+function personOf(row: PersonRow): Person {
   return {
     user: { id: row.id, email: row.email, name: row.name, role: row.role },
-    access: accessOf(row.early_access === 1 ? ['early_access'] : [], row.status ?? undefined),
-    since: row.applied_at ?? row.created_at,
+    joinedAt: row.created_at,
     invitedAt: row.invited_at,
     application:
       row.status === null

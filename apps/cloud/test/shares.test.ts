@@ -1,7 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
-import { isShareId, shareId } from '../src/shares.ts';
-import { store } from '../src/store.ts';
+import { isShareId, MAX_SHARES_KEPT, shareId } from '../src/shares.ts';
 import DESKTOP from './desktop-sign-in.json';
 import { database, FakeIdentity, MemoryBodies, NOW, reset, SITE, testApp } from './support.ts';
 
@@ -39,13 +38,12 @@ function call(path: string, method: string, token?: string, body?: unknown) {
   });
 }
 
-async function signIn(code: string, approved = true): Promise<{ token: string; entitlements: string[] }> {
+async function signIn(code: string): Promise<{ token: string; userId: string; entitlements: string[] }> {
   const response = await call('/v1/auth/token', 'POST', undefined, { code, code_verifier: DESKTOP.code_verifier });
   const session = await response.json<{ access_token: string; account: { user: { id: string } } }>();
-  if (approved) await store(db).approve(session.account.user.id, session.account.user.id, NOW);
   const me = await call('/v1/me', 'GET', session.access_token);
   const account = await me.json<{ entitlements: string[] }>();
-  return { token: session.access_token, entitlements: account.entitlements };
+  return { token: session.access_token, userId: session.account.user.id, entitlements: account.entitlements };
 }
 
 const chart = {
@@ -251,10 +249,8 @@ describe('sharing a chart', () => {
     expect((await call('/v1/shares', 'GET')).status).toBe(401);
   });
 
-  it('takes a share only signed in, with access, and a real picture', async () => {
+  it('takes a share only signed in and with a real picture', async () => {
     expect((await call('/v1/shares', 'POST', undefined, chart)).status).toBe(401);
-    const pending = await signIn('code-bea', false);
-    expect((await call('/v1/shares', 'POST', pending.token, chart)).status).toBe(403);
     const { token } = await signIn('code-ada');
     const notPng = { ...chart, image: { type: 'image/png', data: btoa('<svg onload=alert(1)>') } };
     expect((await call('/v1/shares', 'POST', token, notPng)).status).toBe(400);
@@ -263,9 +259,9 @@ describe('sharing a chart', () => {
     expect(bodies.kept.size).toBe(0);
   });
 
-  it('offers sharing only to an approved account on a Cloud with somewhere to keep the pictures', async () => {
+  it('offers sharing to every account on a Cloud with somewhere to keep the pictures', async () => {
     expect((await signIn('code-ada')).entitlements).toContain('share');
-    expect((await signIn('code-bea', false)).entitlements).not.toContain('share');
+    expect((await signIn('code-bea')).entitlements).toContain('share');
 
     app = testApp(db, new FakeIdentity({ 'code-ada': ADA }), { shares: null });
     const off = await signIn('code-ada');
@@ -273,6 +269,32 @@ describe('sharing a chart', () => {
     expect((await call('/v1/shares', 'POST', off.token, chart)).status).toBe(503);
     expect((await call('/v1/shares', 'POST', off.token, indicator)).status).toBe(503);
     expect(await (await call('/v1/shares', 'GET', off.token)).json()).toEqual({ shares: [] });
+  });
+
+  it('keeps a bounded number of links per account, and takes another once one is deleted', async () => {
+    const ada = await signIn('code-ada');
+    const bea = await signIn('code-bea');
+    const kept = Array.from({ length: MAX_SHARES_KEPT - 1 }, () => shareId());
+    await db.batch(
+      kept.map((id) =>
+        db
+          .prepare(
+            `INSERT INTO shares (id, user_id, kind, title, body_type, width, height, created_at)
+             VALUES (?1, ?2, 'chart', 'Kept', 'image/png', 1, 1, ?3)`,
+          )
+          .bind(id, ada.userId, NOW.toISOString()),
+      ),
+    );
+    const last = await share(ada.token);
+
+    const over = await call('/v1/shares', 'POST', ada.token, chart);
+    expect(over.status).toBe(429);
+    expect(await over.json()).toEqual({ error: 'share_limit' });
+    expect(bodies.kept.size).toBe(1);
+    expect((await call('/v1/shares', 'POST', bea.token, chart)).status).toBe(201);
+
+    expect((await call(`/v1/shares/${last.id}`, 'DELETE', ada.token)).status).toBe(204);
+    expect((await call('/v1/shares', 'POST', ada.token, chart)).status).toBe(201);
   });
 
   it('makes ids that are short, unguessable and url-safe', () => {

@@ -44,23 +44,10 @@ const app = createApp(() => ({
   now: () => new Date(),
 }));
 
-const grantEveryone = () =>
-  db
-    .prepare(
-      "INSERT OR IGNORE INTO entitlements (user_id, key, source, granted_at) SELECT id, 'early_access', 'approval', ?1 FROM users",
-    )
-    .bind(new Date().toISOString())
-    .run();
-
 const cloud = Bun.serve({
   hostname: '127.0.0.1',
   port: Number(portArg),
-  async fetch(request) {
-    await grantEveryone();
-    const response = await app.fetch(request);
-    await grantEveryone();
-    return response;
-  },
+  fetch: (request) => app.fetch(request),
 });
 
 console.info(JSON.stringify({ cloud: `http://127.0.0.1:${String(cloud.port)}`, tester: TESTER.email }));

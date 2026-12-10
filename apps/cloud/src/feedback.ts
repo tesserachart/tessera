@@ -2,6 +2,7 @@ import { z } from 'zod';
 
 export const MAX_FEEDBACK_BYTES = 12 * 1024 * 1024;
 export const MAX_SCREENSHOT_BYTES = 8 * 1024 * 1024;
+export const FEEDBACK_LIMIT = { most: 20, windowMs: 24 * 60 * 60 * 1000 };
 
 const ContextItem = z.object({
   key: z.string().regex(/^[a-z][a-z0-9_.]{0,39}$/),

@@ -1,4 +1,4 @@
-import type { AccountAccess, AccountState, AccountUser } from '@tessera/protocol';
+import type { AccountState, AccountUser } from '@tessera/protocol';
 import { ago } from '../settings/agentClients.ts';
 
 export function initialOf(user: AccountUser | null): string | null {
@@ -18,12 +18,7 @@ export function entryLook(state: AccountState | null): { initial: string | null;
   return { initial: null, words: state?.phase === 'signed_out' ? 'Profile · Not signed in' : 'Profile' };
 }
 
-const ACCESS_WORD: Record<AccountAccess, string> = {
-  full: 'Alpha',
-  pending: 'On the list',
-  declined: 'Declined',
-  none: 'Not in the alpha',
-};
+const PLAN = 'Free, open-source alpha';
 
 export function accessHelp(state: AccountState, nowMs: number): string | undefined {
   if (state.checking) return 'Asking Tessera Cloud';
@@ -72,9 +67,9 @@ export function profileView(state: AccountState | null, nowMs: number): ProfileV
   if (!state.user) return { kind: 'wait' };
   const access: AccessView | null = state.access
     ? {
-        word: ACCESS_WORD[state.access],
+        word: PLAN,
         help: accessHelp(state, nowMs) ?? state.problem ?? undefined,
-        checkAgain: state.access === 'pending' || state.access === 'none' || state.offline,
+        checkAgain: state.offline,
         checking: state.checking,
       }
     : null;

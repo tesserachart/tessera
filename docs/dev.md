@@ -430,9 +430,11 @@ session never starts without the account's daily loss limit, max position and ma
   `apps/cloud/`, or either environment by hand.
 - **Locally.** `bunx wrangler d1 migrations apply DB --local --env staging`, secrets in `apps/cloud/.dev.vars`, then
   `bun --cwd=apps/cloud run dev` on `http://127.0.0.1:8787`. Schema changes are a new numbered migration.
-- **The website.** `/apply`, `/admin` (approvals, invites) and `/invite/<token>`. Approval grants `early_access`. Make
-  the first admin with `bunx wrangler d1 execute DB --remote --command "UPDATE users SET role = 'admin' WHERE …"`.
-- **Feedback.** `POST /v1/feedback` files the report as a GitHub issue in `FEEDBACK_REPO` through the GitHub App.
+- **The website.** `/apply` (the download), `/admin` (people, invites) and `/invite/<token>`. Anyone signed in has the
+  alpha; an invite only lands someone on the download and emails it to them. Make the first admin with `bunx wrangler d1 execute DB --remote --command "UPDATE users SET role = 'admin' WHERE …"`.
+- **Feedback.** `POST /v1/feedback` files the report as a GitHub issue in `FEEDBACK_REPO` through the GitHub App,
+  at most `FEEDBACK_LIMIT` reports an account a day (429 `feedback_limit`; the app's outbox sends it later).
+- **Shares.** `POST /v1/shares` keeps the body in R2, at most `MAX_SHARES_KEPT` links an account (429 `share_limit`).
 
 **The app's side.** `crates/tessera-cloud` is the client; the runtime's `account` module holds the account; the
 Profile area shows it. Accounts are on only with a Cloud address (`TESSERA_CLOUD_URL`, else the build's). Sign-in uses

@@ -256,7 +256,7 @@ try {
 
   if (scene === 'main') {
     await page.keyboard.press('Control+Comma');
-    await page.getByRole('navigation', { name: 'Settings' }).getByRole('button', { name: 'App' }).click();
+    await page.getByRole('navigation', { name: 'Settings' }).getByRole('button', { name: 'App', exact: true }).click();
     await page.getByRole('region', { name: 'Report a problem' }).scrollIntoViewIfNeeded();
     await sleep(800);
     await shot('settings-report');
@@ -317,7 +317,7 @@ try {
     await page.keyboard.press('Escape');
 
     await page.keyboard.press('Control+Comma');
-    await page.getByRole('navigation', { name: 'Settings' }).getByRole('button', { name: 'App' }).click();
+    await page.getByRole('navigation', { name: 'Settings' }).getByRole('button', { name: 'App', exact: true }).click();
     const reportRegion = page.getByRole('region', { name: 'Report a problem' });
     await reportRegion.scrollIntoViewIfNeeded();
     expectThat((await reportRegion.getByRole('textbox').count()) === 0, 'Settings › App › Report a problem has no PostHog form');

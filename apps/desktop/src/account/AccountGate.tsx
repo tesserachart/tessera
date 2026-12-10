@@ -7,7 +7,7 @@ import { setConsent, usageAsked, useSharing } from '../app/telemetry.ts';
 import { failureText } from '../app/tools.ts';
 import { arrivalStore } from '../shell/arrival.ts';
 import { SplashFrame } from '../shell/Splash.tsx';
-import { checkAgain, gateWords, signIn, signOut, useAccount, type AccountGate as Gate } from './account.ts';
+import { checkAgain, gateWords, signIn, useAccount, type AccountGate as Gate } from './account.ts';
 import {
   acceptTerms,
   CRASH_NOTE,
@@ -149,21 +149,10 @@ export function AccountGate({ gate }: { gate: Exclude<Gate, 'wait' | 'open'> }) 
             <Button variant="primary" disabled={busy} onClick={() => run(signIn)}>
               {state?.signingIn ? 'Open the browser again' : 'Sign in'}
             </Button>
-          ) : gate === 'unreadable' ? (
+          ) : (
             <Button variant="primary" disabled={busy} onClick={() => run(checkAgain)}>
               Try again
             </Button>
-          ) : (
-            <>
-              {gate === 'waitlist' ? (
-                <Button variant="primary" disabled={busy || state?.checking === true} onClick={() => run(checkAgain)}>
-                  {state?.checking ? 'Checking…' : 'Check again'}
-                </Button>
-              ) : null}
-              <Button variant="quiet" disabled={busy} onClick={() => run(signOut)}>
-                Sign out
-              </Button>
-            </>
           )}
         </div>
       </div>

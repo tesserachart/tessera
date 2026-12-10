@@ -8,22 +8,7 @@ import { z } from 'zod';
 import type { Variables } from './app.ts';
 import { sendApproval, STALE_SEND_MS } from './approval.ts';
 import { IdentityRejected } from './identity.ts';
-import {
-  Admin,
-  type ApplyErrors,
-  ApplyForm,
-  type ApplyValues,
-  Approved,
-  type Chrome,
-  Declined,
-  type Filter,
-  filterOf,
-  FILTERS,
-  type InviteForm,
-  Layout,
-  Notice,
-  Waiting,
-} from './pages.tsx';
+import { Admin, type Chrome, Downloads, type InviteForm, Layout, Notice } from './pages.tsx';
 import {
   isInviteToken,
   LOGIN_TTL_SECONDS,
@@ -38,19 +23,6 @@ import type { User } from './store.ts';
 const LOGIN_COOKIE = 'tessera_login';
 const SESSION_COOKIE = 'tessera_session';
 
-const Text = (max: number, problem: string) =>
-  z
-    .string()
-    .trim()
-    .min(1, problem)
-    .max(max, `Keep it under ${String(max)} characters.`);
-
-const ApplyFields = z.object({
-  propFirm: Text(80, 'Tell us your prop firm.'),
-  platform: z.enum(['mac', 'windows', 'linux'], { error: 'Pick where you will run Tessera.' }),
-  trading: Text(200, 'One line on how you trade.'),
-});
-const NameField = z.object({ name: Text(80, 'Tell us your name.') });
 const InviteEmail = z.string().trim().toLowerCase().pipe(z.email().max(254));
 
 type WebEnv = { Variables: Variables };
@@ -139,7 +111,7 @@ export function web() {
         <Notice
           title="Not available."
           text="This page is for Tessera's team."
-          action={{ href: '/apply', label: 'Your access' }}
+          action={{ href: '/apply', label: 'Download' }}
         />,
       );
     }
@@ -215,102 +187,24 @@ export function web() {
   app.get('/apply', signedIn('/apply'), async (c) => {
     const { store, site } = c.var.services;
     const user = c.var.user;
-    const [standing, application] = await Promise.all([store.standing(user.id), store.application(user.id)]);
-    const here = { here: 'apply' as const };
-    if (standing.access === 'full') {
-      return page(
-        c,
-        200,
-        signedInChrome(c, 'Download', here),
-        <Approved user={user} platform={application?.platform ?? null} downloads={site.downloads} siteUrl={site.url} />,
-      );
-    }
-    if (standing.access === 'declined') return page(c, 200, signedInChrome(c, 'Your request', here), <Declined />);
-    const editing = application?.status === 'pending' && c.req.query('edit') !== undefined;
-    if (application !== null && !editing) {
-      return page(c, 200, signedInChrome(c, 'On the list', here), <Waiting user={user} application={application} />);
-    }
-    const values: ApplyValues = {};
-    if (application !== null) {
-      if (application.propFirm !== null) values.propFirm = application.propFirm;
-      if (application.platform !== null) values.platform = application.platform;
-      if (application.trading !== null) values.trading = application.trading;
-    }
-    return applyForm(c, 200, values, {}, editing);
-  });
-
-  function applyForm(c: C, status: 200 | 400, values: ApplyValues, errors: ApplyErrors, editing: boolean) {
-    const { site } = c.var.services;
+    const application = await store.application(user.id);
     return page(
       c,
-      status,
-      signedInChrome(c, 'Request access', { here: 'apply' }),
-      <ApplyForm
-        user={c.var.user}
-        csrf={c.var.session.csrf}
-        values={values}
-        errors={errors}
-        askName={c.var.user.name === null}
-        available={site.downloads.map((d) => d.platform)}
-        siteUrl={site.url}
-        editing={editing}
-      />,
+      200,
+      signedInChrome(c, 'Download', { here: 'apply' }),
+      <Downloads user={user} platform={application?.platform ?? null} downloads={site.downloads} siteUrl={site.url} />,
     );
-  }
-
-  app.post('/apply', posted, async (c) => {
-    const { store, now } = c.var.services;
-    const user = c.var.user;
-    const form = c.var.form;
-    const [standing, application] = await Promise.all([store.standing(user.id), store.application(user.id)]);
-    if (standing.access === 'full' || (application !== null && application.status !== 'pending')) {
-      return c.redirect('/apply', 303);
-    }
-    const askName = user.name === null;
-    const answers = ApplyFields.safeParse(form);
-    const name = askName ? NameField.safeParse(form) : null;
-    if (!answers.success || name?.success === false) {
-      const errors: ApplyErrors = {};
-      for (const issue of [...(answers.error?.issues ?? []), ...(name?.error?.issues ?? [])]) {
-        const field = issue.path[0] as keyof ApplyValues;
-        errors[field] ??= issue.message;
-      }
-      const values: ApplyValues = {
-        ...(askName && form.name !== undefined ? { name: form.name } : {}),
-        ...(form.propFirm === undefined ? {} : { propFirm: form.propFirm }),
-        ...(form.platform === undefined ? {} : { platform: form.platform }),
-        ...(form.trading === undefined ? {} : { trading: form.trading }),
-      };
-      return applyForm(c, 400, values, errors, application !== null);
-    }
-    await store.apply(user.id, answers.data, name?.data.name ?? null, now());
-    return c.redirect('/apply', 303);
   });
 
-  const Status = z.enum(FILTERS).optional();
-
-  function filterFrom(raw: string | undefined): Filter | null {
-    const parsed = Status.safeParse(raw);
-    return parsed.success ? (parsed.data ?? null) : null;
-  }
-
-  async function adminPage(c: C, status: 200 | 400, filter: Filter | null, invite: InviteForm) {
+  async function adminPage(c: C, status: 200 | 400, invite: InviteForm) {
     const { store, now } = c.var.services;
-    const [everyone, invites] = await Promise.all([store.applicants(), store.openInvites()]);
-    const counts = { all: everyone.length, pending: 0, approved: 0, declined: 0 };
-    for (const a of everyone) {
-      const f = filterOf(a);
-      if (f !== null) counts[f] += 1;
-    }
-    const shown = filter === null ? everyone : everyone.filter((a) => filterOf(a) === filter);
+    const [people, invites] = await Promise.all([store.people(), store.openInvites()]);
     return page(
       c,
       status,
-      signedInChrome(c, 'Applicants', { here: 'admin', wide: true }),
+      signedInChrome(c, 'People', { here: 'admin', wide: true }),
       <Admin
-        applicants={shown}
-        counts={counts}
-        filter={filter}
+        people={people}
         csrf={c.var.session.csrf}
         staleBefore={new Date(now().getTime() - STALE_SEND_MS)}
         invites={invites}
@@ -320,14 +214,9 @@ export function web() {
     );
   }
 
-  app.get('/admin', signedIn('/admin'), adminOnly, (c) =>
-    adminPage(c, 200, filterFrom(c.req.query('status')), { value: '', problem: null }),
-  );
+  app.get('/admin', signedIn('/admin'), adminOnly, (c) => adminPage(c, 200, { value: '', problem: null }));
 
-  function back(c: C) {
-    const filter = Status.safeParse(c.var.form.back);
-    return c.redirect(filter.success && filter.data !== undefined ? `/admin?status=${filter.data}` : '/admin', 303);
-  }
+  const back = (c: C) => c.redirect('/admin', 303);
 
   async function target(c: C): Promise<User | null> {
     return c.var.services.store.userById(c.req.param('id') ?? '');
@@ -341,27 +230,10 @@ export function web() {
       <Notice
         title="No one by that id."
         text="They may have been removed."
-        action={{ href: '/admin', label: 'Applicants' }}
+        action={{ href: '/admin', label: 'People' }}
       />,
     );
   }
-
-  app.post('/admin/users/:id/approve', posted, adminOnly, async (c) => {
-    const person = await target(c);
-    if (person === null) return unknownPerson(c);
-    const { store, now } = c.var.services;
-    await store.approve(person.id, c.var.user.id, now());
-    await sendApproval(c.var.services, person, false);
-    return back(c);
-  });
-
-  app.post('/admin/users/:id/decline', posted, adminOnly, async (c) => {
-    const person = await target(c);
-    if (person === null) return unknownPerson(c);
-    const { store, now } = c.var.services;
-    if ((await store.standing(person.id)).access !== 'full') await store.decline(person.id, c.var.user.id, now());
-    return back(c);
-  });
 
   app.post('/admin/users/:id/resend', posted, adminOnly, async (c) => {
     const person = await target(c);
@@ -373,17 +245,11 @@ export function web() {
   app.post('/admin/invites', posted, adminOnly, async (c) => {
     const { store, now } = c.var.services;
     const typed = c.var.form.email ?? '';
-    const filter = filterFrom(c.var.form.back);
     const email = InviteEmail.safeParse(typed);
-    if (!email.success) return adminPage(c, 400, filter, { value: typed, problem: 'Enter an email address.' });
+    if (!email.success) return adminPage(c, 400, { value: typed, problem: 'Enter an email address.' });
     const result = await store.invite(email.data, c.var.user.id, now());
     if (result.kind === 'account') {
-      const { access } = await store.standing(result.user.id);
-      const problem =
-        access === 'full'
-          ? `${email.data} already has access.`
-          : `${email.data} already has an account. Approve them in the list below.`;
-      return adminPage(c, 400, filter, { value: typed, problem });
+      return adminPage(c, 400, { value: typed, problem: `${email.data} already has an account.` });
     }
     return back(c);
   });
@@ -399,7 +265,11 @@ export function web() {
       c,
       404,
       chrome(c, 'Invite'),
-      <Notice title={title} text={text} action={{ href: '/apply', label: 'Request access' }} />,
+      <Notice
+        title={title}
+        text={text}
+        action={{ href: `${c.var.services.site.url}/download`, label: 'Download Tessera' }}
+      />,
     );
   }
 

@@ -7,7 +7,6 @@ const ORIGIN = 'https://cloud.test';
 const ADA = { subject: 'idp_ada', email: 'ada@example.com', emailVerified: true, name: 'Ada Lovelace' };
 const ROOT = { subject: 'idp_root', email: 'root@example.com', emailVerified: true, name: 'Root' };
 const GRACE = { subject: 'idp_grace', email: 'grace@example.com', emailVerified: true, name: 'Grace Hopper' };
-const NONAME = { subject: 'idp_noname', email: 'quiet@example.com', emailVerified: true, name: null };
 
 let db: D1Database;
 let dispose: () => Promise<void>;
@@ -27,7 +26,6 @@ beforeEach(async () => {
   identity = new FakeIdentity({
     'code-ada': ADA,
     'code-root': ROOT,
-    'code-noname': NONAME,
     'code-grace': GRACE,
     'code-grace-unverified': { ...GRACE, emailVerified: false },
     'code-grace-shouting': { ...GRACE, email: 'Grace@Example.com' },
@@ -90,9 +88,14 @@ class Browser {
 
 const ANSWERS = { propFirm: 'Apex', platform: 'mac', trading: 'NQ off the footprint, a few trades a day' };
 
-async function apply(browser: Browser, answers: Record<string, string> = ANSWERS) {
-  const response = await browser.post('/apply', { csrf: await browser.csrf(), ...answers });
-  expect(response.status).toBe(303);
+async function applied(email: string, status: 'pending' | 'approved' | 'declined', answers = ANSWERS) {
+  await db
+    .prepare(
+      `INSERT INTO applications (user_id, prop_firm, platform, trading, status, created_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6)`,
+    )
+    .bind(await userId(email), answers.propFirm, answers.platform, answers.trading, status, NOW.toISOString())
+    .run();
 }
 
 async function admin(): Promise<Browser> {
@@ -191,60 +194,56 @@ describe('sign-in', () => {
 });
 
 describe('/apply', () => {
-  it('files a pending application, shows it, and lets it change while it waits', async () => {
+  it('shows every signed-in account the download, with no application to fill in', async () => {
     const browser = new Browser();
     await browser.signIn('code-ada');
-    const form = await (await browser.get('/apply')).text();
-    expect(form).toContain('Request access');
-    expect(form).not.toContain('name="name"');
-
-    await apply(browser);
-    const row = await db.prepare('SELECT prop_firm, platform, trading, status FROM applications').first();
-    expect(row).toEqual({ prop_firm: 'Apex', platform: 'mac', trading: ANSWERS.trading, status: 'pending' });
-
-    const waiting = await (await browser.get('/apply')).text();
-    expect(waiting).toContain('You&#39;re on the list.');
-    expect(waiting).toContain('ada@example.com');
-
-    expect(await (await browser.get('/apply?edit')).text()).toContain('value="Apex"');
-    await apply(browser, { ...ANSWERS, propFirm: 'Topstep', platform: 'linux' });
-    const changed = await db.prepare('SELECT prop_firm, platform, status FROM applications').first();
-    expect(changed).toEqual({ prop_firm: 'Topstep', platform: 'linux', status: 'pending' });
-  });
-
-  it('answers a form with gaps with the form and what is missing', async () => {
-    const browser = new Browser();
-    await browser.signIn('code-ada');
-    const response = await browser.post('/apply', { csrf: await browser.csrf(), propFirm: ' ', trading: 'Scalps' });
-    expect(response.status).toBe(400);
-    const html = await response.text();
-    expect(html).toContain('Tell us your prop firm.');
-    expect(html).toContain('Pick where you will run Tessera.');
-    expect(html).toContain('value="Scalps"');
+    const page = await (await browser.get('/apply')).text();
+    expect(page).toContain('You&#39;re in.');
+    expect(page).toContain('free, open-source alpha');
+    expect(page).toContain('ada@example.com');
+    expect(page).toContain(`${UPDATES}/mac/Tessera-latest-mac-arm64.dmg`);
+    expect(page).toContain(`${UPDATES}/windows/Tessera-latest-windows-x64-setup.exe`);
+    expect(page).not.toContain('<form class="apply"');
     expect(await db.prepare('SELECT COUNT(*) AS n FROM applications').first('n')).toBe(0);
+    expect(mailer.sent).toHaveLength(0);
   });
 
-  it('asks for a name only when the provider gave none, and keeps it', async () => {
-    const browser = new Browser();
-    await browser.signIn('code-noname');
-    expect(await (await browser.get('/apply')).text()).toContain('name="name"');
-    await apply(browser, { ...ANSWERS, name: 'Grace Hopper' });
-    expect(await db.prepare('SELECT name FROM users WHERE email = ?1').bind(NONAME.email).first('name')).toBe(
-      'Grace Hopper',
-    );
-    await new Browser().signIn('code-noname');
-    expect(await db.prepare('SELECT name FROM users WHERE email = ?1').bind(NONAME.email).first('name')).toBe(
-      'Grace Hopper',
-    );
-  });
+  it.each(['pending', 'declined'] as const)(
+    'shows the download to someone whose application was %s',
+    async (status) => {
+      const browser = new Browser();
+      await browser.signIn('code-ada');
+      await applied(ADA.email, status);
+      const page = await (await browser.get('/apply')).text();
+      expect(page).toContain('You&#39;re in.');
+      expect(page).toContain(`${UPDATES}/mac/Tessera-latest-mac-arm64.dmg`);
+    },
+  );
 
-  it('escapes what applicants write', async () => {
+  it('puts the platform an applicant once asked for first, with its first-run steps', async () => {
     const browser = new Browser();
     await browser.signIn('code-ada');
-    await apply(browser, { ...ANSWERS, trading: '<script>alert(1)</script>' });
-    const html = await (await browser.get('/apply')).text();
-    expect(html).not.toContain('<script>');
-    expect(html).toContain('&lt;script&gt;');
+    await applied(ADA.email, 'pending', { ...ANSWERS, platform: 'windows' });
+    const page = await (await browser.get('/apply')).text();
+    const windows = `${UPDATES}/windows/Tessera-latest-windows-x64-setup.exe`;
+    const mac = `${UPDATES}/mac/Tessera-latest-mac-arm64.dmg`;
+    expect(page.indexOf(windows)).toBeLessThan(page.indexOf(mac));
+    expect(page).toContain(`<li>${WINDOWS_FIRST_OPEN.steps[0]!}</li>`);
+    expect(page).not.toContain(MAC_FIRST_OPEN.steps[0]!);
+  });
+
+  it('names a platform an applicant once asked for when it has no build yet', async () => {
+    const browser = new Browser();
+    await browser.signIn('code-ada');
+    await applied(ADA.email, 'pending', { ...ANSWERS, platform: 'linux' });
+    expect(await (await browser.get('/apply')).text()).toContain('Tessera for Linux is not out yet.');
+  });
+
+  it('takes no application', async () => {
+    const browser = new Browser();
+    await browser.signIn('code-ada');
+    expect((await browser.post('/apply', { csrf: await browser.csrf(), ...ANSWERS })).status).toBe(404);
+    expect(await db.prepare('SELECT COUNT(*) AS n FROM applications').first('n')).toBe(0);
   });
 
   it('serves pages that run no scripts, are not cached and keep their forms’ Origin', async () => {
@@ -262,19 +261,19 @@ describe('forms', () => {
     const browser = new Browser();
     await browser.signIn('code-ada');
     const csrf = await browser.csrf();
-    expect((await browser.post('/apply', ANSWERS)).status).toBe(403);
+    expect((await browser.post('/auth/sign-out', {})).status).toBe(403);
     expect(
-      (await browser.post('/apply', { ...ANSWERS, csrf: csrf.replace(/^./, csrf.startsWith('a') ? 'b' : 'a') })).status,
+      (await browser.post('/auth/sign-out', { csrf: csrf.replace(/^./, csrf.startsWith('a') ? 'b' : 'a') })).status,
     ).toBe(403);
-    expect((await browser.post('/apply', { ...ANSWERS, csrf }, 'https://evil.example')).status).toBe(403);
+    expect((await browser.post('/auth/sign-out', { csrf }, 'https://evil.example')).status).toBe(403);
 
     const other = new Browser();
     await other.signIn('code-root');
-    expect((await browser.post('/apply', { ...ANSWERS, csrf: await other.csrf() })).status).toBe(403);
-    expect((await new Browser().post('/apply', { ...ANSWERS, csrf })).status).toBe(403);
+    expect((await browser.post('/auth/sign-out', { csrf: await other.csrf() })).status).toBe(403);
+    expect((await new Browser().post('/auth/sign-out', { csrf })).status).toBe(403);
 
-    expect(await db.prepare('SELECT COUNT(*) AS n FROM applications').first('n')).toBe(0);
-    expect((await browser.post('/apply', { ...ANSWERS, csrf })).status).toBe(303);
+    expect(identity.signedOut).toEqual([]);
+    expect((await browser.post('/auth/sign-out', { csrf })).status).toBe(303);
   });
 });
 
@@ -289,16 +288,15 @@ describe('/admin', () => {
     await member.signIn('code-ada', '/admin');
     expect((await member.get('/admin')).status).toBe(403);
     const id = await userId(ADA.email);
-    expect((await member.post(`/admin/users/${id}/approve`, { csrf: await member.csrf() })).status).toBe(403);
-    expect(await db.prepare('SELECT COUNT(*) AS n FROM entitlements').first('n')).toBe(0);
+    expect((await member.post(`/admin/users/${id}/resend`, { csrf: await member.csrf() })).status).toBe(403);
   });
 
-  it('lists applicants newest first with their app’s last check-in, filtered by status', async () => {
+  it('lists people newest first with their app’s last check-in and how they came in', async () => {
     const root = await admin();
     clock.at = new Date(NOW.getTime() + 60_000);
     const ada = new Browser();
     await ada.signIn('code-ada');
-    await apply(ada);
+    await applied(ADA.email, 'pending');
     await db
       .prepare(
         `INSERT INTO checkins (user_id, at, app_version, platform, arch, channel)
@@ -308,99 +306,50 @@ describe('/admin', () => {
       .run();
 
     const all = await (await root.get('/admin')).text();
+    expect(all).toContain('<h1>People</h1>');
     expect(all).toContain('Ada Lovelace');
     expect(all).toContain('ada@example.com');
     expect(all).toContain('Apex');
     expect(all).toContain('17 Oct, 09:30 UTC');
     expect(all).toContain('0.2.0-alpha.1 · mac · release');
+    expect(all).toContain('Signed up');
+    expect(all).not.toContain('/approve"');
+    expect(all).not.toContain('/decline"');
     const rows = all.slice(all.indexOf('<tbody>'));
     expect(rows.indexOf('Ada Lovelace')).toBeLessThan(rows.indexOf('root@example.com'));
-
-    expect(await (await root.get('/admin?status=pending')).text()).toContain('Ada Lovelace');
-    expect(await (await root.get('/admin?status=approved')).text()).not.toContain('Ada Lovelace');
   });
 
-  it('approves: grants early access, marks the application and emails the download once', async () => {
+  it('escapes what people wrote', async () => {
     const ada = new Browser();
     await ada.signIn('code-ada');
-    await apply(ada);
+    await applied(ADA.email, 'pending', { ...ANSWERS, trading: '<script>alert(1)</script>' });
+    const html = await (await (await admin()).get('/admin')).text();
+    expect(html).not.toContain('<script>');
+    expect(html).toContain('&lt;script&gt;');
+  });
+
+  it('has no approve or decline any more', async () => {
+    const ada = new Browser();
+    await ada.signIn('code-ada');
     const root = await admin();
     const id = await userId(ADA.email);
     const csrf = await root.csrf('/admin');
-
-    const response = await root.post(`/admin/users/${id}/approve`, { csrf, back: 'pending' });
-    expect(response.status).toBe(303);
-    expect(response.headers.get('location')).toBe('/admin?status=pending');
-
-    expect(await db.prepare('SELECT key, source FROM entitlements WHERE user_id = ?1').bind(id).all()).toMatchObject({
-      results: [{ key: 'early_access', source: 'approval' }],
-    });
-    const application = await db
-      .prepare('SELECT status, decided_by, approval_email FROM applications WHERE user_id = ?1')
-      .bind(id)
-      .first();
-    expect(application).toEqual({ status: 'approved', decided_by: await userId(ROOT.email), approval_email: 'sent' });
-
-    expect(mailer.sent).toHaveLength(1);
-    const email = mailer.sent[0]!;
-    expect(email.to).toBe('ada@example.com');
-    expect(email.text).toContain(`${UPDATES}/mac/Tessera-latest-mac-arm64.dmg`);
-    expect(email.text).toContain(firstOpenText(MAC_FIRST_OPEN));
-    expect(email.html).toContain('<li style="margin:0 0 6px">Open Tessera from Applications.');
-    expect(email.text).toContain('sign in with ada@example.com');
-    expect(email.html).toContain(`href="${UPDATES}/mac/Tessera-latest-mac-arm64.dmg"`);
-
-    await root.post(`/admin/users/${id}/approve`, { csrf });
-    expect(mailer.sent).toHaveLength(1);
-
-    const page = await (await ada.get('/apply')).text();
-    expect(page).toContain('You&#39;re in.');
-    expect(page).toContain(`${UPDATES}/mac/Tessera-latest-mac-arm64.dmg`);
-    expect(page).toContain(`<li>${MAC_FIRST_OPEN.steps[0]!}</li>`);
-    expect(await (await root.get('/admin')).text()).toContain('Emailed 17 Oct 2026');
+    expect((await root.post(`/admin/users/${id}/approve`, { csrf })).status).toBe(404);
+    expect((await root.post(`/admin/users/${id}/decline`, { csrf })).status).toBe(404);
+    expect(await db.prepare('SELECT COUNT(*) AS n FROM applications').first('n')).toBe(0);
+    expect(mailer.sent).toHaveLength(0);
   });
 
-  it('names the platform an approved applicant asked for when it has no build yet', async () => {
-    const ada = new Browser();
-    await ada.signIn('code-ada');
-    await apply(ada, { ...ANSWERS, platform: 'linux' });
+  it('keeps a download email that failed, says so and resends it once', async () => {
     const root = await admin();
-    await root.post(`/admin/users/${await userId(ADA.email)}/approve`, { csrf: await root.csrf('/admin') });
-    expect(mailer.sent[0]!.text).toContain('Tessera for Linux is not out yet.');
-    expect(mailer.sent[0]!.text).toContain(firstOpenText(MAC_FIRST_OPEN));
-    expect(await (await ada.get('/apply')).text()).toContain('Tessera for Linux is not out yet.');
-  });
-
-  it('puts the platform an approved applicant asked for first, with its first-run steps', async () => {
-    const ada = new Browser();
-    await ada.signIn('code-ada');
-    await apply(ada, { ...ANSWERS, platform: 'windows' });
-    const root = await admin();
-    await root.post(`/admin/users/${await userId(ADA.email)}/approve`, { csrf: await root.csrf('/admin') });
-    const windows = `${UPDATES}/windows/Tessera-latest-windows-x64-setup.exe`;
-    const mac = `${UPDATES}/mac/Tessera-latest-mac-arm64.dmg`;
-    const { text } = mailer.sent[0]!;
-    expect(text.indexOf(windows)).toBeGreaterThan(0);
-    expect(text.indexOf(windows)).toBeLessThan(text.indexOf(mac));
-    expect(text).toContain(firstOpenText(WINDOWS_FIRST_OPEN));
-    expect(text).toContain('More info, then Run anyway');
-    expect(text).not.toContain(firstOpenText(MAC_FIRST_OPEN));
-    const page = await (await ada.get('/apply')).text();
-    expect(page.indexOf(windows)).toBeLessThan(page.indexOf(mac));
-    expect(page).not.toContain(MAC_FIRST_OPEN.steps[0]!);
-  });
-
-  it('keeps an approval whose email failed, says so and resends it once', async () => {
-    const ada = new Browser();
-    await ada.signIn('code-ada');
-    await apply(ada);
-    const root = await admin();
-    const id = await userId(ADA.email);
     const csrf = await root.csrf('/admin');
+    await root.post('/admin/invites', { csrf, email: 'grace@example.com' });
+    const token = (await db.prepare('SELECT id FROM invites').first<{ id: string }>())!.id;
 
     mailer.failWith = 'E_DELIVERY_FAILED';
-    expect((await root.post(`/admin/users/${id}/approve`, { csrf })).status).toBe(303);
-    expect(await db.prepare('SELECT COUNT(*) AS n FROM entitlements WHERE user_id = ?1').bind(id).first('n')).toBe(1);
+    const grace = new Browser();
+    await grace.signIn('code-grace', `/invite/${token}`);
+    const id = await userId(GRACE.email);
     const failed = await (await root.get('/admin')).text();
     expect(failed).toContain('Email failed: E_DELIVERY_FAILED');
     expect(failed).toContain(`action="/admin/users/${id}/resend"`);
@@ -413,41 +362,6 @@ describe('/admin', () => {
     const sent = await (await root.get('/admin')).text();
     expect(sent).toContain('Emailed 17 Oct 2026');
     expect(sent).not.toContain('/resend"');
-  });
-
-  it('declines without an email, and the applicant sees it', async () => {
-    const ada = new Browser();
-    await ada.signIn('code-ada');
-    await apply(ada);
-    const root = await admin();
-    const id = await userId(ADA.email);
-    expect((await root.post(`/admin/users/${id}/decline`, { csrf: await root.csrf('/admin') })).status).toBe(303);
-
-    expect(await db.prepare('SELECT status FROM applications WHERE user_id = ?1').bind(id).first('status')).toBe(
-      'declined',
-    );
-    expect(await db.prepare('SELECT COUNT(*) AS n FROM entitlements').first('n')).toBe(0);
-    expect(mailer.sent).toHaveLength(0);
-    expect(await (await ada.get('/apply')).text()).toContain('Not this time.');
-    const csrf = /name="csrf" value="([^"]+)"/.exec(await (await ada.get('/apply')).text())![1]!;
-    expect((await ada.post('/apply', { ...ANSWERS, csrf })).status).toBe(303);
-    expect(await db.prepare('SELECT status FROM applications WHERE user_id = ?1').bind(id).first('status')).toBe(
-      'declined',
-    );
-  });
-
-  it('does not decline someone who already has access', async () => {
-    const ada = new Browser();
-    await ada.signIn('code-ada');
-    await apply(ada);
-    const root = await admin();
-    const id = await userId(ADA.email);
-    const csrf = await root.csrf('/admin');
-    await root.post(`/admin/users/${id}/approve`, { csrf });
-    await root.post(`/admin/users/${id}/decline`, { csrf });
-    expect(await db.prepare('SELECT status FROM applications WHERE user_id = ?1').bind(id).first('status')).toBe(
-      'approved',
-    );
   });
 });
 
@@ -488,7 +402,7 @@ describe('invites', () => {
     };
   }
 
-  it('gives the invited person access at sign-in and lands them on the download', async () => {
+  it('marks the invited person at sign-in, emails them the download and lands them on it', async () => {
     const root = await admin();
     const csrf = await root.csrf('/admin');
     const created = await invite(root, 'Grace@Example.com', csrf);
@@ -517,6 +431,11 @@ describe('invites', () => {
       application: { status: 'approved', decided_by: await userId(ROOT.email), approval_email: 'sent' },
     });
     expect(mailer.sent.map((email) => email.to)).toEqual(['grace@example.com']);
+    const email = mailer.sent[0]!;
+    expect(email.text).toContain(`${UPDATES}/mac/Tessera-latest-mac-arm64.dmg`);
+    expect(email.text).toContain(firstOpenText(MAC_FIRST_OPEN));
+    expect(email.text).toContain('sign in with grace@example.com');
+    expect(email.html).toContain(`href="${UPDATES}/mac/Tessera-latest-mac-arm64.dmg"`);
 
     const after = await (await root.get('/admin')).text();
     expect(after).not.toContain('Waiting to sign in');
@@ -568,7 +487,7 @@ describe('invites', () => {
     await openLink(grace, token, 'code-grace-unverified');
     expect((await grace.get(`/invite/${token}`)).status).toBe(303);
     expect(await access(GRACE.email)).toEqual({ entitlements: [], application: null });
-    expect(await (await grace.get('/apply')).text()).toContain('Request access');
+    expect(await (await grace.get('/apply')).text()).toContain('You&#39;re in.');
     expect(mailer.sent).toHaveLength(0);
     expect(await tokenOf('grace@example.com')).toBe(token);
 
@@ -583,7 +502,7 @@ describe('invites', () => {
 
     const grace = new Browser();
     await openLink(grace, token, 'code-grace-unverified');
-    await apply(grace);
+    await applied(GRACE.email, 'pending');
     await new Browser().signIn('code-grace');
 
     expect(await access(GRACE.email)).toEqual({
@@ -597,14 +516,14 @@ describe('invites', () => {
   it('refuses to invite someone who already has an account, and changes nothing for them', async () => {
     const ada = new Browser();
     await ada.signIn('code-ada');
-    await apply(ada);
+    await applied(ADA.email, 'pending');
     const root = await admin();
     const csrf = await root.csrf('/admin');
 
     const refused = await invite(root, ' ADA@example.com ', csrf);
     expect(refused.status).toBe(400);
     const html = await refused.text();
-    expect(html).toContain('ada@example.com already has an account. Approve them in the list below.');
+    expect(html).toContain('ada@example.com already has an account.');
     expect(html).toContain('value=" ADA@example.com "');
     expect(await access(ADA.email)).toEqual({
       entitlements: [],
@@ -617,11 +536,6 @@ describe('invites', () => {
     await openLink(new Browser(), await tokenOf('grace@example.com'), 'code-grace');
     expect((await access(ADA.email)).application).toMatchObject({ status: 'pending' });
     expect((await access(ADA.email)).entitlements).toEqual([]);
-
-    await root.post(`/admin/users/${await userId(ADA.email)}/approve`, { csrf });
-    const again = await invite(root, 'ada@example.com', csrf);
-    expect(again.status).toBe(400);
-    expect(await again.text()).toContain('ada@example.com already has access.');
   });
 
   it('answers the same invite and link when the same address is invited twice', async () => {
@@ -647,9 +561,9 @@ describe('invites', () => {
     const spent = await tokenOf('eve@example.com');
     await openLink(new Browser(), spent, 'code-eve');
 
-    const revoke = await root.post(`/admin/invites/${withdrawn}/revoke`, { csrf, back: 'pending' });
+    const revoke = await root.post(`/admin/invites/${withdrawn}/revoke`, { csrf });
     expect(revoke.status).toBe(303);
-    expect(revoke.headers.get('location')).toBe('/admin?status=pending');
+    expect(revoke.headers.get('location')).toBe('/admin');
     await root.post(`/admin/invites/${spent}/revoke`, { csrf });
 
     const link = await new Browser().get(`/invite/${withdrawn}`);
@@ -660,7 +574,7 @@ describe('invites', () => {
     const grace = new Browser();
     await grace.signIn('code-grace');
     expect(await access(GRACE.email)).toEqual({ entitlements: [], application: null });
-    expect(await (await grace.get('/apply')).text()).toContain('Request access');
+    expect(await (await grace.get('/apply')).text()).toContain('You&#39;re in.');
 
     const eve = await db
       .prepare('SELECT used_by, revoked_at FROM invites WHERE id = ?1')

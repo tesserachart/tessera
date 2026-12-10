@@ -9,6 +9,7 @@ import {
   filedReport,
   type IssueTracker,
   IssueTrackerFailed,
+  FEEDBACK_LIMIT,
   MAX_FEEDBACK_BYTES,
   MAX_SCREENSHOT_BYTES,
   parseJson,
@@ -21,6 +22,7 @@ import {
   bodyOf,
   isShareId,
   MAX_SHARE_BYTES,
+  MAX_SHARES_KEPT,
   newShare,
   type Share,
   type ShareBodies,
@@ -58,6 +60,8 @@ export type Variables = {
 };
 
 type AppEnv<Bindings> = { Bindings: Bindings; Variables: Variables };
+
+const OPEN_ALPHA = 'full';
 
 const API = /^\/(v1|auth\/desktop)(\/|$)/;
 
@@ -174,9 +178,7 @@ export function createApp<Bindings extends object>(services: (env: Bindings) => 
 
   app.post('/v1/feedback', async (c) => {
     if (Number(c.req.header('content-length') ?? 0) > MAX_FEEDBACK_BYTES) return c.json({ error: 'too_large' }, 413);
-    const { store, issues } = c.var.services;
-    const standing = await store.standing(c.var.user.id);
-    if (standing.access !== 'full') return c.json({ error: 'no_access' }, 403);
+    const { store, issues, now } = c.var.services;
     const raw = await c.req.arrayBuffer();
     if (raw.byteLength > MAX_FEEDBACK_BYTES) return c.json({ error: 'too_large' }, 413);
     const body = FeedbackRequest.safeParse(parseJson(raw));
@@ -186,6 +188,9 @@ export function createApp<Bindings extends object>(services: (env: Bindings) => 
       return c.json({ error: 'too_large' }, 413);
     }
     if (issues === null) return c.json({ error: 'feedback_off' }, 503);
+    if (!(await store.takeFeedback(c.var.user.id, body.data.id, now(), FEEDBACK_LIMIT))) {
+      return c.json({ error: 'feedback_limit' }, 429);
+    }
     try {
       const issue = await issues.file(filedReport(body.data, c.var.user.id));
       return c.json({ id: body.data.id, issue: { number: issue.number, url: issue.url } });
@@ -200,8 +205,7 @@ export function createApp<Bindings extends object>(services: (env: Bindings) => 
     if (Number(c.req.header('content-length') ?? 0) > MAX_SHARE_BYTES) return c.json({ error: 'too_large' }, 413);
     const { store, shares, now } = c.var.services;
     if (shares === null) return c.json({ error: 'sharing_off' }, 503);
-    const standing = await store.standing(c.var.user.id);
-    if (standing.access !== 'full') return c.json({ error: 'no_access' }, 403);
+    if ((await store.shareCount(c.var.user.id)) >= MAX_SHARES_KEPT) return c.json({ error: 'share_limit' }, 429);
     const raw = await c.req.arrayBuffer();
     if (raw.byteLength > MAX_SHARE_BYTES) return c.json({ error: 'too_large' }, 413);
     const request = ShareRequest.safeParse(parseJson(raw));
@@ -266,11 +270,10 @@ async function session<Bindings extends object>(c: Context<AppEnv<Bindings>>, to
 }
 
 async function account({ store, shares }: Services, user: User) {
-  const standing = await store.standing(user.id);
-  const canShare = shares !== null && standing.access === 'full';
+  const entitlements = await store.entitlements(user.id);
   return {
     user: { id: user.id, email: user.email, name: user.name },
-    access: standing.access,
-    entitlements: canShare ? [...standing.entitlements, SHARE_ENTITLEMENT] : standing.entitlements,
+    access: OPEN_ALPHA,
+    entitlements: shares === null ? entitlements : [...entitlements, SHARE_ENTITLEMENT],
   };
 }

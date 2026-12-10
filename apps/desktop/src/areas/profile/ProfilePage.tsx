@@ -33,7 +33,7 @@ function Account({ view, action }: { view: Extract<ProfileView, { kind: 'signed-
   return (
     <SettingsSection title="Account" aria-label="Account">
       {access ? (
-        <SettingsRow label="Alpha access" help={access.help} error={failed?.action === 'check' ? failed.text : null}>
+        <SettingsRow label="Plan" help={access.help} error={failed?.action === 'check' ? failed.text : null}>
           <span className="pf-value">
             <span className="pf-fact" data-selectable>
               {access.word}

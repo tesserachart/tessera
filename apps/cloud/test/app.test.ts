@@ -1,6 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
-import { accessOf } from '../src/store.ts';
 import DESKTOP from './desktop-sign-in.json';
 import { store } from '../src/store.ts';
 import { database, FakeIdentity, FakeMailer, NOW, reset, testApp } from './support.ts';
@@ -79,7 +78,7 @@ describe('desktop sign-in', () => {
     expect(session.refresh_token).toBe('refresh:code-ada');
     expect(session.account).toEqual({
       user: { id: expect.stringMatching(/^usr_[0-9a-f]{32}$/) as unknown, email: 'ada@example.com', name: 'Ada' },
-      access: 'none',
+      access: 'full',
       entitlements: [],
     });
     const again = await signIn();
@@ -116,18 +115,24 @@ describe('/v1', () => {
     expect(stranger.status).toBe(401);
   });
 
-  it('reports access from the entitlements and the application', async () => {
+  it('opens the alpha to every account, whatever an earlier application said, and keeps its entitlements', async () => {
     const { access_token: token, account } = await signIn();
     const me = async () => {
       const response = await app.request('/v1/me', { headers: { authorization: `Bearer ${token}` } });
-      return (await response.json<{ access: string }>()).access;
+      return response.json<{ access: string; entitlements: string[] }>();
     };
+    expect(await me()).toEqual(expect.objectContaining({ access: 'full', entitlements: [] }));
 
-    await db
-      .prepare("INSERT INTO applications (user_id, status, created_at) VALUES (?1, 'pending', ?2)")
-      .bind(account.user.id, NOW.toISOString())
-      .run();
-    expect(await me()).toBe('pending');
+    for (const status of ['pending', 'declined']) {
+      await db
+        .prepare(
+          `INSERT INTO applications (user_id, status, created_at) VALUES (?1, ?2, ?3)
+           ON CONFLICT (user_id) DO UPDATE SET status = excluded.status`,
+        )
+        .bind(account.user.id, status, NOW.toISOString())
+        .run();
+      expect((await me()).access).toBe('full');
+    }
 
     await db
       .prepare(
@@ -135,7 +140,7 @@ describe('/v1', () => {
       )
       .bind(account.user.id, NOW.toISOString())
       .run();
-    expect(await me()).toBe('full');
+    expect(await me()).toEqual(expect.objectContaining({ access: 'full', entitlements: ['early_access'] }));
   });
 
   it('records a check-in per launch', async () => {
@@ -183,22 +188,12 @@ describe('invites', () => {
     expect(mailer.sent).toHaveLength(1);
   });
 
-  it('gives nothing when the provider has not verified the address', async () => {
+  it('claims nothing when the provider has not verified the address, and the alpha still opens', async () => {
     await invited('ada@example.com');
     identity = new FakeIdentity({ 'code-ada': { ...ADA, emailVerified: false }, 'code-root': ROOT });
     app = testApp(db, identity, { mailer });
     const session = await signIn();
-    expect(session.account).toMatchObject({ access: 'none', entitlements: [] });
+    expect(session.account).toMatchObject({ access: 'full', entitlements: [] });
     expect(mailer.sent).toHaveLength(0);
-  });
-});
-
-describe('accessOf', () => {
-  it('lets the early access entitlement win over any application state', () => {
-    expect(accessOf(['early_access'], 'declined')).toBe('full');
-    expect(accessOf([], 'pending')).toBe('pending');
-    expect(accessOf([], 'declined')).toBe('declined');
-    expect(accessOf([], 'approved')).toBe('none');
-    expect(accessOf([], undefined)).toBe('none');
   });
 });

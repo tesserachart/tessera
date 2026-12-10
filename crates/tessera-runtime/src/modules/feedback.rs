@@ -1109,8 +1109,11 @@ impl FeedbackService {
                     "Not signed in to Tessera: it goes once you sign in".to_owned()
                 } else if e.is_unreachable() {
                     "Tessera Cloud can’t be reached: it goes once it can".to_owned()
+                } else if matches!(&e, CloudError::Server { status: 429, code: Some(c) } if c == "feedback_limit")
+                {
+                    "This account sent many reports today: it goes within a day".to_owned()
                 } else {
-                    format!("{e}: it is tried again")
+                    "Tessera Cloud couldn’t take it just now: it is tried again".to_owned()
                 };
                 tracing::info!(report = %id, error = %e, "feedback report not sent yet");
                 self.outbox.failed(id, e.to_string(), Instant::now());

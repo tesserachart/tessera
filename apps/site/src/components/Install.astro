@@ -1,5 +1,5 @@
 ---
-import { APPLY_URL, PLATFORMS, UPDATES_URL } from '../config';
+import { PLATFORMS, UPDATES_URL } from '../config';
 import { firstTabWithRows, installTabs } from '../lib/install';
 import { pickTab } from '../scripts/pickTab';
 
@@ -33,13 +33,7 @@ const pickVisitorTab = `(${pickTab.toString()})(document.currentScript.previousE
       hidden={t.platform !== chosen}
     >
       {t.rows.length === 0 ? (
-        <p class="soon">
-          The {t.name} build is not out yet.{' '}
-          <a class="link" href={APPLY_URL}>
-            Request access
-          </a>{' '}
-          and we email you when it is.
-        </p>
+        <p class="soon">The {t.name} build is not out yet.</p>
       ) : (
         <ul class="rows">
           {t.rows.map((row) => (

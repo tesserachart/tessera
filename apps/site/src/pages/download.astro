@@ -2,16 +2,15 @@
 import appIcon from '@tessera/ui/brand/appicon.svg?url';
 import { downloads, LINUX_DEB_PATH, PLATFORM_NAMES } from '@tessera/ui/downloads';
 import Words from '../components/Words.astro';
-import { APPLY_URL, ON_PLATFORMS, PLATFORMS, UPDATES_URL } from '../config';
+import { ON_PLATFORMS, PLATFORMS, UPDATES_URL } from '../config';
 import Base from '../layouts/Base.astro';
 
 const builds = downloads(UPDATES_URL, PLATFORMS);
 const debUrl = `${UPDATES_URL.replace(/\/+$/, '')}/${LINUX_DEB_PATH}`;
-const needs: { title: string; text: string; link?: { href: string; label: string } }[] = [
+const needs: { title: string; text: string }[] = [
   {
-    title: 'A Tessera alpha account',
-    text: 'Tessera asks you to sign in when it opens. We email you when your account is ready.',
-    link: { href: APPLY_URL, label: 'Request access' },
+    title: 'A Tessera account',
+    text: 'Free, and made the first time Tessera opens: you sign in with Google or a code sent to your email.',
   },
   {
     title: 'A computer it runs on',
@@ -33,7 +32,7 @@ const before: Partial<Record<keyof typeof PLATFORM_NAMES, string>> = {
 
 <Base
   title="Download"
-  description={`Download the Tessera alpha for ${ON_PLATFORMS}. What you need, how to install it, and how to start.`}
+  description={`Download the free, open-source Tessera alpha for ${ON_PLATFORMS}. What you need, how to install it, and how to start.`}
   compactNav
 >
   <section class="dl wrap">
@@ -55,12 +54,7 @@ const before: Partial<Record<keyof typeof PLATFORM_NAMES, string>> = {
             </li>
           ))}
         </ul>
-        <p class="meta">
-          Alpha. Signing in needs an alpha account.{' '}
-          <a class="link" href={APPLY_URL}>
-            Request access
-          </a>
-        </p>
+        <p class="meta">Free, open-source alpha under Apache 2.0. Sign in with Google or your email when it opens.</p>
       </div>
     </div>
 
@@ -71,17 +65,7 @@ const before: Partial<Record<keyof typeof PLATFORM_NAMES, string>> = {
           {needs.map((n) => (
             <li>
               <strong>{n.title}</strong>
-              <span>
-                {n.text}
-                {n.link && (
-                  <>
-                    {' '}
-                    <a class="link" href={n.link.href}>
-                      {n.link.label}
-                    </a>
-                  </>
-                )}
-              </span>
+              <span>{n.text}</span>
             </li>
           ))}
         </ul>
@@ -114,7 +98,7 @@ const before: Partial<Record<keyof typeof PLATFORM_NAMES, string>> = {
             <span class="n">{String(builds.length + 1).padStart(2, '0')}</span>
             <strong>Sign in and connect</strong>
             <span>
-              Sign in with your alpha account, then add your Rithmic login under Connections (it is stored in your
+              Sign in with Google or your email, then add your Rithmic login under Connections (it is stored in your
               system’s keychain). The analyst column picks up Claude Code or Codex if it is installed.
             </span>
           </li>

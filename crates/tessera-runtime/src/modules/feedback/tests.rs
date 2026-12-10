@@ -332,6 +332,7 @@ struct FakeCloud {
     up: AtomicBool,
     signed_in: AtomicBool,
     refuse: AtomicBool,
+    limited: AtomicBool,
     filed: Mutex<Vec<FeedbackReport>>,
     tries: AtomicUsize,
 }
@@ -352,6 +353,12 @@ impl FeedbackSink for FakeCloud {
             return Err(CloudError::Server {
                 status: 400,
                 code: Some("bad_request".into()),
+            });
+        }
+        if self.limited.load(Ordering::SeqCst) {
+            return Err(CloudError::Server {
+                status: 429,
+                code: Some("feedback_limit".into()),
             });
         }
         if !self.up.load(Ordering::SeqCst) {
@@ -394,6 +401,24 @@ fn plain_send(text: &str) -> FeedbackSendInput {
         screenshot: None,
         app: FeedbackApp::default(),
     }
+}
+
+#[tokio::test]
+async fn a_report_over_the_day_s_limit_waits_in_the_queue_and_says_so_in_plain_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let cloud = Arc::new(FakeCloud::default());
+    cloud.signed_in.store(true, Ordering::SeqCst);
+    cloud.up.store(true, Ordering::SeqCst);
+    cloud.limited.store(true, Ordering::SeqCst);
+    let fb = service(&cloud, dir.path(), None);
+
+    let out = fb.send(&plain_send("One more")).await.unwrap();
+    assert_eq!(out.status, FeedbackStatus::Queued);
+    assert_eq!(
+        out.reason.as_deref(),
+        Some("This account sent many reports today: it goes within a day")
+    );
+    assert_eq!(fb.queued().len(), 1);
 }
 
 #[tokio::test]

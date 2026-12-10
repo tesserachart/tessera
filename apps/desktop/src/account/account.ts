@@ -14,7 +14,7 @@ export function useAccount(offered = true): AccountState | null {
   return useStore(offered ? accountStore : NO_ACCOUNT);
 }
 
-export type AccountGate = 'wait' | 'open' | 'sign-in' | 'unreadable' | 'waitlist' | 'declined';
+export type AccountGate = 'wait' | 'open' | 'sign-in' | 'unreadable';
 
 export function accountGate(offered: boolean, state: AccountState | null): AccountGate {
   if (!offered) return 'open';
@@ -29,11 +29,8 @@ export function accountGate(offered: boolean, state: AccountState | null): Accou
     case 'signed_out':
       return 'sign-in';
     case 'signed_in':
-      break;
+      return 'open';
   }
-  if (state.access === 'full') return 'open';
-  if (state.checking) return 'wait';
-  return state.access === 'declined' ? 'declined' : 'waitlist';
 }
 
 function useAccountTopic(): boolean | null {
@@ -63,32 +60,24 @@ export function gateWords(
   gate: Exclude<AccountGate, 'wait' | 'open'>,
   state: AccountState | null,
 ): { say: string; line: string; note: string | null } {
-  const email = state?.user?.email ?? 'This account';
-  const note =
-    state?.problem ??
-    (state?.offline && gate !== 'sign-in' ? 'Tessera Cloud can’t be reached. This is the last word it gave.' : null);
+  const note = state?.problem ?? null;
   if (gate === 'sign-in')
     return state?.signingIn
       ? { say: 'Finish in your browser', line: 'Sign in there, then come back. Tessera opens by itself.', note }
       : { say: 'Sign in to Tessera', line: 'Tessera opens your browser to sign in.', note };
-  if (gate === 'unreadable')
-    return {
-      say: 'Your sign-in is saved',
-      line: 'Tessera couldn’t read it from the OS keyring. Allow Tessera when the keyring asks, then try again.',
-      note,
-    };
-  if (gate === 'declined') return { say: 'Not in the alpha', line: `${email} was not accepted into the alpha.`, note };
-  return state?.access === 'none'
-    ? { say: 'Not in the alpha yet', line: `${email} has no alpha access yet.`, note }
-    : { say: 'You’re on the list', line: `Signed in as ${email}. Tessera opens once your access is ready.`, note };
+  return {
+    say: 'Your sign-in is saved',
+    line: 'Tessera couldn’t read it from the OS keyring. Allow Tessera when the keyring asks, then try again.',
+    note,
+  };
 }
 
 export function privacyWords(phase: AccountPhase): string {
   const analyst = 'The analyst reads through the provider you connect, on your own subscription.';
   if (phase === 'off') return `This build has no account. ${analyst}`;
   return (
-    'Your Tessera account holds your email and name from the sign-in and your alpha access; each ' +
-    `launch tells it the app’s version, platform and channel. Nothing about your trading. ${analyst}`
+    'Your Tessera account holds your email and name from the sign-in. Each launch tells it the app’s ' +
+    `version, platform and channel. Nothing about your trading. ${analyst}`
   );
 }
 

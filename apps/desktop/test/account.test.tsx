@@ -62,18 +62,19 @@ describe('the gate at arrival', () => {
     );
   });
 
-  it('opens on full access at once, even while Cloud is asked again or out of reach', () => {
+  it('opens for anyone signed in at once, even while Cloud is asked again or out of reach', () => {
     expect(accountGate(true, state())).toBe('open');
     expect(accountGate(true, state({ checking: true }))).toBe('open');
     expect(accountGate(true, state({ offline: true }))).toBe('open');
+    expect(accountGate(true, state({ access: null, entitlements: [] }))).toBe('open');
   });
 
-  it('says where any other access stands, once Cloud has answered at start', () => {
-    expect(accountGate(true, state({ access: 'pending', checking: true }))).toBe('wait');
-    expect(accountGate(true, state({ access: 'pending' }))).toBe('waitlist');
-    expect(accountGate(true, state({ access: 'none' }))).toBe('waitlist');
-    expect(accountGate(true, state({ access: 'declined' }))).toBe('declined');
-    expect(accountGate(true, state({ access: 'pending', offline: true }))).toBe('waitlist');
+  it('opens whatever an older Tessera Cloud said of the account', () => {
+    for (const access of ['pending', 'none', 'declined'] as const) {
+      expect(accountGate(true, state({ access }))).toBe('open');
+      expect(accountGate(true, state({ access, checking: true }))).toBe('open');
+      expect(accountGate(true, state({ access, offline: true }))).toBe('open');
+    }
   });
 
   it('says each screen plainly', () => {
@@ -81,13 +82,7 @@ describe('the gate at arrival', () => {
       'Sign in to Tessera',
     );
     expect(gateWords('sign-in', state({ phase: 'signed_out', signingIn: true })).say).toBe('Finish in your browser');
-    const pending = gateWords('waitlist', state({ access: 'pending' }));
-    expect(pending.say).toBe('You’re on the list');
-    expect(pending.line).toContain('trader@example.test');
-    expect(pending.note).toBeNull();
-    expect(gateWords('waitlist', state({ access: 'none' })).say).toBe('Not in the alpha yet');
-    expect(gateWords('declined', state({ access: 'declined' })).say).toBe('Not in the alpha');
-    expect(gateWords('waitlist', state({ access: 'pending', offline: true })).note).toMatch(/can’t be reached/);
+    expect(gateWords('sign-in', state({ phase: 'signed_out', offline: true })).note).toBeNull();
     expect(
       gateWords('sign-in', state({ phase: 'signed_out', problem: 'The sign-in was refused. Try again.' })).note,
     ).toBe('The sign-in was refused. Try again.');
@@ -99,6 +94,7 @@ describe('the gate at arrival', () => {
     expect(on).toMatch(/email and name/);
     expect(on).toMatch(/version, platform and channel/);
     expect(on).not.toMatch(/no account/);
+    expect(on).not.toMatch(/access/);
     expect(`${privacyWords('off')} ${on}`).not.toMatch(/analytics/i);
   });
 });
@@ -192,7 +188,7 @@ describe('the window’s arrival with accounts', () => {
     cleanup();
   });
 
-  it('asks to sign in, opens the browser, and goes on once the alpha is open to them', async () => {
+  it('asks to sign in, opens the browser, and goes on as soon as they are signed in', async () => {
     const r = runtime();
     arrive(r);
     await actPause();
@@ -206,12 +202,7 @@ describe('the window’s arrival with accounts', () => {
     await r.tell(state({ phase: 'signed_out', user: null, access: null, signingIn: true }));
     expect(await screen.findByRole('dialog', { name: 'Finish in your browser' })).toBeTruthy();
 
-    await r.tell(state({ access: 'pending', entitlements: [] }));
-    const list = await screen.findByRole('dialog', { name: 'You’re on the list' });
-    expect(within(list).getByRole('button', { name: 'Check again' })).toBeTruthy();
-    expect(within(list).getByRole('button', { name: 'Sign out' })).toBeTruthy();
-
-    await r.tell(state());
+    await r.tell(state({ access: null, entitlements: [] }));
     await actPause();
     expect(screen.queryByRole('dialog')).toBeNull();
     expect(read(arrivalStore).onboarding).toBe(false);
@@ -222,17 +213,15 @@ describe('the window’s arrival with accounts', () => {
     expect(screen.queryByRole('dialog')).toBeNull();
   });
 
-  it('says a declined application plainly, with only Sign out', async () => {
+  it('never holds an account at a waiting screen, whatever an older Tessera Cloud said of it', async () => {
     const r = runtime();
     arrive(r);
     await actPause();
-    await r.tell(state({ access: 'declined', entitlements: [] }));
-    const dialog = await screen.findByRole('dialog', { name: 'Not in the alpha' });
-    expect(
-      within(dialog)
-        .getAllByRole('button')
-        .map((b) => b.textContent),
-    ).toEqual(['Sign out']);
+    for (const access of ['pending', 'none', 'declined'] as const) {
+      await r.tell(state({ access, entitlements: [] }));
+      await actPause();
+      expect(screen.queryByRole('dialog')).toBeNull();
+    }
   });
 
   it('asks for the terms first, links each page, and goes on to sign in once they are accepted', async () => {

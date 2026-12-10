@@ -8,7 +8,7 @@ web
 
 ## Stack
 - **Desktop:** Tauri 2 shell around a React/TypeScript/Vite UI, with a local Rust runtime sidecar. The same UI also runs in a plain browser.
-- **Cloud:** Tessera Cloud, one Cloudflare Worker for accounts, alpha access and check-ins; a build without it has no accounts.
+- **Cloud:** Tessera Cloud, one Cloudflare Worker for accounts, invites and check-ins; a build without it has no accounts.
 - **Source of truth:** `docs/architecture.md`.
 
 ## Users

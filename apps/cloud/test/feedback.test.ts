@@ -1,7 +1,7 @@
 import { jwtVerify } from 'jose';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { type FiledReport, IssueTrackerFailed } from '../src/feedback.ts';
+import { FEEDBACK_LIMIT, type FiledReport, IssueTrackerFailed } from '../src/feedback.ts';
 import { feedbackIssue, MAX_BODY, TRIMMED } from '../src/feedbackIssue.ts';
 import { githubTracker } from '../src/github.ts';
 import DESKTOP from './desktop-sign-in.json';
@@ -51,6 +51,7 @@ describe('POST /v1/feedback', () => {
   let db: D1Database;
   let dispose: () => Promise<void>;
   let issues: FakeIssueTracker;
+  let clock: { at: Date };
   let app: ReturnType<typeof testApp>;
 
   beforeAll(async () => {
@@ -62,23 +63,18 @@ describe('POST /v1/feedback', () => {
   beforeEach(async () => {
     await reset(db);
     issues = new FakeIssueTracker();
-    app = testApp(db, new FakeIdentity({ 'code-ada': ADA }), { issues });
+    clock = { at: NOW };
+    app = testApp(db, new FakeIdentity({ 'code-ada': ADA }), { issues, clock });
   });
 
-  async function signIn(access: 'full' | 'pending'): Promise<{ token: string; userId: string }> {
+  async function signIn(): Promise<{ token: string; userId: string }> {
     const response = await app.request('/v1/auth/token', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ code: 'code-ada', code_verifier: DESKTOP.code_verifier }),
     });
     const session = await response.json<{ access_token: string; account: { user: { id: string } } }>();
-    const userId = session.account.user.id;
-    const statement =
-      access === 'full'
-        ? "INSERT INTO entitlements (user_id, key, source, granted_at) VALUES (?1, 'early_access', 'approval', ?2)"
-        : "INSERT INTO applications (user_id, status, created_at) VALUES (?1, 'pending', ?2)";
-    await db.prepare(statement).bind(userId, NOW.toISOString()).run();
-    return { token: session.access_token, userId };
+    return { token: session.access_token, userId: session.account.user.id };
   }
 
   function send(token: string, body: unknown) {
@@ -90,7 +86,7 @@ describe('POST /v1/feedback', () => {
   }
 
   it('files the report with the reporter id and answers the issue', async () => {
-    const { token, userId } = await signIn('full');
+    const { token, userId } = await signIn();
     const response = await send(token, REPORT);
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({
@@ -112,7 +108,7 @@ describe('POST /v1/feedback', () => {
   });
 
   it('answers the same issue when the same report comes again', async () => {
-    const { token } = await signIn('full');
+    const { token } = await signIn();
     const first = await (await send(token, REPORT)).json();
     const again = await send(token, REPORT);
     expect(again.status).toBe(200);
@@ -121,7 +117,7 @@ describe('POST /v1/feedback', () => {
   });
 
   it('takes a report with only the required fields', async () => {
-    const { token } = await signIn('full');
+    const { token } = await signIn();
     const minimal = {
       id: 'fb-abcdefgh',
       kind: 'idea',
@@ -140,12 +136,30 @@ describe('POST /v1/feedback', () => {
     });
   });
 
-  it('refuses someone without full access', async () => {
-    const { token } = await signIn('pending');
-    const response = await send(token, REPORT);
-    expect(response.status).toBe(403);
-    expect(await response.json()).toEqual({ error: 'no_access' });
-    expect(issues.filed).toHaveLength(0);
+  it('takes a report from an account whose old application was never approved', async () => {
+    const { token, userId } = await signIn();
+    await db
+      .prepare("INSERT INTO applications (user_id, status, created_at) VALUES (?1, 'declined', ?2)")
+      .bind(userId, NOW.toISOString())
+      .run();
+    expect((await send(token, REPORT)).status).toBe(200);
+    expect(issues.filed).toHaveLength(1);
+  });
+
+  it('takes a day’s worth of reports per account, answers repeats of them, and takes more the next day', async () => {
+    const { token } = await signIn();
+    const nth = (n: number) => ({ ...REPORT, id: `fb-report${String(n).padStart(4, '0')}` });
+    for (let n = 0; n < FEEDBACK_LIMIT.most; n += 1) expect((await send(token, nth(n))).status).toBe(200);
+
+    const over = await send(token, nth(FEEDBACK_LIMIT.most));
+    expect(over.status).toBe(429);
+    expect(await over.json()).toEqual({ error: 'feedback_limit' });
+    expect(issues.filed).toHaveLength(FEEDBACK_LIMIT.most);
+    expect((await send(token, nth(0))).status).toBe(200);
+
+    clock.at = new Date(NOW.getTime() + FEEDBACK_LIMIT.windowMs);
+    expect((await send(token, nth(FEEDBACK_LIMIT.most))).status).toBe(200);
+    expect(issues.filed).toHaveLength(FEEDBACK_LIMIT.most + 1);
   });
 
   it('needs a bearer token', async () => {
@@ -164,14 +178,14 @@ describe('POST /v1/feedback', () => {
     ['a screenshot that is not base64', { ...REPORT, screenshot: { type: 'image/png', data: 'not base64!' } }],
     ['a bad time', { ...REPORT, created_at: 'yesterday' }],
   ])('answers 400 for %s', async (_name, body) => {
-    const { token } = await signIn('full');
+    const { token } = await signIn();
     const response = await send(token, body);
     expect(response.status).toBe(400);
     expect(await response.json()).toEqual({ error: 'bad_request' });
   });
 
   it('answers 413 for a screenshot over 8 MiB', async () => {
-    const { token } = await signIn('full');
+    const { token } = await signIn();
     const data = 'A'.repeat(((8 * 1024 * 1024 + 1) / 3) * 4);
     const response = await send(token, { ...REPORT, screenshot: { type: 'image/png', data } });
     expect(response.status).toBe(413);
@@ -179,21 +193,21 @@ describe('POST /v1/feedback', () => {
   });
 
   it('answers 413 for a body over 12 MiB', async () => {
-    const { token } = await signIn('full');
+    const { token } = await signIn();
     const response = await send(token, { ...REPORT, padding: 'x'.repeat(12 * 1024 * 1024) });
     expect(response.status).toBe(413);
   });
 
   it('answers 503 when no GitHub App is configured', async () => {
     app = testApp(db, new FakeIdentity({ 'code-ada': ADA }), { issues: null });
-    const { token } = await signIn('full');
+    const { token } = await signIn();
     const response = await send(token, REPORT);
     expect(response.status).toBe(503);
     expect(await response.json()).toEqual({ error: 'feedback_off' });
   });
 
   it('answers 502 when GitHub refuses', async () => {
-    const { token } = await signIn('full');
+    const { token } = await signIn();
     issues.failWith = 403;
     const response = await send(token, REPORT);
     expect(response.status).toBe(502);

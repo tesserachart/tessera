@@ -40,7 +40,7 @@ export async function database(): Promise<{ db: D1Database; dispose: () => Promi
 
 export async function reset(db: D1Database): Promise<void> {
   await db.batch(
-    ['shares', 'invites', 'checkins', 'entitlements', 'applications', 'users'].map((table) =>
+    ['feedback_reports', 'shares', 'invites', 'checkins', 'entitlements', 'applications', 'users'].map((table) =>
       db.prepare(`DELETE FROM ${table}`),
     ),
   );

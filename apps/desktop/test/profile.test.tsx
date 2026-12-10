@@ -81,20 +81,20 @@ describe('the Profile’s model', () => {
       initial: 'R',
       name: 'Robin Vale',
       email: 'trader@example.test',
-      access: { word: 'Alpha', help: undefined, checkAgain: false, checking: false },
+      access: { word: 'Free, open-source alpha', help: undefined, checkAgain: false, checking: false },
     });
   });
 
-  it('says their access in a word, and offers Check again only while the alpha is not open to them or Cloud is out of reach', () => {
+  it('names the plan for every account, and offers Check again only while Cloud is out of reach', () => {
     const access = (over: Partial<AccountState>) => {
       const v = profileView(state(over), NOW + 2 * 3_600_000);
       return v.kind === 'signed-in' ? v.access : null;
     };
-    expect(access({ access: 'pending' })).toMatchObject({ word: 'On the list', checkAgain: true });
-    expect(access({ access: 'none' })).toMatchObject({ word: 'Not in the alpha', checkAgain: true });
-    expect(access({ access: 'declined' })).toMatchObject({ word: 'Declined', checkAgain: false });
+    for (const old of ['pending', 'none', 'declined'] as const) {
+      expect(access({ access: old })).toMatchObject({ word: 'Free, open-source alpha', checkAgain: false });
+    }
     expect(access({ offline: true })).toEqual({
-      word: 'Alpha',
+      word: 'Free, open-source alpha',
       help: 'Tessera Cloud can’t be reached. It said this 2h ago',
       checkAgain: true,
       checking: false,
@@ -218,7 +218,7 @@ describe('the Profile in the window', () => {
     expect(b.container.querySelector('.ar-rail-foot')?.textContent).toBe('FeedbackSettings');
   });
 
-  it('says who they are and their access, and signs out once confirmed', async () => {
+  it('says who they are and their plan, and signs out once confirmed', async () => {
     const r = runtime();
     mount(r, <ProfilePage />);
     await actPause();
@@ -227,9 +227,9 @@ describe('the Profile in the window', () => {
     expect(screen.getByRole('heading', { level: 2, name: 'Robin Vale' })).toBeTruthy();
     expect(screen.getByText('trader@example.test')).toBeTruthy();
     const account = screen.getByRole('region', { name: 'Account' });
-    const access = within(account).getByText('Alpha access').closest<HTMLElement>('.t-set-row')!;
-    expect(access.querySelector('.pf-fact')?.textContent).toBe('Alpha');
-    expect(within(access).queryByRole('button')).toBeNull();
+    const plan = within(account).getByText('Plan').closest<HTMLElement>('.t-set-row')!;
+    expect(plan.querySelector('.pf-fact')?.textContent).toBe('Free, open-source alpha');
+    expect(within(plan).queryByRole('button')).toBeNull();
     fireEvent.click(within(account).getByRole('button', { name: 'Sign out' }));
     const confirm = within(account).getByRole('group', { name: 'Confirm' });
     expect(confirm.textContent).toContain('Sign out of Tessera on this machine?');
@@ -250,20 +250,20 @@ describe('the Profile in the window', () => {
     await vi.waitFor(() => expect(r.opened).toEqual(['https://tesserachart.com/privacy']));
   });
 
-  it('offers Check again while they are on the list, and none once declined', async () => {
+  it('names the plan, and offers Check again while Tessera Cloud is out of reach', async () => {
     const r = runtime();
     mount(r, <ProfilePage />);
     await actPause();
-    await r.tell(state({ access: 'pending', entitlements: [] }));
+    await r.tell(state());
     const account = screen.getByRole('region', { name: 'Account' });
-    expect(within(account).getByText('On the list')).toBeTruthy();
+    const plan = within(account).getByText('Plan').closest<HTMLElement>('.t-set-row')!;
+    expect(plan.textContent).toContain('Free, open-source alpha');
+    expect(within(account).queryByRole('button', { name: /Check/ })).toBeNull();
+    await r.tell(state({ offline: true }));
     fireEvent.click(within(account).getByRole('button', { name: 'Check again' }));
     await vi.waitFor(() => expect(r.calls).toEqual([{ name: 'account.status', input: { check: true } }]));
-    await r.tell(state({ access: 'pending', entitlements: [], checking: true }));
+    await r.tell(state({ offline: true, checking: true }));
     expect(within(account).getByRole('button', { name: 'Checking…' }).hasAttribute('disabled')).toBe(true);
-    await r.tell(state({ access: 'declined', entitlements: [] }));
-    expect(within(account).getByText('Declined')).toBeTruthy();
-    expect(within(account).queryByRole('button', { name: /Check/ })).toBeNull();
   });
 
   it('signed out, signs in through the browser', async () => {
