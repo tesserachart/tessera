@@ -3,15 +3,15 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, 'ci/pr-*']
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.event.pull_request.number || (startsWith(github.ref, 'refs/heads/ci/pr-') && github.ref) || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || startsWith(github.ref, 'refs/heads/ci/pr-') }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -26,6 +26,7 @@ env:
 jobs:
   check:
     name: Check
+    if: github.event_name != 'pull_request' || vars.PUBLIC_CHECKS_REPOSITORY == '' || github.event.pull_request.head.repo.full_name != github.repository || github.event.pull_request.base.ref != github.event.repository.default_branch || github.actor == 'dependabot[bot]'
     runs-on: ${{ (vars.HOSTED_RUNNERS == 'true' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'tessera-vm' }}
     timeout-minutes: 90
     permissions:
@@ -61,7 +62,7 @@ jobs:
       - uses: ./.github/actions/rust
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.changed.outputs.rust != 'false' }}
         with:
-          save-cache: ${{ github.event_name != 'pull_request' }}
+          save-cache: ${{ github.ref == 'refs/heads/main' }}
 
       - name: bun run check --only rust-lint
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.changed.outputs.rust != 'false' }}
@@ -87,15 +88,26 @@ jobs:
         run: bun run check --only smoke
 
       - uses: ./.github/actions/fresh-base
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && github.event_name != 'workflow_dispatch' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && github.event_name != 'workflow_dispatch' && !startsWith(github.ref, 'refs/heads/ci/pr-') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
         with:
           pull-request: ${{ github.event.pull_request.number }}
           head: ${{ github.event.pull_request.head.sha }}
           token: ${{ github.token }}
 
+      - name: PR check
+        if: ${{ !cancelled() && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main')) }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          STATE: ${{ job.status == 'success' && 'success' || 'failure' }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state="$STATE" -f context="PR check" \
+            -f description="$([ "$STATE" = success ] && echo Passed || echo Failed) on our own runners" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >/dev/null
+
   windows:
     name: Check (Windows)
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && !startsWith(github.ref, 'refs/heads/ci/pr-')
     runs-on: ${{ vars.HOSTED_RUNNERS == 'true' && 'windows-latest' || 'tessera-win' }}
     timeout-minutes: 120
     concurrency:

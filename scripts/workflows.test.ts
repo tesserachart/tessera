@@ -239,12 +239,15 @@ describe('the workflows', () => {
       'build.yml build mac': 'macos-15',
       'build.yml build windows': 'tessera-win',
       'build.yml publish': 'tessera-vm',
+      'checks-report.yml report': 'ubuntu-latest',
       'ci.yml check': 'tessera-vm',
       'ci.yml windows': 'tessera-win',
       'cloud.yml deploy': 'tessera-vm',
       'keychain.yml macos': 'macos-15',
       'main-build.yml plan': 'tessera-vm',
       'perf.yml perf': 'tessera-vm',
+      'public-checks.yml close': 'ubuntu-latest',
+      'public-checks.yml mirror': 'ubuntu-latest',
       'release.yml plan': 'tessera-vm',
       'rerun.yml rerun': 'ubuntu-latest',
       'site.yml deploy': 'tessera-vm',
@@ -297,7 +300,7 @@ describe('the workflows', () => {
     for (const { name, text } of workflows.filter((w) => /^ {2}pull_request:/m.test(w.text))) {
       for (const jobName of jobNames(text)) {
         const jobText = job(text, jobName);
-        if (jobText.includes("\n    if: github.event_name != 'pull_request'\n")) continue;
+        if (jobText.includes("\n    if: github.event_name != 'pull_request' && ")) continue;
         expect(runner(jobText, fork), `${name} ${jobName}`).toMatch(HOSTED);
       }
     }
@@ -359,8 +362,8 @@ describe('the workflows', () => {
     expect(ci + base).not.toContain('max-behind');
     expect(job(ci, 'check')).toContain('- uses: ./.github/actions/fresh-base');
     expect(job(ci, 'check')).toContain('pull-request: ${{ github.event.pull_request.number }}');
-    expect(base).toContain('types: [labeled, unlabeled]');
-    expect(job(base, 'fresh')).toContain("if: github.event.label.name == 'stack'");
+    expect(base).toContain('types: [opened, synchronize, reopened, labeled, unlabeled]');
+    expect(job(base, 'fresh')).toContain("github.event.label.name == 'stack' || (vars.PUBLIC_CHECKS_REPOSITORY != ''");
     expect(job(base, 'fresh')).toContain('- uses: ./.github/actions/fresh-base');
     expect(fresh).toContain('bun scripts/stale-base.ts --max-behind "$MAX_BEHIND" --labels "$labels"');
     expect(fresh).toContain('[ "$behind" -gt "$MAX_BEHIND" ] || continue');
@@ -388,7 +391,9 @@ describe('the workflows', () => {
 
   it('check Windows on every push to main and never on a pull request, the newest push first', () => {
     const windows = job(workflow('ci.yml'), 'windows');
-    expect(windows).toContain("if: github.event_name != 'pull_request'");
+    expect(windows).toContain(
+      "if: github.event_name != 'pull_request' && !startsWith(github.ref, 'refs/heads/ci/pr-')",
+    );
     expect(windows).toMatch(
       /concurrency:\n {6}group: ci-windows-\$\{\{ github\.ref \}\}\n {6}cancel-in-progress: true/,
     );

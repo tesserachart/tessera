@@ -1,0 +1,43 @@
+name: Report public checks
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: ['ci/pr-*']
+
+permissions: {}
+
+jobs:
+  report:
+    name: Report the check on the private pull request
+    if: ${{ !github.event.repository.private && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_repository.full_name == github.repository }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: report-checks
+    permissions: {}
+    steps:
+      - name: Post the result on the private commit
+        env:
+          GH_TOKEN: ${{ secrets.CHECKS_STATUS_TOKEN }}
+          MESSAGE: ${{ github.event.workflow_run.head_commit.message }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+          STARTED: ${{ github.event.workflow_run.run_started_at }}
+          UPDATED: ${{ github.event.workflow_run.updated_at }}
+        run: |
+          mirrors=$(sed -nE 's#^Mirrors: ([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)@([0-9a-f]{40})$#\1 \2#p' <<< "$MESSAGE" | tail -1)
+          if [ -z "$mirrors" ]; then
+            echo "::error::The commit names no private commit it mirrors."
+            exit 1
+          fi
+          read -r repo sha <<< "$mirrors"
+          minutes=$(( ($(date -d "$UPDATED" +%s) - $(date -d "$STARTED" +%s) + 59) / 60 ))
+          case "$CONCLUSION" in
+            success) state=success description="Passed on the public runners in $minutes min" ;;
+            failure | timed_out | startup_failure) state=failure description="Failed on the public runners in $minutes min" ;;
+            *) state=error description="The public run ended $CONCLUSION" ;;
+          esac
+          gh api "repos/$repo/statuses/$sha" -f state="$state" -f context="PR check" \
+            -f description="$description" -f target_url="$RUN_URL" >/dev/null
+          echo "$repo@${sha::8}: $description"

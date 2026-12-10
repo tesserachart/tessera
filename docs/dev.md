@@ -245,6 +245,39 @@ repository can reach. On the day the repository goes public, in its settings:
    keep them only in an organization runner group that does not allow public repositories.
 4. Run Release by hand (a dry run unless told to publish) to see the builds pass on GitHub-hosted runners.
 
+**Public checks.** With the variable `PUBLIC_CHECKS_REPOSITORY` set (to the public repository, `owner/name`), a
+pull request into main is checked on the public repository's free hosted runners, not ours, and its result is the
+`PR check` status. `.github/workflows/public-checks.yml` runs on `pull_request_target`, so it always runs from main:
+it marks `PR check` pending first, checks out main and never runs anything the pull request wrote.
+`scripts/public-checks.ts` builds one commit on top of the public main: the public main's tree with only the files the
+pull request changed, minus every path in `scripts/private-paths.json` (main's list and the pull request's together).
+A file the pull request did not change is never copied, so a file the main mirror keeps private stays private. The
+workflow pushes that commit to `ci/pr-<number>` with `PUBLIC_CHECKS_TOKEN`, which lives in the `public-checks`
+environment, open to main only. There `CI` runs `Check` (never Windows, never a publishing workflow: only `ci.yml`
+takes a push to `ci/pr-*`, and it uses no secret), and `checks-report.yml`, which runs from the public main on
+`workflow_run`, posts `PR check` on the private commit named in the commit's `Mirrors:` line. Only a push the public
+repository made itself reports back; a fork's pull request named `ci/pr-*` reports nothing. Closing the pull request
+deletes the branch, and `Fresh base` comes from `base.yml` on each push.
+
+Our own `Check` gives `PR check` instead when the variable is unset, for a pull request into another branch or pushed by
+Dependabot (whose token can neither mirror nor dispatch), and as
+the fallback: the workflow dispatches `ci.yml` on the pull request's branch when the pull request changes
+`.github/workflows`, changes a path main has and the public main never got (a path the main mirror keeps private, or
+one it has not mirrored yet), moves private files to a new path, or when anything in the mirroring fails.
+`gh workflow run ci.yml --ref <branch>` does the same by hand, for instance when a public run never reports.
+`scripts/public-checks.test.ts` proves the exclusions on this repository's own tree. The main mirror must keep the same
+paths private: `bun scripts/public-checks.ts tree <commit>` prints a commit's public tree. Every pull request's
+public changes become public when it is pushed, before review.
+
+Once, in the settings:
+
+1. Here: the environment `public-checks`, deployable from main only, holding the secret `PUBLIC_CHECKS_TOKEN`, a
+   token that may only read and write the public repository's contents; the variable `PUBLIC_CHECKS_REPOSITORY`; and
+   `PR check` as a required check in place of `Check`.
+2. On the public repository: the environment `report-checks`, deployable from main only, holding the secret
+   `CHECKS_STATUS_TOKEN`, a token that may only write commit statuses here; `HOSTED_RUNNERS` = `true`; and a ruleset
+   that lets the mirror's token push only `ci/pr-*`, never main or a `v*` tag.
+
 **When a runner drops a job.** A step that needs the checkout runs only once the checkout succeeded, so a job that
 never got one fails once, plainly, and not on every step. When CI on main fails only because its runner dropped a job,
 `.github/workflows/rerun.yml` (on a GitHub-hosted runner, so it spends no sandbox start) reruns the failed jobs, as

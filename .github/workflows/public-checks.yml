@@ -1,0 +1,102 @@
+name: Public checks
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, closed]
+
+permissions: {}
+
+concurrency:
+  group: public-checks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  PUBLIC: ${{ vars.PUBLIC_CHECKS_REPOSITORY }}
+  BRANCH: ci/pr-${{ github.event.pull_request.number }}
+
+jobs:
+  mirror:
+    name: Check on the public runners
+    if: vars.PUBLIC_CHECKS_REPOSITORY != '' && github.event.repository.private && github.event.action != 'closed' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.ref == github.event.repository.default_branch && github.actor != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: public-checks
+    permissions:
+      actions: write
+      contents: read
+      statuses: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      PR: ${{ github.event.pull_request.number }}
+    steps:
+      - name: Show it running on the pull request
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" -f state=pending -f context="PR check" \
+            -f description="Running on the public runners" \
+            -f target_url="https://github.com/$PUBLIC/actions?query=branch%3A${BRANCH//\//%2F}" >/dev/null
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+
+      - name: Public main
+        id: published
+        run: |
+          git fetch --no-tags --depth=1 "https://github.com/$PUBLIC.git" main
+          echo "sha=$(git rev-parse FETCH_HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: The pull request without its private paths
+        id: tree
+        env:
+          PUBLISHED: ${{ steps.published.outputs.sha }}
+        run: |
+          out=$(bun scripts/public-checks.ts mirror --head "$HEAD_SHA" --published "$PUBLISHED" \
+            --source "$GITHUB_REPOSITORY" --pr "$PR" --run "$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT")
+          echo "$out"
+          echo "$out" >> "$GITHUB_OUTPUT"
+
+      - name: Push it to the public repository
+        if: steps.tree.outputs.commit != ''
+        env:
+          TOKEN: ${{ secrets.PUBLIC_CHECKS_TOKEN }}
+          COMMIT: ${{ steps.tree.outputs.commit }}
+        run: |
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+            git push --force "https://github.com/$PUBLIC.git" "$COMMIT:refs/heads/$BRANCH"
+
+      - name: Check on our own runners instead
+        if: ${{ failure() || steps.tree.outputs.fallback != '' }}
+        env:
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          WHY: ${{ steps.tree.outputs.fallback }}
+        run: |
+          echo "::notice::Checking on our own runners: ${WHY:-the public runners could not take it}."
+          gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$HEAD_REF"
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" -f state=pending -f context="PR check" \
+            -f description="Running on our own runners" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/workflows/ci.yml" >/dev/null
+
+  close:
+    name: Delete the public branch
+    if: vars.PUBLIC_CHECKS_REPOSITORY != '' && github.event.repository.private && github.event.action == 'closed' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.ref == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: public-checks
+    permissions: {}
+    steps:
+      - name: Delete it
+        env:
+          GH_TOKEN: ${{ secrets.PUBLIC_CHECKS_TOKEN }}
+        run: |
+          if ! out=$(gh api -X DELETE "repos/$PUBLIC/git/refs/heads/$BRANCH" 2>&1); then
+            grep -q 'Reference does not exist' <<< "$out" || { echo "$out"; exit 1; }
+            echo "$BRANCH was already gone."
+          fi

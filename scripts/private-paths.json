@@ -1,0 +1,7 @@
+[
+  ".agents/skills/marketing",
+  ".agents/skills/product-marketing",
+  "scripts/private-paths.json",
+  "scripts/public-checks.ts",
+  "scripts/public-checks.test.ts"
+]

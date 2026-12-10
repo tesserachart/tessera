@@ -1,5 +1,5 @@
 name: What changed
-description: For a pull request, whether the Rust code reads a changed file, the Tauri shell or runtime crates changed, anything the desktop app is built from changed, and which e2e agent specs cover the change (all, none or their paths), each with the reason in the log; empty on other events, so everything runs (docs/dev.md §8)
+description: For a pull request or its public mirror, whether the Rust code reads a changed file, the Tauri shell or runtime crates changed, anything the desktop app is built from changed, and which e2e agent specs cover the change (all, none or their paths), each with the reason in the log; empty on other events, so everything runs (docs/dev.md §8)
 
 outputs:
   rust:
@@ -16,7 +16,7 @@ runs:
   steps:
     - name: Changed files
       id: changed
-      if: github.event_name == 'pull_request'
+      if: github.event_name == 'pull_request' || startsWith(github.ref, 'refs/heads/ci/pr-')
       shell: bash
       run: |
         changed=$(git diff --name-only --no-renames HEAD^1 HEAD) || changed=unknown
