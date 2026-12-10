@@ -24,6 +24,8 @@ use crate::router::MarketRouter;
 use crate::saved::{self, Contract, SavedTrades};
 
 pub const PULL_CHUNK: i64 = 30 * NANOS_PER_MINUTE;
+pub const ASK_PRINTS: u64 = 60_000;
+pub const MOST_PIECES_PER_ASK: usize = 8;
 pub const MAX_PULL_DAYS: i64 = 800;
 pub const SERVED_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
 pub const AUTO_SETTING: &str = "market.autoDownload";
@@ -368,7 +370,7 @@ pub fn day_spans(calendar: SessionCalendar, date: NaiveDate, scope: Scope) -> Ve
         .collect()
 }
 
-fn pieces(holes: &[Span]) -> Vec<Span> {
+pub fn pieces(holes: &[Span]) -> Vec<Span> {
     let mut out = Vec::new();
     for h in holes {
         let mut at = h.start;
@@ -379,6 +381,31 @@ fn pieces(holes: &[Span]) -> Vec<Span> {
         }
     }
     out
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Asks {
+    last: Option<(usize, u64)>,
+}
+
+impl Asks {
+    pub fn next(&self, rest: &[Span]) -> usize {
+        let want = self.last.map_or(1, |(pieces, prints)| {
+            let fit = ASK_PRINTS.saturating_mul(pieces as u64) / prints.max(1);
+            usize::try_from(fit)
+                .unwrap_or(usize::MAX)
+                .clamp(1, (2 * pieces).min(MOST_PIECES_PER_ASK))
+        });
+        let joined = 1 + rest
+            .windows(2)
+            .take_while(|w| w[0].end == w[1].start)
+            .count();
+        want.min(joined).min(rest.len())
+    }
+
+    pub fn answered(&mut self, pieces: usize, prints: u64) {
+        self.last = Some((pieces, prints));
+    }
 }
 
 fn check_range(req: &PullRequest) -> Result<(), PullError> {
@@ -988,16 +1015,14 @@ impl Work {
         self.bump();
     }
 
-    fn progress(&self, job: &DayJob, pieces_done: usize, pieces: usize) {
+    fn progress(&self, job: &DayJob, pieces_done: usize, pieces: usize, answered: usize) {
         {
             let mut paced = self.paced.lock();
             let pace = paced.entry(job.pull.clone()).or_insert(Pace {
                 since: std::time::Instant::now(),
                 pieces: 0,
             });
-            if pieces_done > 0 {
-                pace.pieces += 1;
-            }
+            pace.pieces += u32::try_from(answered).unwrap_or(u32::MAX);
         }
         self.show(job, pieces_done, pieces, None);
     }
@@ -1112,7 +1137,7 @@ impl Work {
                         continue;
                     }
                     if waited {
-                        self.progress(job, pieces_done, pieces);
+                        self.progress(job, pieces_done, pieces, 0);
                     }
                     return Served::Yes;
                 }
@@ -1242,10 +1267,11 @@ impl Work {
         }
         let mut had_some = holes != spans;
         let pieces = pieces(&holes);
-        self.progress(job, 0, pieces.len());
+        self.progress(job, 0, pieces.len(), 0);
         let mut fetched = 0u64;
+        let mut asks = Asks::default();
         let mut n = 0;
-        while let Some(piece) = pieces.get(n) {
+        while n < pieces.len() {
             self.router.foreground().idle().await;
             if !self.running(&job.pull) {
                 return None;
@@ -1255,14 +1281,16 @@ impl Work {
                 Served::Stopped => return None,
                 Served::Elsewhere(why) => return failed(why),
             }
-            let unsaved = match self.holes(&contract, &[*piece]).await {
+            let k = asks.next(&pieces[n..]);
+            let taken = &pieces[n..n + k];
+            let unsaved = match self.holes(&contract, taken).await {
                 Ok(h) => h,
                 Err(e) => return failed(e),
             };
-            had_some |= unsaved != [*piece];
+            had_some |= unsaved != taken;
             let (Some(first), Some(last)) = (unsaved.first(), unsaved.last()) else {
-                n += 1;
-                self.progress(job, n, pieces.len());
+                n += k;
+                self.progress(job, n, pieces.len(), k);
                 continue;
             };
             let ask = Span::new(first.start, last.end);
@@ -1272,6 +1300,7 @@ impl Work {
                 Err(e) => return failed(e.to_string()),
             };
             fetched += rows.len() as u64;
+            asks.answered(k, rows.len() as u64);
             let (c, cal, span, now) = (contract.clone(), job.calendar, ask, self.clock.now());
             if let Err(e) = self
                 .blocking(move |s| s.save_answer(&c, cal, &rows, span, now))
@@ -1279,8 +1308,8 @@ impl Work {
             {
                 return failed(e);
             }
-            n += 1;
-            self.progress(job, n, pieces.len());
+            n += k;
+            self.progress(job, n, pieces.len(), k);
         }
         match self.holes(&contract, &spans).await {
             Ok(left) if !left.is_empty() => {
@@ -1347,6 +1376,33 @@ mod tests {
             23 * 60 * NANOS_PER_MINUTE
         );
         assert!(day_spans(cal, date(10, 3), Scope::Session).is_empty());
+    }
+
+    #[test]
+    fn sparse_half_hours_are_asked_together_up_to_a_few_seconds_of_prints() {
+        let half = |i: i64| Span::new(i * PULL_CHUNK, (i + 1) * PULL_CHUNK);
+        let night: Vec<Span> = (0..20).map(half).collect();
+        let mut asks = Asks::default();
+        let mut taken = Vec::new();
+        let mut n = 0;
+        while n < night.len() {
+            let k = asks.next(&night[n..]);
+            asks.answered(k, 9_000 * k as u64);
+            taken.push(k);
+            n += k;
+        }
+        assert_eq!(taken, vec![1, 2, 4, 6, 6, 1]);
+
+        let mut busy = Asks::default();
+        busy.answered(1, 2 * ASK_PRINTS);
+        assert_eq!(busy.next(&night), 1, "a busy half hour is asked alone");
+        let mut quiet = Asks::default();
+        quiet.answered(4, 0);
+        assert_eq!(quiet.next(&night), MOST_PIECES_PER_ASK);
+
+        let gap = [half(0), half(1), half(3), half(4)];
+        assert_eq!(quiet.next(&gap), 2, "a saved stretch is never asked again");
+        assert_eq!(quiet.next(&[]), 0);
     }
 
     #[test]

@@ -18,8 +18,8 @@ use tessera_core::settle::settle;
 use tessera_core::{InstrumentId, SharedClock, Timeframe, Timestamp};
 use tessera_market::export::{CSV_HEADER, ExportTradesInput, export_trades, side};
 use tessera_market::pull::{
-    DayStatus, PullCurrent, PullProgress, PullRequest, PullState, PullSummary, Pulls, Scope,
-    day_spans, plan,
+    DayStatus, MOST_PIECES_PER_ASK, PULL_CHUNK, PullCurrent, PullProgress, PullRequest, PullState,
+    PullSummary, Pulls, Scope, day_spans, plan,
 };
 use tessera_market::saved::{Contract, SavedTrades};
 use tessera_market::{
@@ -216,9 +216,33 @@ fn rth(instrument: &str, from: NaiveDate, to: NaiveDate) -> PullRequest {
     }
 }
 
-fn rth_pieces(d: NaiveDate) -> usize {
-    let s = day_spans(CAL, d, Scope::Rth);
-    ((s[0].end - s[0].start) / tessera_market::pull::PULL_CHUNK) as usize
+fn asked_once(d: NaiveDate, scope: Scope, asked: &[Span]) {
+    let mut asked: Vec<Span> = asked
+        .iter()
+        .filter(|s| CAL.trade_date(Timestamp(s.start)) == d)
+        .copied()
+        .collect();
+    asked.sort_by_key(|s| s.start);
+    let mut joined: Vec<Span> = Vec::new();
+    for s in asked {
+        assert!(
+            s.end - s.start <= PULL_CHUNK * MOST_PIECES_PER_ASK as i64,
+            "{d}: {s:?} is more half hours than one ask takes"
+        );
+        match joined.last_mut() {
+            Some(j) if j.end == s.start => j.end = s.end,
+            _ => joined.push(s),
+        }
+    }
+    assert_eq!(
+        joined,
+        day_spans(CAL, d, scope),
+        "{d}: every half hour asked once"
+    );
+}
+
+fn overlaps(a: &Span, b: &Span) -> bool {
+    a.start < b.end && b.start < a.end
 }
 
 fn nqz6() -> Contract {
@@ -284,7 +308,7 @@ async fn a_range_pull_fetches_each_missing_day_once_and_skips_days_on_disk() {
         .unwrap();
     settled(&pulls).await;
     let first = rig.feed.asked().len();
-    assert_eq!(first, rth_pieces(date(9, 23)));
+    asked_once(date(9, 23), Scope::Rth, &rig.feed.asked());
 
     let pull = pulls
         .start(rth(NQZ6, date(9, 21), date(9, 25)))
@@ -293,14 +317,7 @@ async fn a_range_pull_fetches_each_missing_day_once_and_skips_days_on_disk() {
     assert_eq!(pull.days.len(), 5);
     settled(&pulls).await;
     for d in [21, 22, 24, 25] {
-        let asked = rig.feed.asked_on(date(9, d));
-        let distinct: BTreeSet<(i64, i64)> = asked.iter().map(|s| (s.start, s.end)).collect();
-        assert_eq!(
-            asked.len(),
-            rth_pieces(date(9, d)),
-            "9/{d} asked piece by piece"
-        );
-        assert_eq!(distinct.len(), asked.len(), "9/{d}: no piece asked twice");
+        asked_once(date(9, d), Scope::Rth, &rig.feed.asked());
     }
     assert_eq!(
         rig.feed.asked_on(date(9, 23)).len(),
@@ -463,18 +480,14 @@ async fn a_pull_waits_for_the_chart_and_never_asks_what_the_chart_saved_meanwhil
 async fn a_pull_stopped_midway_resumes_and_asks_nothing_it_saved() {
     let dir = tempfile::tempdir().unwrap();
     let req = rth(NQZ6, date(9, 22), date(9, 24));
-    let all: usize = [22, 23, 24].iter().map(|d| rth_pieces(date(9, *d))).sum();
-    let held = 17;
+    let held = 7;
     let (answered, first_store) = {
         let rig = Rig::new(TickStore::open_in_dir(dir.path()).unwrap());
         *rig.feed.hold_after.lock() = Some(held);
         let pulls = rig.pulls().await;
         pulls.start(req.clone()).await.unwrap();
         asked_past(&rig.feed, held).await;
-        let answered: BTreeSet<(i64, i64)> = rig.feed.asked()[..held]
-            .iter()
-            .map(|s| (s.start, s.end))
-            .collect();
+        let answered = rig.feed.asked()[..held].to_vec();
         drop(pulls);
         (answered, Arc::downgrade(rig.saved.store()))
     };
@@ -490,12 +503,17 @@ async fn a_pull_stopped_midway_resumes_and_asks_nothing_it_saved() {
     );
     assert_eq!(resumed[0].state, PullState::Running);
     settled(&pulls).await;
-    let again: Vec<(i64, i64)> = rig.feed.asked().iter().map(|s| (s.start, s.end)).collect();
+    let again = rig.feed.asked();
     assert!(
-        again.iter().all(|s| !answered.contains(s)),
+        again
+            .iter()
+            .all(|s| answered.iter().all(|a| !overlaps(a, s))),
         "nothing saved before the restart is asked again"
     );
-    assert_eq!(again.len(), all - held);
+    let both: Vec<Span> = answered.iter().chain(&again).copied().collect();
+    for d in [22, 23, 24] {
+        asked_once(date(9, d), Scope::Rth, &both);
+    }
     let done = pulls.summary(&resumed[0].id).unwrap();
     assert_eq!(done.state, PullState::Done);
     assert_eq!(done.progress.saved, 3);
@@ -508,17 +526,14 @@ async fn a_pull_resumed_at_start_waits_for_its_connection_and_fails_no_day() {
         scope: Scope::Session,
         ..rth(NQZ6, date(9, 22), date(9, 24))
     };
-    let held = 30;
+    let held = 12;
     let (answered, first_store) = {
         let rig = Rig::new(TickStore::open_in_dir(dir.path()).unwrap());
         *rig.feed.hold_after.lock() = Some(held);
         let pulls = rig.pulls().await;
         pulls.start(req.clone()).await.unwrap();
         asked_past(&rig.feed, held).await;
-        let answered: BTreeSet<(i64, i64)> = rig.feed.asked()[..held]
-            .iter()
-            .map(|s| (s.start, s.end))
-            .collect();
+        let answered = rig.feed.asked()[..held].to_vec();
         drop(pulls);
         (answered, Arc::downgrade(rig.saved.store()))
     };
@@ -552,10 +567,12 @@ async fn a_pull_resumed_at_start_waits_for_its_connection_and_fails_no_day() {
     assert_eq!(done.state, PullState::Done);
     assert_eq!(done.progress.failed, 0);
     assert_eq!(done.progress.saved, 3);
-    let again: Vec<(i64, i64)> = rig.feed.asked().iter().map(|s| (s.start, s.end)).collect();
+    let again = rig.feed.asked();
     assert!(!again.is_empty());
     assert!(
-        again.iter().all(|s| !answered.contains(s)),
+        again
+            .iter()
+            .all(|s| answered.iter().all(|a| !overlaps(a, s))),
         "nothing saved before the restart is asked again"
     );
     for d in [22, 23, 24] {
@@ -623,11 +640,14 @@ async fn closed_days_are_not_planned_and_a_failing_day_is_retried_once_per_resum
     settled(&pulls).await;
     let done = pulls.summary(&pull.id).unwrap();
     assert!(matches!(done.days[1].status, DayStatus::Saved { .. }));
-    assert_eq!(
-        rig.feed.asked().len() - before,
-        rth_pieces(date(9, 8)),
+    let resumed = rig.feed.asked()[before..].to_vec();
+    assert!(
+        resumed
+            .iter()
+            .all(|s| CAL.trade_date(Timestamp(s.start)) == date(9, 8)),
         "only the failed day is asked on resume"
     );
+    asked_once(date(9, 8), Scope::Rth, &resumed);
 }
 
 #[tokio::test(flavor = "multi_thread")]

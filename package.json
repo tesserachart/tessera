@@ -27,6 +27,7 @@
     "bench:chart": "node apps/desktop/scripts/bench-chart.ts",
     "bench:energy": "node apps/desktop/scripts/bench-energy.ts",
     "bench:load": "bun run build && node apps/desktop/scripts/bench-load.ts",
+    "bench:ticks": "cargo test --release -p tessera-rithmic --test tick_pull_bench -- --ignored --nocapture",
     "lint": "eslint . --max-warnings=0 --concurrency=auto",
     "knip": "knip --treat-config-hints-as-errors",
     "lint:rust": "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --check && cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings",

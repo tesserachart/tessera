@@ -165,52 +165,100 @@ impl Pager {
     }
 }
 
-pub const TICK_TARGET_ROWS: i64 = 8_000;
+pub const REPLY_STREAMS: Duration = Duration::from_secs(10);
 
-pub const TICK_PAUSE: Duration = Duration::from_millis(250);
+pub const TICK_REPLY_DEADLINE: Duration = Duration::from_secs(45);
 
-pub const FIRST_TICK_SECS: i64 = 120;
+pub const SLOWEST_PRINTS_PER_SEC: f64 = 9_000.0;
 
-pub const MAX_TICK_SECS: i64 = 3_600;
+pub const FEWEST_PRINTS_PER_REPLY: usize = 20_000;
 
-const MAX_TICK_GROWTH: i64 = 4;
+pub const MOST_PRINTS_PER_REPLY: usize = 450_000;
+
+const PACE_SAMPLE: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TickPace {
+    prints_per_sec: f64,
+}
+
+impl Default for TickPace {
+    fn default() -> Self {
+        Self {
+            prints_per_sec: SLOWEST_PRINTS_PER_SEC,
+        }
+    }
+}
+
+impl TickPace {
+    pub fn reply_cap(&self) -> usize {
+        let fits = self.prints_per_sec * REPLY_STREAMS.as_secs_f64();
+        (fits as usize).clamp(FEWEST_PRINTS_PER_REPLY, MOST_PRINTS_PER_REPLY)
+    }
+
+    pub fn answered(&mut self, prints: usize, took: Duration) {
+        if took >= PACE_SAMPLE {
+            self.prints_per_sec = prints as f64 / took.as_secs_f64();
+        }
+    }
+
+    pub fn timed_out(&mut self) {
+        self.prints_per_sec /= 2.0;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TickVerdict {
+    Whole,
+    Complete(Window),
+    Stuck,
+}
 
 #[derive(Debug)]
 pub struct TickPager {
-    start: i64,
-    end: i64,
-    secs: i64,
+    todo: Vec<Window>,
 }
 
 impl TickPager {
     pub fn new(window: Window) -> Self {
         Self {
-            start: window.start,
-            end: window.end,
-            secs: FIRST_TICK_SECS,
+            todo: (!window.is_empty()).then_some(window).into_iter().collect(),
         }
     }
 
     pub fn next_window(&self) -> Option<Window> {
-        (self.end > self.start).then(|| Window {
-            start: (self.end - self.secs).max(self.start),
-            end: self.end,
-        })
+        self.todo.last().copied()
     }
 
-    pub fn judge(&mut self, window: Window, rows: usize) -> PageVerdict {
-        if rows >= MAX_ROWS_PER_PAGE {
-            if window.len() > 1 {
-                self.secs = (window.len() / 2).max(1);
-                return PageVerdict::Split;
-            }
-            self.end = window.start;
-            return PageVerdict::KeepCapped;
+    pub fn judge(&mut self, rows: usize, cap: usize, seconds: Option<(i64, i64)>) -> TickVerdict {
+        let Some(asked) = self.todo.pop() else {
+            return TickVerdict::Stuck;
+        };
+        if rows < cap {
+            return TickVerdict::Whole;
         }
-        self.end = window.start;
-        let fit = window.len() * TICK_TARGET_ROWS / i64::try_from(rows).unwrap_or(i64::MAX).max(1);
-        self.secs = fit.clamp(1, (window.len() * MAX_TICK_GROWTH).min(MAX_TICK_SECS));
-        PageVerdict::Keep
+        let Some((first, last)) = seconds.filter(|(first, last)| first + 1 < *last) else {
+            return TickVerdict::Stuck;
+        };
+        let complete = Window {
+            start: first + 1,
+            end: last,
+        };
+        for rest in [
+            Window {
+                start: asked.start,
+                end: complete.start,
+            },
+            Window {
+                start: complete.end,
+                end: asked.end,
+            },
+        ] {
+            if !rest.is_empty() {
+                self.todo.push(rest);
+            }
+        }
+        TickVerdict::Complete(complete)
     }
 }
 
@@ -323,57 +371,128 @@ mod tests {
         assert_eq!(pager.splits, 1);
     }
 
-    #[test]
-    fn tick_pages_walk_back_without_overlap_split_on_the_cap_and_widen_when_sparse() {
-        let session = Window {
-            start: 0,
-            end: 6 * 3_600,
+    fn replay(
+        prints_at: &dyn Fn(i64) -> i64,
+        asked: Window,
+        cap: usize,
+        newest: bool,
+    ) -> (usize, Vec<(i64, i64)>) {
+        let all: Vec<(i64, i64)> = (asked.start..=asked.end)
+            .flat_map(|s| (0..prints_at(s)).map(move |k| (s, k)))
+            .collect();
+        let served = if newest {
+            all[all.len().saturating_sub(cap)..].to_vec()
+        } else {
+            all.into_iter().take(cap).collect()
         };
-        let opening = 3_600;
-        let busy = |w: Window| -> usize {
-            let dense = (w.end.min(opening) - w.start).max(0);
-            let quiet = (w.end - w.start.max(opening)).max(0);
-            usize::try_from(dense * 20 + quiet / 2).unwrap()
-        };
-        let mut pager = TickPager::new(session);
-        let mut kept: Vec<Window> = Vec::new();
-        let (mut asked, mut splits) = (0, 0);
+        let rows = served.len();
+        (
+            rows,
+            served.into_iter().filter(|p| p.0 < asked.end).collect(),
+        )
+    }
+
+    fn pull(
+        prints_at: &dyn Fn(i64) -> i64,
+        window: Window,
+        cap: usize,
+        newest: bool,
+    ) -> (Vec<(i64, i64)>, usize, usize) {
+        let mut pager = TickPager::new(window);
+        let (mut kept, mut asked, mut streamed) = (Vec::new(), 0, 0);
         while let Some(w) = pager.next_window() {
             asked += 1;
-            let rows = busy(w);
-            match pager.judge(w, rows) {
-                PageVerdict::Keep => kept.push(w),
-                PageVerdict::Split => {
-                    assert!(rows >= MAX_ROWS_PER_PAGE);
-                    splits += 1;
+            let (rows, prints) = replay(prints_at, w, cap, newest);
+            streamed += rows;
+            let seconds = prints.first().zip(prints.last()).map(|(a, b)| (a.0, b.0));
+            match pager.judge(rows, cap, seconds) {
+                TickVerdict::Whole => kept.extend(prints),
+                TickVerdict::Complete(c) => {
+                    kept.extend(prints.into_iter().filter(|p| p.0 >= c.start && p.0 < c.end))
                 }
-                PageVerdict::KeepCapped => panic!("{w:?} held {rows} rows"),
+                TickVerdict::Stuck => panic!("{w:?} stuck"),
             }
         }
-        assert!(splits > 0, "the busy opening hour was asked in halves");
-        assert_eq!(
-            kept.first().map(|w| w.end),
-            Some(session.end),
-            "newest first"
-        );
-        assert_eq!(kept.last().map(|w| w.start), Some(session.start));
-        for pair in kept.windows(2) {
-            assert_eq!(pair[1].end, pair[0].start, "{pair:?}");
-        }
-        assert!(kept.iter().all(|w| busy(*w) < MAX_ROWS_PER_PAGE));
-        assert!(
-            kept.iter().any(|w| w.len() == MAX_TICK_SECS),
-            "the quiet hours go an hour a page"
-        );
-        assert!(asked < 40, "{asked} pages for {} kept", kept.len());
+        kept.sort_unstable();
+        (kept, asked, streamed)
+    }
 
-        let mut sweep = TickPager::new(Window { start: 0, end: 10 });
-        let w = sweep.next_window().unwrap();
-        assert_eq!(sweep.judge(w, MAX_ROWS_PER_PAGE), PageVerdict::Split);
-        let one = Window { start: 9, end: 10 };
-        let mut sweep = TickPager::new(one);
-        assert_eq!(sweep.judge(one, MAX_ROWS_PER_PAGE), PageVerdict::KeepCapped);
-        assert_eq!(sweep.next_window(), None);
+    #[test]
+    fn a_window_that_fits_one_reply_is_asked_once_and_kept_whole() {
+        let busy = |s: i64| if s < 600 { 40 } else { 3 };
+        let session = Window {
+            start: 0,
+            end: 3_600,
+        };
+        let (kept, asked, streamed) = pull(&busy, session, 1_000_000, false);
+        assert_eq!(asked, 1);
+        assert_eq!(kept.len(), 600 * 40 + 3_000 * 3);
+        assert_eq!(
+            streamed,
+            kept.len() + 3,
+            "the end second is asked and dropped"
+        );
+        assert_eq!(
+            TickPager::new(Window { start: 5, end: 5 }).next_window(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_capped_reply_keeps_its_inner_seconds_from_either_end_and_asks_only_its_edges_again() {
+        let busy = |s: i64| match s {
+            0..600 => 40 + s % 7,
+            600..3_000 => 2 + s % 3,
+            _ => 25,
+        };
+        let session = Window {
+            start: 0,
+            end: 3_600,
+        };
+        let (want, ..) = pull(&busy, session, usize::MAX, false);
+        for newest in [false, true] {
+            let cap = 10_000;
+            let (kept, asked, streamed) = pull(&busy, session, cap, newest);
+            assert_eq!(kept, want, "every print once, whichever end the cap keeps");
+            assert!(asked <= 2 * want.len().div_ceil(cap) + 1, "{asked} replies");
+            let again = streamed - want.len();
+            assert!(
+                again <= asked * 2 * 47,
+                "{again} prints asked twice over {asked} replies"
+            );
+        }
+    }
+
+    #[test]
+    fn two_seconds_that_hold_a_whole_reply_are_refused_rather_than_cut() {
+        let mut pager = TickPager::new(Window { start: 0, end: 10 });
+        assert_eq!(pager.judge(500, 500, Some((3, 4))), TickVerdict::Stuck);
+        let mut pager = TickPager::new(Window { start: 0, end: 10 });
+        assert_eq!(pager.judge(500, 500, None), TickVerdict::Stuck);
+    }
+
+    #[test]
+    fn a_reply_is_sized_to_what_the_feed_streams_well_inside_the_heartbeat() {
+        let mut pace = TickPace::default();
+        assert_eq!(pace.reply_cap(), 90_000);
+        pace.answered(300_000, Duration::from_secs(20));
+        assert_eq!(pace.reply_cap(), 150_000);
+        pace.answered(10, Duration::from_millis(200));
+        assert_eq!(
+            pace.reply_cap(),
+            150_000,
+            "a short reply says little of the pace"
+        );
+        pace.timed_out();
+        assert_eq!(pace.reply_cap(), 75_000);
+        pace.answered(10_000_000, Duration::from_secs(10));
+        assert_eq!(pace.reply_cap(), MOST_PRINTS_PER_REPLY);
+        pace.answered(2_000, Duration::from_secs(10));
+        assert_eq!(pace.reply_cap(), FEWEST_PRINTS_PER_REPLY);
+        assert!(
+            REPLY_STREAMS * 4 < TICK_REPLY_DEADLINE,
+            "a reply four times slower than planned still lands"
+        );
     }
 
     #[test]

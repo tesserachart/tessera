@@ -3,6 +3,7 @@ mod common;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use tessera_core::settle::settle;
 use tessera_core::{InstrumentId, Origin, Timestamp};
 use tessera_market::saved::Contract;
 use tessera_protocol::tools::ToolErrorCode;
@@ -204,7 +205,10 @@ async fn an_nq_footprint_shows_its_first_bars_within_seconds_and_a_second_open_a
         replays.asked()
     );
 
-    today_held_from_its_open(&h, &replays.asked()[0].0).await;
+    let nq = replays.asked()[0].0.clone();
+    today_held_from_its_open(&h, &nq).await;
+    let hub = h.state.market.hub();
+    settle("the first open stops pulling", || hub.pulling(&nq), |p| !p).await;
     let asked = replays.requests();
     let again = footprint(&inv).await;
     assert_eq!(again["filling"], false);

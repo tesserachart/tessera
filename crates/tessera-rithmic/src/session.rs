@@ -288,16 +288,25 @@ impl Session {
         template: Template,
         fut: impl std::future::Future<Output = Result<T, RithmicError>>,
     ) -> Result<T, MarketError> {
+        self.request_within(template, self.opts.request_timeout, fut)
+            .await
+    }
+
+    pub(crate) async fn request_within<T>(
+        &self,
+        template: Template,
+        deadline: Duration,
+        fut: impl std::future::Future<Output = Result<T, RithmicError>>,
+    ) -> Result<T, MarketError> {
         self.gate
             .allow(template)
             .map_err(|e| MarketError::Unavailable(e.to_string()))?;
-        match tokio::time::timeout(self.opts.request_timeout, fut).await {
+        match tokio::time::timeout(deadline, fut).await {
             Ok(Ok(v)) => Ok(v),
             Ok(Err(e)) => Err(MarketError::Unavailable(self.redact(e))),
             Err(_) => Err(MarketError::Unavailable(format!(
-                "Rithmic did not answer template {} within {:?}",
+                "Rithmic did not answer template {} within {deadline:?}",
                 template.id(),
-                self.opts.request_timeout
             ))),
         }
     }

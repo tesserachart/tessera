@@ -31,7 +31,7 @@ use tracing::info;
 
 use crate::credentials::RithmicLogin;
 use crate::feeds::{FeedKey, MAX_DEPTH_LEVELS, Want};
-use crate::history::{self, BarPlan, PageVerdict, Pager, TickPager, Window};
+use crate::history::{self, BarPlan, PageVerdict, Pager, TickPace, TickPager, TickVerdict, Window};
 use crate::map::{self, BarUnit};
 use crate::session::{OpenError, RithmicOptions, Session, refusal_words};
 use crate::symbols::{self, Wanted};
@@ -53,7 +53,7 @@ pub struct RithmicMarket {
     fronts: Mutex<HashMap<&'static str, (InstrumentId, Instant)>>,
     forming: FormingBars,
     streams: std::sync::atomic::AtomicU64,
-    ticks_after: Arc<Mutex<Option<tokio::time::Instant>>>,
+    tick_pace: Arc<Mutex<TickPace>>,
 }
 
 impl std::fmt::Debug for RithmicMarket {
@@ -81,7 +81,7 @@ impl RithmicMarket {
             fronts: Mutex::new(HashMap::new()),
             forming: FormingBars::default(),
             streams: std::sync::atomic::AtomicU64::new(0),
-            ticks_after: Arc::default(),
+            tick_pace: Arc::default(),
         }))
     }
 
@@ -439,35 +439,44 @@ fn replay_failure(session: &Session, replay: &str, e: &RithmicError) -> MarketEr
     }
 }
 
+struct TickReply {
+    rows: usize,
+    cap: usize,
+    trades: Vec<Trade>,
+}
+
 async fn replay_ticks(
     session: &Arc<Session>,
-    paced: &Arc<Mutex<Option<tokio::time::Instant>>>,
+    pace: &Arc<Mutex<TickPace>>,
     key: &FeedKey,
     instrument: &InstrumentId,
     window: Window,
-) -> Result<(usize, Vec<Trade>), MarketError> {
-    let (s, paced) = (Arc::clone(session), Arc::clone(paced));
+) -> Result<TickReply, MarketError> {
+    let (s, pace) = (Arc::clone(session), Arc::clone(pace));
     let (key, instrument) = (key.clone(), instrument.clone());
     session
         .with_history(move |h| async move {
-            let after = *paced.lock();
-            if let Some(at) = after {
-                tokio::time::sleep_until(at).await;
-            }
+            let cap = pace.lock().reply_cap();
             let req = TickBarReplayRequest::new()
                 .symbol(key.0.clone())
                 .exchange(key.1.clone())
                 .bar_length(1)
                 .start_time_sec(clamp_i32(window.start))
                 .end_time_sec(clamp_i32(window.end))
-                .user_max_count(clamp_i32(history::MAX_ROWS_PER_PAGE as i64));
+                .resume_bars(true)
+                .user_max_count(clamp_i32(cap as i64));
             s.history_use.lock().requests += 1;
+            let asked = Instant::now();
             let rows = s
-                .request(Template::TickBarReplay, async {
-                    Ok(h.load_tick_bar_replay(req).await)
-                })
+                .request_within(
+                    Template::TickBarReplay,
+                    history::TICK_REPLY_DEADLINE,
+                    async { Ok(h.load_tick_bar_replay(req).await) },
+                )
                 .await;
-            *paced.lock() = Some(tokio::time::Instant::now() + history::TICK_PAUSE);
+            if rows.is_err() && asked.elapsed() >= history::TICK_REPLY_DEADLINE {
+                pace.lock().timed_out();
+            }
             let rows = rows?.map_err(|e| replay_failure(&s, "tick replay", &e))?;
             count_history(&s, &rows);
             if let Some(e) = rows.last().and_then(|r| r.error.as_ref()) {
@@ -483,6 +492,7 @@ async fn replay_ticks(
                     _ => None,
                 })
                 .collect();
+            pace.lock().answered(ticks.len(), asked.elapsed());
             let (lo, hi) = (
                 Timestamp::from_secs(window.start),
                 Timestamp::from_secs(window.end),
@@ -492,7 +502,11 @@ async fn replay_ticks(
                 .filter_map(|t| map::replayed_trade(&instrument, t, grid))
                 .filter(|t| t.ts >= lo && t.ts < hi)
                 .collect();
-            Ok((ticks.len(), trades))
+            Ok(TickReply {
+                rows: ticks.len(),
+                cap,
+                trades,
+            })
         })
         .await
 }
@@ -771,29 +785,35 @@ impl MarketDataProvider for RithmicMarket {
             end: to.0.div_euclid(NANOS_PER_SEC) + 1,
         };
         let mut pager = TickPager::new(window);
-        let mut pages = Vec::new();
+        let mut out = Vec::new();
         while let Some(w) = pager.next_window() {
-            let (rows, trades) =
-                replay_ticks(&self.session, &self.ticks_after, &key, &req.instrument, w).await?;
-            match pager.judge(w, rows) {
-                PageVerdict::Split => {}
-                PageVerdict::Keep => pages.push(trades),
-                PageVerdict::KeepCapped => {
+            let reply =
+                replay_ticks(&self.session, &self.tick_pace, &key, &req.instrument, w).await?;
+            let seconds = reply
+                .trades
+                .iter()
+                .map(|t| t.ts.secs())
+                .min()
+                .zip(reply.trades.iter().map(|t| t.ts.secs()).max());
+            match pager.judge(reply.rows, reply.cap, seconds) {
+                TickVerdict::Whole => out.extend(reply.trades),
+                TickVerdict::Complete(c) => out.extend(
+                    reply
+                        .trades
+                        .into_iter()
+                        .filter(|t| (c.start..c.end).contains(&t.ts.secs())),
+                ),
+                TickVerdict::Stuck => {
                     return Err(MarketError::Unsupported(format!(
-                        "Rithmic holds more than {} prints of {} within the second at {}",
-                        history::MAX_ROWS_PER_PAGE,
+                        "Rithmic holds more than {} prints of {} within two seconds at {}",
+                        reply.cap,
                         req.instrument,
                         Timestamp::from_secs(w.start)
                     )));
                 }
             }
         }
-        let mut out: Vec<Trade> = pages
-            .into_iter()
-            .rev()
-            .flatten()
-            .filter(|t| t.ts >= from && t.ts < to)
-            .collect();
+        out.retain(|t| t.ts >= from && t.ts < to);
         out.sort_by_key(|t| t.ts);
         Ok(out)
     }

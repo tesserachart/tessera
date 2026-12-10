@@ -46,6 +46,7 @@ hot-reloaded: press `r` + Enter in the Vite terminal to restart it.
 | `bun run test:perf`, `test:perf:report`            | The timing tests (`*.perf.ts`), one file at a time, against loose or strict limits.                                    |
 | `bun run bench:chart`                              | The chart frame bench (§8).                                                                                            |
 | `bun run bench:load`                               | The chart load bench (§8): seconds from opening the app to each order-flow study drawn.                                |
+| `bun run bench:ticks`                              | The tick pull bench (§8): seconds, requests and prints to pull NQ RTH and two NQ sessions from Rithmic.                |
 | `bun run lint`, `lint:rust`, `typecheck`           | ESLint with zero warnings; `cargo fmt --check` and clippy for both cargo workspaces; `tsc --noEmit` everywhere.        |
 | `bun run knip`                                     | Unused files, exports, types and dependencies (§8).                                                                    |
 | `bun run format`, `format:check`                   | Prettier.                                                                                                              |
@@ -185,6 +186,12 @@ typecheck, eslint, knip, vitest, perf, cargo-test, shell and smoke. `e2e-agent` 
 - **The chart frame bench** (`apps/desktop/scripts/bench-chart.ts`) times the desktop chart in Chromium:
   `--setup standard` or `--setup orderflow`, `--layers` for each layer. A pull request that claims a frame time cites
   it.
+- **The tick pull bench** (`crates/tessera-rithmic/tests/tick_pull_bench.rs`) runs `RithmicMarket::replay_trades` over
+  the asks a history pull makes (its half hours, joined while they hold few prints), against a fake R|Protocol gateway
+  paced like the live Apex feed (0.16 s to the first answer, then 15,000 prints a second in minute-long bursts, one
+  reply at a time, the 10,000-row cap unless `resume_bars` lifts it). For NQ RTH and two NQ sessions it prints the
+  seconds, the requests, the prints against one full pull, the rows streamed, the longest reply and the floor the feed
+  allows. A change to tick pulls cites it before and after.
 - **The chart load bench** (`apps/desktop/scripts/bench-load.ts`) times the production build on the release sim
   runtime, served by the fake Rithmic login at the pace of one live connection (`TESSERA_TEST_PRINTS_PER_SECOND`, §9):
   NQ with the `Order flow` template on the default desk, a history fill of the 8 trade dates before it running. For

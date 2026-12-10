@@ -5,7 +5,7 @@ use tessera_core::Origin;
 use tessera_core::ids::SessionId;
 use tessera_protocol::tools::{SessionMode, ToolErrorCode};
 use tessera_runtime::{Runtime, RuntimeConfig};
-use tessera_testkit::Fakes;
+use tessera_testkit::{Fakes, frozen_clock};
 use tessera_tools::{InvokeRequest, Invoker, SessionPolicy};
 
 mod common;
@@ -23,6 +23,7 @@ async fn refused(inv: &Invoker, origin: &Origin, name: &str, input: Value) -> To
 #[tokio::test]
 async fn drawings_are_added_edited_and_removed_by_the_user_and_agents() {
     let config = RuntimeConfig {
+        clock: frozen_clock(),
         ..RuntimeConfig::default()
     };
     let rt = Runtime::build(config, vec![Fakes::still(1).module()])
