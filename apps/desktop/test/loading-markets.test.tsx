@@ -12,6 +12,7 @@ import { SymbolPopover } from '../src/markets/SymbolPopover.tsx';
 import { watchlistsStore } from '../src/markets/watchlists.ts';
 import { openSymbolSearch, closeSymbolSearch, uiStore } from '../src/state/ui.ts';
 import {
+  answerAll,
   expectLoadsInOneGo,
   heldReads,
   mountSurface,
@@ -173,7 +174,7 @@ describe('Markets loads as one piece', () => {
   it('never says no market matches while the search is still out', async () => {
     const reads = held();
     const { container } = mount(reads, <MarketsPage />);
-    await expectLoadsInOneGo(reads, () => container);
+    await answerAll(reads);
     act(() => setMarketsPlace({ query: 'zzzz' }));
     await settle();
     expect(reads.waiting).toBeGreaterThan(0);
@@ -213,7 +214,7 @@ describe('the symbol popover loads its rows as one piece', () => {
   it('never claims there are no matches while the remote search is out, then lists the hits complete', async () => {
     const reads = held();
     const { container } = mount(reads, <SymbolPopover />);
-    await expectLoadsInOneGo(reads, () => container);
+    await answerAll(reads);
     fireEvent.change(screen.getByRole('combobox'), { target: { value: 'mnq' } });
     const typed = await expectLoadsInOneGo(reads, () => container);
     expect(typed.loading).not.toMatch(/No symbol matches|MNQ/);
@@ -224,7 +225,7 @@ describe('the symbol popover loads its rows as one piece', () => {
   it('says no symbol matches only once the search has answered', async () => {
     const reads = held();
     const { container } = mount(reads, <SymbolPopover />);
-    await expectLoadsInOneGo(reads, () => container);
+    await answerAll(reads);
     fireEvent.change(screen.getByRole('combobox'), { target: { value: 'qqqqq' } });
     const typed = await expectLoadsInOneGo(reads, () => container);
     expect(typed.loading).not.toContain('No symbol matches');

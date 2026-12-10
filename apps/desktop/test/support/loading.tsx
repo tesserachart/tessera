@@ -147,6 +147,17 @@ export async function expectLoadsInOneGo(
   return { loading, loaded: visibleText(surface()) };
 }
 
+export async function answerAll(held: HeldReads): Promise<void> {
+  await settle();
+  while (held.waiting > 0) {
+    await act(async () => {
+      while (held.waiting > 0) held.answerNext();
+      await Promise.resolve();
+    });
+    await settle();
+  }
+}
+
 export function unmountSurface(): void {
   cleanup();
   queryClient.clear();

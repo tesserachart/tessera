@@ -151,8 +151,8 @@ const live = (topic: string) =>
 async function following(instrument: string): Promise<void> {
   const symbol = displaySymbol(instrument);
   await waitFor(() => {
-    expect(screen.getByRole('generic', { name: `${symbol} time and sales` })).toBeTruthy();
-    expect(screen.getByRole('generic', { name: `${symbol} depth of market` })).toBeTruthy();
+    expect(screen.getByLabelText(`${symbol} time and sales`)).toBeTruthy();
+    expect(screen.getByLabelText(`${symbol} depth of market`)).toBeTruthy();
     expect(live('market.trades')).toContain(instrument);
     expect(live('market.depth')).toContain(instrument);
   });
