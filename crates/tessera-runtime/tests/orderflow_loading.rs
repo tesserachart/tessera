@@ -1,5 +1,6 @@
 mod common;
 
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -506,20 +507,12 @@ async fn profile_minutes_are_asked_once_and_kept_across_a_restart() {
 }
 
 fn saved_short_with_whole_coverage(data: &std::path::Path, id: &InstrumentId, hole: Span) {
-    let file = tessera_store::DataDir::new(data).ticks();
+    let store = TickStore::open_in_dir(data).unwrap();
     let contract = Contract::new(rithmic::CONNECTION_ID, id);
-    let (rows, covered) = {
-        let store = TickStore::open(&file).unwrap();
-        let covered = store.covered(contract.key(), i64::MIN, i64::MAX).unwrap();
-        let rows = store.read(contract.key(), i64::MIN, i64::MAX).unwrap();
-        (rows, covered)
-    };
-    for suffix in ["", "-wal", "-shm"] {
-        let mut path = file.clone().into_os_string();
-        path.push(suffix);
-        let _ = std::fs::remove_file(path);
-    }
-    let store = TickStore::open(&file).unwrap();
+    let covered = store.covered(contract.key(), i64::MIN, i64::MAX).unwrap();
+    let rows = store.read(contract.key(), i64::MIN, i64::MAX).unwrap();
+    store.prune(contract.key(), 0, &BTreeSet::new()).unwrap();
+    assert!(store.days(contract.key()).unwrap().is_empty());
     let short: Vec<TickRow> = rows.into_iter().filter(|r| !hole.contains(r.t)).collect();
     for span in covered {
         for (date, part) in by_trade_date(SessionCalendar::CmeEquityIndex, span) {
