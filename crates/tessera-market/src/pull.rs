@@ -17,6 +17,7 @@ use tessera_store::ticks::Span;
 use ts_rs::TS;
 
 use crate::history::Read;
+use crate::line;
 use crate::metered::HistoryMeter;
 use crate::provider::{BarsRequest, MarketDataProvider, MarketError, exchange_contract};
 use crate::roll::{front_on, fronts_since};
@@ -1343,7 +1344,7 @@ async fn run(work: Arc<Work>) {
             work.retry_due().await;
             continue;
         };
-        match work.fetch_day(&job).await {
+        match line::behind(work.fetch_day(&job)).await {
             Some(status) => {
                 if let DayStatus::Failed { reason, .. } = &status {
                     tracing::warn!(pull = %job.pull, date = %job.day.date, %reason, "a pulled day failed");

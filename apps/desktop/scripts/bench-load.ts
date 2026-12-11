@@ -76,13 +76,18 @@ const TEMPLATE_KINDS: Record<string, readonly string[]> = {
 };
 const sceneKinds: readonly string[] = scene.template ? (TEMPLATE_KINDS[scene.template] ?? []) : scene.layers;
 const STUDIES = ALL_STUDIES.filter((s) => s.kind === null || sceneKinds.includes(s.kind));
-type Mode = 'cold' | 'warm' | 'added';
-const MODES = (['cold', 'warm', 'added'] as const).filter((m) => args.scenes.split(',').includes(m));
+type Mode = 'cold' | 'warm' | 'added' | 'busy';
+const MODES = (['cold', 'warm', 'added', 'busy'] as const).filter((m) => args.scenes.split(',').includes(m));
 if (MODES.length === 0 || (MODES.includes('warm') && !MODES.includes('cold'))) {
-  console.error('[bench] --scenes lists cold, warm or added; warm needs cold');
+  console.error('[bench] --scenes lists cold, warm, added or busy; warm needs cold');
+  process.exit(2);
+}
+if (MODES.includes('busy') && Number(args.fill) === 0) {
+  console.error('[bench] the busy scene opens the desk while a history fill runs: --fill must be above 0');
   process.exit(2);
 }
 const ADD_QUIET_MS = 1_500;
+const BUSY_AFTER_MS = 15_000;
 
 interface Timing {
   drawn: number | null;
@@ -250,6 +255,20 @@ async function chartLayers(sim: Sim): Promise<Map<string, string>> {
   return new Map((layout.charts[TILE.tileId]?.layers ?? []).map((l) => [`model:${l.id}`, l.kind] as const));
 }
 
+async function today(sim: Sim): Promise<string> {
+  const around = await sim.tool<{ sessions: { tradeDate: string }[] }>('market.get_sessions', {
+    instrument: INSTRUMENT,
+  });
+  const [, current] = around.sessions;
+  if (!current) throw new Error('[bench] market.get_sessions gave no current trade date');
+  return current.tradeDate;
+}
+
+async function fillRunning(sim: Sim, id: string): Promise<boolean> {
+  const p = (await sim.tool<{ pulls: (PullSummary & { current: unknown })[] }>('market.list_pulls', { id })).pulls[0];
+  return Boolean(p?.current);
+}
+
 async function openChart(sim: Sim, mode: Mode): Promise<{ layerKinds: Map<string, string>; fill: string | null }> {
   await sim.tool('connections.add_rithmic', LOGIN);
   await sim.tool('chart.set_symbol', { ...TILE, instrument: INSTRUMENT });
@@ -262,15 +281,19 @@ async function openChart(sim: Sim, mode: Mode): Promise<{ layerKinds: Map<string
   const layerKinds = await chartLayers(sim);
   let fill: string | null = null;
   if (setup.fillDays > 0) {
-    const estimate = await sim.tool<{ request: { to: string } }>('market.estimate_pull', { instrument: INSTRUMENT });
     const skip = mode === 'warm' ? 1 + setup.fillDays : 1;
-    const range = tradeDatesBefore(estimate.request.to, setup.fillDays, skip);
+    const range = tradeDatesBefore(await today(sim), setup.fillDays, skip);
     const pull = await sim.tool<PullSummary>('market.pull_trades', {
       instrument: INSTRUMENT,
       ...range,
       scope: 'session',
     });
     fill = pull.id;
+    if (mode === 'busy') {
+      await new Promise((done) => setTimeout(done, BUSY_AFTER_MS));
+      if (!(await fillRunning(sim, fill)))
+        throw new Error('[bench] busy: the history fill was not running when the desk opened');
+    }
   }
   return { layerKinds, fill };
 }
@@ -582,6 +605,10 @@ function report(sheet: Sheet, runs: readonly Run[], baseline: Baseline | null): 
     'seconds from opening the app to each study drawn (its first picture, partial or not) and settled (its last refine, done loading);',
   );
   console.info('cold: an empty data directory; warm: the same directory opened again right after the cold measure');
+  if (MODES.includes('busy'))
+    console.info(
+      `busy: an empty data directory, the desk opened ${String(BUSY_AFTER_MS / 1000)} s after the history fill started, while it streams`,
+    );
   if (MODES.includes('added'))
     console.info(
       'added: an empty data directory, the chart open with bars only, then each study added in turn once the one before drew; seconds from its add',

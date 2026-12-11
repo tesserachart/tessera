@@ -6,6 +6,7 @@ pub mod follow;
 pub mod history;
 pub mod hub;
 pub mod io;
+pub mod line;
 pub mod metered;
 #[cfg(any(test, feature = "test-support"))]
 pub mod mock;

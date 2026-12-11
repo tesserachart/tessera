@@ -23,6 +23,7 @@ use tessera_core::profile_minute::{ProfileMinute, minute_after, minute_of};
 use tessera_core::session::SessionCalendar;
 use tessera_core::time::{NANOS_PER_SEC, Timestamp};
 use tessera_core::timeframe::Timeframe;
+use tessera_market::line;
 use tessera_market::provider::HistoryUse;
 use tessera_market::{
     BarSeries, BarsRequest, LiveBar, MarketDataProvider, MarketError, MarketStream, OrderBookEvent,
@@ -453,12 +454,13 @@ async fn replay_ticks(
     key: &FeedKey,
     instrument: &InstrumentId,
     window: Window,
+    turn: Duration,
 ) -> Result<TickReply, MarketError> {
     let (s, pace) = (Arc::clone(session), Arc::clone(pace));
     let (key, instrument) = (key.clone(), instrument.clone());
     session
         .with_history(move |h| async move {
-            let cap = pace.lock().reply_cap();
+            let cap = pace.lock().reply_cap_within(turn);
             let req = TickBarReplayRequest::new()
                 .symbol(key.0.clone())
                 .exchange(key.1.clone())
@@ -839,9 +841,17 @@ impl MarketDataProvider for RithmicMarket {
         };
         let mut pager = TickPager::new(window);
         let mut out = Vec::new();
+        let mut turn = line::priority().turn();
         while let Some(w) = pager.next_window() {
-            let reply =
-                replay_ticks(&self.session, &self.tick_pace, &key, &req.instrument, w).await?;
+            let reply = replay_ticks(
+                &self.session,
+                &self.tick_pace,
+                &key,
+                &req.instrument,
+                w,
+                turn,
+            )
+            .await?;
             let seconds = reply
                 .trades
                 .iter()
@@ -856,6 +866,10 @@ impl MarketDataProvider for RithmicMarket {
                         .into_iter()
                         .filter(|t| (c.start..c.end).contains(&t.ts.secs())),
                 ),
+                TickVerdict::Stuck if turn < history::REPLY_STREAMS => {
+                    pager.again(w);
+                    turn = history::REPLY_STREAMS;
+                }
                 TickVerdict::Stuck => {
                     return Err(MarketError::Unsupported(format!(
                         "Rithmic holds more than {} prints of {} within two seconds at {}",

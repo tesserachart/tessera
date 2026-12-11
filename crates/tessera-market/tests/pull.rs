@@ -17,6 +17,7 @@ use tessera_core::session::SessionCalendar;
 use tessera_core::settle::settle;
 use tessera_core::{InstrumentId, SharedClock, Timeframe, Timestamp};
 use tessera_market::export::{CSV_HEADER, ExportTradesInput, export_trades, side};
+use tessera_market::line::{self, Priority};
 use tessera_market::pull::{
     DayStatus, MOST_PIECES_PER_ASK, PULL_CHUNK, PullCurrent, PullProgress, PullRequest, PullState,
     PullSummary, Pulls, Scope, day_spans, plan,
@@ -46,6 +47,7 @@ struct Counting {
     unsent: Mutex<BTreeSet<NaiveDate>>,
     blocked: Mutex<Option<String>>,
     hold_after: Mutex<Option<usize>>,
+    asked_as: Mutex<Vec<Priority>>,
 }
 
 impl Counting {
@@ -102,6 +104,7 @@ impl MarketDataProvider for Counting {
         self.inner.contract_for(want).await
     }
     async fn get_bars(&self, req: BarsRequest) -> Result<BarSeries, MarketError> {
+        self.asked_as.lock().push(line::priority());
         self.inner.get_bars(req).await
     }
     async fn quote(&self, id: &InstrumentId) -> Result<Quote, MarketError> {
@@ -125,6 +128,7 @@ impl MarketDataProvider for Counting {
     }
     async fn get_trades(&self, req: TradesRequest) -> Result<Vec<Trade>, MarketError> {
         let span = Span::new(req.from.unwrap().0, req.to.unwrap().0);
+        self.asked_as.lock().push(line::priority());
         let n = {
             let mut asked = self.asked.lock();
             asked.push((req.instrument.clone(), span));
@@ -176,6 +180,7 @@ impl Rig {
             unsent: Mutex::default(),
             blocked: Mutex::default(),
             hold_after: Mutex::default(),
+            asked_as: Mutex::default(),
         });
         Self {
             feed,
@@ -346,6 +351,23 @@ async fn a_range_pull_fetches_each_missing_day_once_and_skips_days_on_disk() {
         rig.feed.asked().len(),
         before,
         "a pull whose days are all saved asks nothing"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_ask_a_pull_makes_waits_behind_the_chart() {
+    let rig = Rig::memory();
+    let pulls = rig.pulls().await;
+    pulls
+        .start(rth(NQZ6, date(9, 22), date(9, 23)))
+        .await
+        .unwrap();
+    settled(&pulls).await;
+    let asked = rig.feed.asked_as.lock().clone();
+    assert!(asked.len() > 2, "the pull asked its days: {asked:?}");
+    assert!(
+        asked.iter().all(|p| *p == Priority::Background),
+        "{asked:?}"
     );
 }
 

@@ -739,6 +739,48 @@ const allSettled = (h: ReturnType<typeof harness>, instrument: string) =>
   });
 
 describe('ChartFeed timeframe switch', () => {
+  it('reads the shown timeframe in front of the timeframes it warms', async () => {
+    const h = harness({ keepMs: 60_000 }, answerEveryTimeframe);
+    const feed = new ChartFeed(h.chart, { sources: h.sources, warm: true });
+    feed.load('NQ', '1m', spec);
+    await vi.waitFor(() => expect(snapshots(h.rt).length).toBe(WARM_TIMEFRAMES.length));
+    const warmOf = new Map(
+      snapshots(h.rt).map((c) => {
+        const input = c.input as { tf: Timeframe; warm?: boolean };
+        return [input.tf, input.warm === true] as const;
+      }),
+    );
+    expect(warmOf.get('1m')).toBe(false);
+    for (const tf of WARM_TIMEFRAMES.filter((t) => t !== '1m')) expect(warmOf.get(tf), tf).toBe(true);
+    feed.dispose();
+  });
+
+  it('asks again for a warmed timeframe that was answered from kept bars alone once it is on screen', async () => {
+    const h = harness(
+      { keepMs: 60_000 },
+      {
+        answers: {
+          'market.get_candles': (input) =>
+            input.warm ? { ...candlesOf(input.tf, 2), keptOnly: true } : candlesOf(input.tf),
+        },
+      },
+    );
+    const feed = new ChartFeed(h.chart, { sources: h.sources, warm: true });
+    feed.load('NQ', '1m', spec);
+    await vi.waitFor(() => {
+      expect(snapshots(h.rt)).toHaveLength(WARM_TIMEFRAMES.length);
+      expect(snapshots(h.rt).every((c) => c.settled)).toBe(true);
+    });
+    const asked = (tf: Timeframe) =>
+      snapshots(h.rt).filter((c) => (c.input as { tf: Timeframe; warm?: boolean }).tf === tf);
+    expect(asked('5m').map((c) => (c.input as { warm?: boolean }).warm)).toEqual([true]);
+    feed.load('NQ', '5m', spec);
+    await vi.waitFor(() => expect(rows(h.chart.setData.mock.calls.at(-1)![1])).toEqual(wireBars('5m')));
+    expect(asked('5m').map((c) => (c.input as { warm?: boolean }).warm === true)).toEqual([true, false]);
+    feed.dispose();
+    h.sources.clear();
+  });
+
   it('draws the new timeframe inside load when its source is warm, with no clear and no loading in between', async () => {
     const h = harness({ keepMs: 60_000 }, answerEveryTimeframe);
     const onLoading = vi.fn<(loading: boolean) => void>();
@@ -926,6 +968,24 @@ describe('ChartFeed timeframe switch', () => {
       WARM_TIMEFRAMES.filter((tf) => tf !== '1m').sort(),
     );
     for (const c of catchUps) expect((c.input as { limit: number }).limit).toBeLessThanOrEqual(3);
+    feed.dispose();
+    h.sources.clear();
+  });
+
+  it('follows only the shown timeframe of a chart opened while the window is hidden, and the warmed ones once it shows', async () => {
+    const window = new SightSwitch(false);
+    const h = harness({ keepMs: 60_000, sight: window }, answerEveryTimeframe);
+    const feed = new ChartFeed(h.chart, { sources: h.sources, warm: true });
+    const followed = () =>
+      h.rt.subscriptions
+        .filter((s) => s.topic === 'market.bars' && s.open)
+        .map((s) => (s.params as { tf: Timeframe }).tf);
+    feed.load('NQ', '1m', spec);
+    await vi.waitFor(() => expect(snapshots(h.rt).length).toBeGreaterThanOrEqual(WARM_TIMEFRAMES.length));
+    expect(followed()).toEqual(['1m']);
+    window.set(true);
+    await allSettled(h, 'NQ');
+    expect(followed().sort()).toEqual([...WARM_TIMEFRAMES].sort());
     feed.dispose();
     h.sources.clear();
   });

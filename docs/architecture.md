@@ -92,6 +92,8 @@ The big-trade model (`tessera-market/src/orderflow/big_trades.rs`) sizes each tr
 
 `market.pull_trades` fetches a range of days. `market.estimate_pull` says first what that will take, or null when it cannot be measured yet.
 
+A Rithmic login has one history connection, and Rithmic answers its requests one at a time. Every bar and tick request takes a turn on that connection's line (`tessera-market/src/line.rs`). A turn asked by work marked `line::behind` (downloads, the bar store's fill, a watched market's recording) goes after every turn the chart is waiting for, and its tick reply streams about a second (`BACKGROUND_TURN`), so a chart that opens while a download runs waits for one small reply at most. A turn's rank is read when the line picks the next turn: a recording moves up the moment a chart studies its market, a bar fill holding a series a chart is reading ranks with that chart, and the desk's read-ahead of other timeframes (`warm` on `market.get_candles`) waits until the charts on screen have what they are loading; when that runs past the tool limit it answers from the kept bars with `keptOnly`, and the desk asks again once that timeframe is on screen.
+
 ## Replay
 
 A chart can play a saved day back (`tessera-market/src/replay/`). `market.open_replay` gives it an instrument of its own (`NQZ6-R1.CME`) that takes no orders and asks no connection anything. Prints come from `ticks.db` as the replay clock passes them; before the clock it serves the stored bars and prints. Nothing after the clock is served until the clock reaches it.

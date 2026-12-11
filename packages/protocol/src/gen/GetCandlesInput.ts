@@ -44,4 +44,10 @@ cachedOnly?: boolean,
  * from). Unadjusted: every bar is its own contract's real bar, so a roll can leave a price gap
  * (the spread between the two contracts). Other timeframes and products answer as without it.
  */
-frontMonths?: boolean, };
+frontMonths?: boolean, 
+/**
+ * Read ahead for a timeframe the chart may switch to, not one on screen: the connection serves
+ * it once the charts on screen have what they are loading. When that takes too long, it answers
+ * from the bars kept on this machine and says so with keptOnly.
+ */
+warm?: boolean, };

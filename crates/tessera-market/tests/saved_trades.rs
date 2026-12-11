@@ -21,6 +21,7 @@ use tessera_core::{InstrumentId, Price, Qty, Timeframe, Timestamp};
 use tessera_host::{EventBus, TopicSizing};
 use tessera_market::hub::{FILL_WAIT, MarketHub, PumpKey, REFUSED_AGAIN, Read};
 use tessera_market::io::{BigTradeTier, BigTradesOutput, GetBigTradesInput};
+use tessera_market::line::{self, Priority};
 use tessera_market::orderflow::tools::GetBigTrades;
 use tessera_market::saved::{Contract, SavedTrades};
 use tessera_market::{
@@ -113,6 +114,7 @@ struct Replays {
     held_before: watch::Sender<Option<i64>>,
     asked: Mutex<Vec<Span>>,
     asked_for: Mutex<Vec<InstrumentId>>,
+    asked_as: Mutex<Vec<(InstrumentId, Priority)>>,
     in_flight: AtomicUsize,
     most_in_flight: AtomicUsize,
     refuse_before: Mutex<Option<i64>>,
@@ -133,6 +135,7 @@ impl Replays {
             held_before: watch::channel(None).0,
             asked: Mutex::new(Vec::new()),
             asked_for: Mutex::new(Vec::new()),
+            asked_as: Mutex::new(Vec::new()),
             in_flight: AtomicUsize::new(0),
             most_in_flight: AtomicUsize::new(0),
             refuse_before: Mutex::new(None),
@@ -187,6 +190,9 @@ impl MarketDataProvider for Replays {
         let span = Span::new(req.from.unwrap().0, req.to.unwrap().0);
         self.asked.lock().push(span);
         self.asked_for.lock().push(req.instrument.clone());
+        self.asked_as
+            .lock()
+            .push((req.instrument.clone(), line::priority()));
         let n = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
         self.most_in_flight.fetch_max(n, Ordering::SeqCst);
         let _ = self
@@ -574,6 +580,38 @@ async fn a_studied_instrument_fills_its_session_before_a_watched_market_or_a_dow
         download.await.unwrap(),
         charted.len(),
         "a download gets the line once the studied session is in, not between its requests"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_watched_market_fills_behind_the_chart_and_a_studied_one_in_front() {
+    let dir = tempfile::tempdir().unwrap();
+    let saved = saved_in(&dir);
+    let fake = Replays::new(at(10, 2, 17, 30));
+    let hub = hub(&fake, &saved);
+    let es = InstrumentId::new("ESZ6.CME").unwrap();
+    hub.keep_recording(std::slice::from_ref(&es));
+    let _footprint = hub
+        .acquire(PumpKey::Footprint(nq(), Timeframe::M1, 1))
+        .unwrap();
+    settled(&hub, &fake).await;
+    let asked = fake.asked_as.lock().clone();
+    let by = |who: &InstrumentId| -> Vec<Priority> {
+        asked
+            .iter()
+            .filter(|(i, _)| i == who)
+            .map(|(_, p)| *p)
+            .collect()
+    };
+    let (watched, studied) = (by(&es), by(&nq()));
+    assert!(!watched.is_empty() && !studied.is_empty(), "{asked:?}");
+    assert!(
+        watched.iter().all(|p| *p == Priority::Background),
+        "{watched:?}"
+    );
+    assert!(
+        studied.iter().all(|p| *p == Priority::Foreground),
+        "{studied:?}"
     );
 }
 

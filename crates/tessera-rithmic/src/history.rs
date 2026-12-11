@@ -165,7 +165,7 @@ impl Pager {
     }
 }
 
-pub const REPLY_STREAMS: Duration = Duration::from_secs(10);
+pub const REPLY_STREAMS: Duration = tessera_market::line::FOREGROUND_TURN;
 
 pub const TICK_REPLY_DEADLINE: Duration = Duration::from_secs(45);
 
@@ -192,8 +192,14 @@ impl Default for TickPace {
 
 impl TickPace {
     pub fn reply_cap(&self) -> usize {
-        let fits = self.prints_per_sec * REPLY_STREAMS.as_secs_f64();
-        (fits as usize).clamp(FEWEST_PRINTS_PER_REPLY, MOST_PRINTS_PER_REPLY)
+        self.reply_cap_within(REPLY_STREAMS)
+    }
+
+    pub fn reply_cap_within(&self, turn: Duration) -> usize {
+        let share = turn.as_secs_f64() / REPLY_STREAMS.as_secs_f64();
+        let fewest = (FEWEST_PRINTS_PER_REPLY as f64 * share) as usize;
+        let fits = (self.prints_per_sec * turn.as_secs_f64()) as usize;
+        fits.clamp(fewest.max(1), MOST_PRINTS_PER_REPLY)
     }
 
     pub fn answered(&mut self, prints: usize, took: Duration) {
@@ -228,6 +234,10 @@ impl TickPager {
 
     pub fn next_window(&self) -> Option<Window> {
         self.todo.last().copied()
+    }
+
+    pub fn again(&mut self, window: Window) {
+        self.todo.push(window);
     }
 
     pub fn judge(&mut self, rows: usize, cap: usize, seconds: Option<(i64, i64)>) -> TickVerdict {

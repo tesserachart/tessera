@@ -17,6 +17,7 @@ use tokio::sync::{Notify, broadcast};
 use tracing::{debug, info, warn};
 
 use crate::aggregate::aggregate;
+use crate::line;
 use crate::provider::{BarSeries, BarsRequest, MarketDataProvider, MarketError};
 use crate::router::MarketRouter;
 
@@ -231,6 +232,44 @@ fn label_time(cal: SessionCalendar, day: chrono::NaiveDate) -> Timestamp {
 }
 
 #[derive(Debug, Default)]
+pub struct SeriesLock {
+    held: tokio::sync::Mutex<()>,
+    charts_waiting: Arc<AtomicUsize>,
+}
+
+impl SeriesLock {
+    pub async fn take(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        if line::priority() == line::Priority::Background {
+            return self.held.lock().await;
+        }
+        self.charts_waiting.fetch_add(1, Ordering::SeqCst);
+        let _waited = OnDrop(|| {
+            self.charts_waiting.fetch_sub(1, Ordering::SeqCst);
+        });
+        self.held.lock().await
+    }
+
+    pub fn rank(&self) -> line::Rank {
+        let waiting = Arc::clone(&self.charts_waiting);
+        Arc::new(move || {
+            if waiting.load(Ordering::SeqCst) > 0 {
+                line::Priority::Foreground
+            } else {
+                line::Priority::Background
+            }
+        })
+    }
+}
+
+pub(crate) struct OnDrop<F: FnMut()>(pub(crate) F);
+
+impl<F: FnMut()> Drop for OnDrop<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
+#[derive(Debug, Default)]
 pub struct Gate {
     busy: AtomicUsize,
     idle: Notify,
@@ -289,7 +328,7 @@ struct Fill {
 pub struct BarCache {
     archive: Arc<dyn BarArchive>,
     clock: SharedClock,
-    locks: Mutex<HashMap<Series, Arc<tokio::sync::Mutex<()>>>>,
+    locks: Mutex<HashMap<Series, Arc<SeriesLock>>>,
     tails: Mutex<HashMap<Series, Tail>>,
     tail_locks: Mutex<HashMap<Series, Arc<tokio::sync::Mutex<()>>>>,
     fills: Mutex<HashMap<InstrumentId, Fill>>,
@@ -395,7 +434,7 @@ impl BarCache {
         .await
     }
 
-    fn lock(&self, s: &Series) -> Arc<tokio::sync::Mutex<()>> {
+    fn lock(&self, s: &Series) -> Arc<SeriesLock> {
         Arc::clone(self.locks.lock().entry(s.clone()).or_default())
     }
 
@@ -541,7 +580,7 @@ impl BarCache {
             }
             if !missing.is_empty() {
                 let lock = self.lock(s);
-                let _one = lock.lock().await;
+                let _one = lock.take().await;
                 for hole in self.missing(s, cal, &asked, want).await? {
                     for chunk in chunks(s.base, hole) {
                         match self.fetch(conn, s, cal, chunk).await {
@@ -845,7 +884,9 @@ impl BarCache {
             let me = Arc::clone(self);
             let router = Arc::downgrade(router);
             let instrument = instrument.clone();
-            tokio::spawn(async move { me.run_fill(router, instrument, run, publish).await });
+            tokio::spawn(line::behind(async move {
+                me.run_fill(router, instrument, run, publish).await
+            }));
         }
         Some(FillGuard {
             cache: Arc::downgrade(self),
@@ -972,7 +1013,7 @@ impl BarCache {
         }
         router.foreground().idle().await;
         let lock = self.lock(&s);
-        let _one = lock.lock().await;
+        let _one = lock.take().await;
         let now = self.clock.now();
         let settled = Base::Minute.settled_before(cal, now);
         let mut start = cal
@@ -1000,7 +1041,7 @@ impl BarCache {
                 .max(hole.start),
             hole.end,
         );
-        let found = match self.fetch(&conn, &s, cal, chunk).await {
+        let found = match line::ranked(lock.rank(), self.fetch(&conn, &s, cal, chunk)).await {
             Ok(n) => n,
             Err(Failure::Market(MarketError::Unsupported(why))) => {
                 info!(instrument = %id, from = %Timestamp(chunk.start), %why, "background history fill: the connection refused older bars");
@@ -1378,6 +1419,26 @@ mod tests {
         cache.fills.lock().get_mut(&id).unwrap().wants.clear();
         assert!(cache.wanted(&id, 7).is_none());
         assert!(cache.fills.lock().is_empty(), "the last want gone ends it");
+    }
+
+    #[tokio::test]
+    async fn a_background_fill_holding_a_series_a_chart_waits_for_takes_the_charts_rank() {
+        let lock = Arc::new(SeriesLock::default());
+        let rank = lock.rank();
+        let held = line::behind(lock.take()).await;
+        assert_eq!(rank(), line::Priority::Background);
+        let l = Arc::clone(&lock);
+        let chart = tokio::spawn(async move { drop(l.take().await) });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while rank() != line::Priority::Foreground {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the chart's wait lifts the fill");
+        drop(held);
+        chart.await.unwrap();
+        assert_eq!(rank(), line::Priority::Background);
     }
 
     #[tokio::test]

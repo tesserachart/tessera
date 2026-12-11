@@ -15,6 +15,7 @@ use tokio::sync::watch;
 
 use crate::history::{BarCache, Gate, Read};
 use crate::io::ListedConnection;
+use crate::line::{self, Priority};
 use crate::orderbook::OrderBookBuilder;
 use crate::pace::Paces;
 use crate::provider::{
@@ -401,7 +402,8 @@ impl MarketRouter {
         req: BarsRequest,
         read: Read,
     ) -> Result<BarSeries, MarketError> {
-        let _foreground = (read != Read::Kept).then(|| self.foreground.enter());
+        let _foreground = (read != Read::Kept && line::priority() == Priority::Foreground)
+            .then(|| self.foreground.enter());
         if !conn.cache_bars() {
             return conn.get_bars(req).await;
         }

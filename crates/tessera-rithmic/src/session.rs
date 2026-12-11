@@ -12,6 +12,7 @@ use tessera_core::backoff::Backoff;
 use tessera_core::health::{ConnectionPhase, HealthStatus, ProviderHealth, ProviderKind};
 use tessera_core::time::Timestamp;
 use tessera_market::MarketError;
+use tessera_market::line::Line;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::watch;
 use tracing::{info, warn};
@@ -134,6 +135,7 @@ pub struct Session {
     link: Mutex<Link>,
     ticker: RwLock<Option<Arc<RithmicTickerPlantHandle>>>,
     history: tokio::sync::Mutex<Option<History>>,
+    line: Line,
     history_handle: Mutex<Option<RithmicHistoryPlantHandle>>,
     starting: tokio::sync::Mutex<()>,
     history_failed_at: Mutex<Option<std::time::Instant>>,
@@ -186,6 +188,7 @@ impl Session {
             link: Mutex::new(Link::default()),
             ticker: RwLock::new(None),
             history: tokio::sync::Mutex::new(None),
+            line: Line::default(),
             history_handle: Mutex::new(None),
             starting: tokio::sync::Mutex::new(()),
             history_failed_at: Mutex::new(None),
@@ -639,6 +642,7 @@ impl Session {
                 "Rithmic refused the history login: {why}"
             )));
         }
+        let _turn = self.line.turn().await;
         let mut slot = self.history.lock().await;
         if slot
             .as_ref()

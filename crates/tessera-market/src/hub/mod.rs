@@ -26,15 +26,17 @@ use tessera_host::{EventBus, PumpGuard, Pumps, TopicKey};
 use tessera_protocol::compact::{CompactBar, CompactLevel, CompactTrade};
 use tessera_protocol::topics::names;
 use tessera_store::ticks::{Span, TickRow};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{Notify, broadcast, watch};
 use tokio::task::JoinHandle;
 
 use crate::aggregate::{FootprintBuilder, FootprintChanges, bar_range};
 use crate::follow::{Followed, follow, follow_marked, silent_for};
+use crate::history::OnDrop;
 use crate::history::Read as BarRead;
 use crate::io::{
     BarUpdate, BigTrade, CompactFootprint, DepthKind, DepthUpdate, FootprintUpdate, TradesUpdate,
 };
+use crate::line;
 use crate::orderflow::bars::FootprintCache;
 use crate::orderflow::big_trades::{BigTradeModel, Grouping};
 use crate::provider::{BarsRequest, MarketDataProvider, MarketError, TradesRequest};
@@ -120,6 +122,7 @@ struct Flow {
     reach: Mutex<Reach>,
     pulls_waiting: AtomicUsize,
     studies: AtomicUsize,
+    studied_now: Arc<Notify>,
 }
 
 impl Flow {
@@ -210,11 +213,14 @@ impl Flow {
             reach: Mutex::default(),
             pulls_waiting: AtomicUsize::new(0),
             studies: AtomicUsize::new(0),
+            studied_now: Arc::new(Notify::new()),
         }
     }
 
     fn studied(self: &Arc<Self>) -> OnDrop<impl FnMut() + use<>> {
-        self.studies.fetch_add(1, Ordering::Relaxed);
+        if self.studies.fetch_add(1, Ordering::Relaxed) == 0 {
+            self.studied_now.notify_waiters();
+        }
         let flow = Arc::clone(self);
         OnDrop(move || {
             flow.studies.fetch_sub(1, Ordering::Relaxed);
@@ -405,14 +411,6 @@ enum Prep {
     None,
     Feed(MarketPumpGuard),
     Recording(Lingering),
-}
-
-struct OnDrop<F: FnMut()>(F);
-
-impl<F: FnMut()> Drop for OnDrop<F> {
-    fn drop(&mut self) {
-        (self.0)();
-    }
 }
 
 pub struct MarketHub {
@@ -1165,18 +1163,20 @@ async fn fill_session(
     let join_at = join_at.min(session.close).0;
     let join_at = join_at - join_at.rem_euclid(NANOS_PER_MICRO);
     let mut foreground = None;
+    let rank = studied_first(flow);
     let mut steps = 0u32;
     loop {
         if steps > 0 {
             router.minute_fills().idle().await;
         }
         steps += 1;
-        let (gap, studied) = {
+        let (gap, studied, studied_now) = {
             let Some(f) = flow.upgrade().filter(|f| f.recording(generation)) else {
                 return Ok(());
             };
+            let studied_now = Arc::clone(&f.studied_now).notified_owned();
             let gap = f.past.lock().next_gap(generation, session.open.0, join_at);
-            (gap, f.is_studied())
+            (gap, f.is_studied(), studied_now)
         };
         let Some((floor, to)) = gap else {
             return Ok(());
@@ -1185,15 +1185,30 @@ async fn fill_session(
             foreground.get_or_insert_with(|| router.foreground().enter());
         } else {
             foreground = None;
-            router.foreground().idle().await;
+            tokio::select! {
+                () = router.foreground().idle() => {}
+                () = studied_now => {}
+            }
         }
-        let (span, rows) = fill_step(router, disk, id, floor, to, Timestamp(join_at)).await?;
+        let step = fill_step(router, disk, id, floor, to, Timestamp(join_at));
+        let (span, rows) = line::ranked(Arc::clone(&rank), step).await?;
         let Some(f) = flow.upgrade() else {
             return Ok(());
         };
         let prints: Vec<Print> = rows.iter().map(Print::of_row).collect();
         f.past.lock().commit(generation, span.start, &prints);
     }
+}
+
+fn studied_first(flow: &Weak<Flow>) -> line::Rank {
+    let flow = Weak::clone(flow);
+    Arc::new(move || {
+        if flow.upgrade().is_some_and(|f| f.is_studied()) {
+            line::Priority::Foreground
+        } else {
+            line::Priority::Background
+        }
+    })
 }
 
 fn just_after(ts: Timestamp) -> Timestamp {

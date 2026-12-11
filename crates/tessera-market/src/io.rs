@@ -62,6 +62,11 @@ pub struct GetCandlesInput {
     /// (the spread between the two contracts). Other timeframes and products answer as without it.
     #[serde(default)]
     pub front_months: Option<bool>,
+    /// Read ahead for a timeframe the chart may switch to, not one on screen: the connection serves
+    /// it once the charts on screen have what they are loading. When that takes too long, it answers
+    /// from the bars kept on this machine and says so with keptOnly.
+    #[serde(default)]
+    pub warm: Option<bool>,
 }
 
 /// A stretch of bars that came from one contract.
@@ -102,6 +107,12 @@ pub struct CandlesOutput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub contracts: Option<Vec<ContractRun>>,
+    /// True when a `warm` read answered from the bars kept on this machine alone because the charts
+    /// on screen were still loading: the bars may stop short of now, so ask again without `warm`
+    /// before showing them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub kept_only: Option<bool>,
 }
 
 /// `market.search_instruments` input.

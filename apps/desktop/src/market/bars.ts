@@ -151,6 +151,9 @@ export class BarSource {
   private tailing = false;
   private unfollow: (() => void) | null = null;
   private restingSince: number | null = null;
+  private charts = 0;
+  private readAheads = 0;
+  private keptOnly = false;
 
   constructor(instrument: string, tf: Timeframe, reader: BarsReader = runtimeReader, session: SessionFilter = 'all') {
     this.instrument = instrument;
@@ -158,6 +161,18 @@ export class BarSource {
     this.reader = reader;
     this.session = session;
     this.rth = session === 'rth' ? new RegularHours() : null;
+  }
+
+  hold(ahead: boolean): () => void {
+    if (ahead) this.readAheads++;
+    else if (this.charts++ === 0 && this.keptOnly) this.fetch();
+    let held = true;
+    return () => {
+      if (!held) return;
+      held = false;
+      if (ahead) this.readAheads--;
+      else this.charts--;
+    };
   }
 
   start(): void {
@@ -345,8 +360,10 @@ export class BarSource {
     this.read.run(
       () => retrying(attempt, { again: retryFeedError, live, backoff: READ_RETRY, wake: onMarketServed }),
       (out) => {
+        this.keptOnly = out.keptOnly === true;
         this.apply(out);
         fetched();
+        if (this.keptOnly && this.charts > 0 && !this.fetching) this.fetch();
       },
       fetched,
     );
@@ -397,6 +414,7 @@ export class BarSource {
       tf: this.tf,
       ...(this.session === 'rth' ? { session: 'rth' as const } : {}),
       ...(asksFrontMonths(this.tf) ? { frontMonths: true } : {}),
+      ...(this.readAheads > 0 && this.charts === 0 ? { warm: true } : {}),
     };
   }
 
@@ -539,10 +557,8 @@ export class BarSources {
       make: (key) => {
         const { instrument, tf, session } = ofKey(key);
         const source = new BarSource(instrument, tf, options.reader, session);
-        source.start();
         this.made.add(source);
         this.offSight ??= this.sight.subscribe(() => this.sightChanged());
-        if (!this.sight.get()) source.rest();
         return source;
       },
       dispose: (source) => {
@@ -559,13 +575,23 @@ export class BarSources {
     instrument: string,
     tf: Timeframe,
     session: SessionFilter = 'all',
+    ahead = false,
   ): { source: BarSource; release: () => void } {
     const { value, release } = this.pool.acquire(keyOf(instrument, tf, session));
-    return { source: value, release };
+    const unhold = value.hold(ahead);
+    value.start();
+    if (!this.sight.get()) value.rest();
+    return {
+      source: value,
+      release: () => {
+        unhold();
+        release();
+      },
+    };
   }
 
   warm(instrument: string, shown: Timeframe | null, session: SessionFilter = 'all'): () => void {
-    const held = WARM_TIMEFRAMES.filter((tf) => tf !== shown).map((tf) => this.acquire(instrument, tf, session));
+    const held = WARM_TIMEFRAMES.filter((tf) => tf !== shown).map((tf) => this.acquire(instrument, tf, session, true));
     return () => {
       for (const h of held) h.release();
     };

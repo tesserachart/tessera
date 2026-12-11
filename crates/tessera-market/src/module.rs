@@ -39,6 +39,7 @@ use crate::io::{
     CloseReplayInput, CloseReplayOutput, ControlReplayInput, GetReplaysInput, ListReplayDaysInput,
     ListReplayDaysOutput, OpenReplayInput, ReplayState, ReplaysOutput,
 };
+use crate::line;
 use crate::orderflow::bars::base_row_ticks;
 use crate::orderflow::delta::DeltaReset;
 use crate::orderflow::imbalance;
@@ -240,6 +241,8 @@ impl Tool for GetQuote {
     }
 }
 
+const WARM_ANSWERS_WITHIN: std::time::Duration = std::time::Duration::from_secs(25);
+
 struct GetCandles(Arc<MarketRouter>);
 
 #[async_trait]
@@ -283,14 +286,24 @@ impl Tool for GetCandles {
             session: input.session.unwrap_or_default(),
             front_months: input.front_months == Some(true),
         };
+        let (read, kept_only) = if input.warm == Some(true) && read == Read::Through {
+            let behind_charts = async {
+                self.0.foreground().idle().await;
+                line::behind(candles(&self.0, ask.clone(), read, ctx.now)).await
+            };
+            match tokio::time::timeout(WARM_ANSWERS_WITHIN, behind_charts).await {
+                Ok(read) => (read, None),
+                Err(_) => (candles(&self.0, ask, Read::Kept, ctx.now).await, Some(true)),
+            }
+        } else {
+            (candles(&self.0, ask, read, ctx.now).await, None)
+        };
         let Candles {
             series,
             contracts,
             provider,
             spec,
-        } = candles(&self.0, ask, read, ctx.now)
-            .await
-            .map_err(market_error)?;
+        } = read.map_err(market_error)?;
         Ok(CandlesOutput {
             instrument: id,
             tf: input.tf,
@@ -303,6 +316,7 @@ impl Tool for GetCandles {
             last_bar_open: series.last_bar_open,
             provider: provider.id().to_owned(),
             contracts,
+            kept_only,
         })
     }
 

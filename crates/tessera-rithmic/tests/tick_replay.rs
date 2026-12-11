@@ -1,8 +1,9 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tessera_core::market::{Aggressor, AggressorSource};
 use tessera_core::time::Timestamp;
+use tessera_market::line;
 use tessera_market::{MarketDataProvider, TradesRequest};
 use tessera_rithmic::history::TickPace;
 use tessera_rithmic::symbols;
@@ -135,5 +136,88 @@ async fn a_reply_that_reaches_its_cap_is_kept_and_only_its_edge_seconds_are_aske
             seen.asked
         );
     }
+    market.shutdown().await;
+}
+
+fn streaming(prints_per_sec: u32, line_rate: f64) -> Feed {
+    Feed {
+        prints_per_sec: Some(line_rate),
+        ..steady(prints_per_sec)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_chart_replay_waits_for_at_most_one_small_background_reply() {
+    let feed = streaming(800, 20_000.0);
+    let gw = Gateway::start(feed.clone()).await;
+    let market = gw.market();
+    market.reconnect().await.unwrap();
+    let downloads: Vec<_> = ["ESZ6", "YMZ6", "RTYZ6"]
+        .into_iter()
+        .map(|symbol| {
+            let m = Arc::clone(&market);
+            tokio::spawn(line::behind(
+                async move { m.replay_trades(ask(symbol)).await },
+            ))
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let asked = Instant::now();
+    let chart = market
+        .replay_trades(TradesRequest {
+            to: Some(Timestamp::from_secs(START + 2)),
+            ..ask("NQZ6")
+        })
+        .await
+        .unwrap();
+    let waited = asked.elapsed();
+    let most_in_flight = gw.seen.lock().most_in_flight;
+    for d in &downloads {
+        d.abort();
+    }
+    assert_eq!(most_in_flight, 1, "never two replays at once");
+    assert_eq!(chart.len(), feed.prints_between(START, START + 2).len());
+    assert!(
+        waited < Duration::from_millis(1_500),
+        "the chart's replay took {waited:?} behind the downloads"
+    );
+    let background = TickPace::default().reply_cap_within(line::BACKGROUND_TURN);
+    {
+        let seen = gw.seen.lock();
+        let is_download = |a: &&tick_gateway::Asked| a.to - a.from > 3;
+        assert!(
+            seen.asked
+                .iter()
+                .filter(is_download)
+                .all(|a| a.max_count == i32::try_from(background).ok()),
+            "each download reply asks about a second of prints: {:?}",
+            seen.asked
+        );
+        let chart_at = seen.asked.iter().position(|a| !is_download(&a));
+        assert!(
+            chart_at.is_some_and(|k| k > 0),
+            "a download was on the line when the chart asked: {:?}",
+            seen.asked
+        );
+    }
+    market.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_background_second_too_dense_for_a_small_reply_is_asked_whole() {
+    let feed = steady(12_000);
+    let gw = Gateway::start(feed.clone()).await;
+    let market = gw.market();
+    market.reconnect().await.unwrap();
+    let got = line::behind(market.replay_trades(TradesRequest {
+        to: Some(Timestamp::from_secs(START + 1)),
+        ..ask("NQZ6")
+    }))
+    .await
+    .unwrap();
+    assert_eq!(
+        got.iter().map(|t| (t.ts, t.aggressor)).collect::<Vec<_>>(),
+        feed.prints_between(START, START + 1)
+    );
     market.shutdown().await;
 }

@@ -219,7 +219,9 @@ impl FakeRithmic {
                     clock: Arc::clone(&self.clock),
                     mock: mock.clone(),
                     replay_pause: serves.replay_pause,
-                    line: serves.prints_per_second.map(Line::new),
+                    line: serves
+                        .prints_per_second
+                        .map(|pps| Line::new(pps, serves.replay_pause)),
                     replays: serves.replays.clone(),
                     profile_minutes: serves.profile_minutes,
                     used: Mutex::default(),
@@ -526,10 +528,13 @@ impl MarketDataProvider for ServesMock {
         self.sent();
         let asked = tokio::time::Instant::now();
         let (instrument, tf, from, to) = (req.instrument.clone(), req.tf, req.from, req.to);
-        tokio::time::sleep(self.replay_pause).await;
         let series = self.mock.get_bars(req).await?;
+        match &self.line {
+            Some(line) => line.send(series.bars.len()).await,
+            None => tokio::time::sleep(self.replay_pause).await,
+        }
         self.answered(series.bars.len(), BAR_ROW_BYTES);
-        tracing::debug!(%instrument, %tf, ?from, ?to, bars = series.bars.len(), ms = asked.elapsed().as_millis() as u64, "fake gateway served bars");
+        tracing::debug!(%instrument, %tf, ?from, ?to, bars = series.bars.len(), priority = ?tessera_market::line::priority(), ms = asked.elapsed().as_millis() as u64, "fake gateway served bars");
         Ok(series)
     }
 
@@ -592,7 +597,6 @@ impl MarketDataProvider for ServesMock {
         self.sent();
         let asked = tokio::time::Instant::now();
         let (instrument, from, to) = (req.instrument.clone(), req.from, req.to);
-        tokio::time::sleep(self.replay_pause).await;
         let trades: Vec<Trade> = self
             .mock
             .replay_trades(req)
@@ -603,11 +607,12 @@ impl MarketDataProvider for ServesMock {
                 ..t
             })
             .collect();
-        if let Some(line) = &self.line {
-            line.send(trades.len()).await;
+        match &self.line {
+            Some(line) => line.send_replies(trades.len()).await,
+            None => tokio::time::sleep(self.replay_pause).await,
         }
         self.answered(trades.len(), TICK_ROW_BYTES);
-        tracing::debug!(%instrument, ?from, ?to, prints = trades.len(), ms = asked.elapsed().as_millis() as u64, "fake gateway served a tick replay");
+        tracing::debug!(%instrument, ?from, ?to, prints = trades.len(), priority = ?tessera_market::line::priority(), ms = asked.elapsed().as_millis() as u64, "fake gateway served a tick replay");
         Ok(trades)
     }
 
@@ -624,7 +629,6 @@ impl MarketDataProvider for ServesMock {
         self.sent();
         let asked = tokio::time::Instant::now();
         let (instrument, from, to) = (req.instrument.clone(), req.from, req.to);
-        tokio::time::sleep(self.replay_pause).await;
         let minutes: Vec<ProfileMinute> = self
             .mock
             .replay_profile_minutes(req)
@@ -635,8 +639,9 @@ impl MarketDataProvider for ServesMock {
                 ..m
             })
             .collect();
-        if let Some(line) = &self.line {
-            line.send(prints_on_the_wire(&minutes)).await;
+        match &self.line {
+            Some(line) => line.send(prints_on_the_wire(&minutes)).await,
+            None => tokio::time::sleep(self.replay_pause).await,
         }
         self.answered(1, minutes_on_the_wire(&minutes));
         tracing::debug!(%instrument, ?from, ?to, minutes = minutes.len(), ms = asked.elapsed().as_millis() as u64, "fake gateway served volume-profile minutes");

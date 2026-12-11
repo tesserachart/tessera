@@ -45,4 +45,10 @@ provider: string,
  * stretch came from, oldest first (`instrument` above stays the contract asked for). Omitted
  * when every bar is that contract's own.
  */
-contracts?: Array<ContractRun>, };
+contracts?: Array<ContractRun>, 
+/**
+ * True when a `warm` read answered from the bars kept on this machine alone because the charts
+ * on screen were still loading: the bars may stop short of now, so ask again without `warm`
+ * before showing them.
+ */
+keptOnly?: boolean, };
