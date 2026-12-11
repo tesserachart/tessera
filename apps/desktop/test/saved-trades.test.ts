@@ -21,7 +21,13 @@ import {
   readPullForm,
 } from '../src/areas/settings/savedTrades.ts';
 
-const day = (date: string, status: DayStatus) => ({ date, contract: 'NQZ6.CME', source: 'mock', status });
+const day = (date: string, status: DayStatus) => ({
+  date,
+  contract: 'NQZ6.CME',
+  source: 'mock',
+  status,
+  continuous: null,
+});
 
 function pull(over: Partial<PullSummary> = {}): PullSummary {
   return {
@@ -35,6 +41,7 @@ function pull(over: Partial<PullSummary> = {}): PullSummary {
       noTrades: 0,
       outOfReach: 0,
       failed: 0,
+      continuous: 0,
       later: 0,
       waiting: 2,
       prints: 412_331,
@@ -81,6 +88,9 @@ describe('saved trades words', () => {
     expect(pullStateWords(pull({ state: 'cancelled' }))).toBe('Cancelled');
     expect(pullStateWords(pull({ state: 'done' }))).toBe('Done');
     expect(progressWords(pull())).toBe('3 of 5 days · 2 fetched · 1 already saved · 412,331 prints');
+    expect(progressWords(pull({ progress: { ...pull().progress, continuous: 2 } }))).toBe(
+      '3 of 5 days · 2 fetched · 1 already saved · 2 from the continuous series · 412,331 prints',
+    );
   });
 
   it('names the first failed day and its reason', () => {

@@ -21,6 +21,7 @@ fn every_other_second() -> Feed {
         first_answer: Duration::from_millis(20),
         prints_per_sec: None,
         silent_stop: tick_gateway::SILENT_STOP,
+        expired: &[],
     }
 }
 

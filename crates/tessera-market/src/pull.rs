@@ -167,6 +167,12 @@ pub struct PullDay {
     pub source: String,
     /// What happened.
     pub status: DayStatus,
+    /// The connection's continuous symbol (`NQ.CME-RITHMIC`) the day came from instead, because
+    /// the connection refused the dated contract once it expired. That symbol rolls on the
+    /// connection's own schedule, not the volume roll: near a roll it may carry the other month.
+    #[serde(default)]
+    #[ts(type = "string | null")]
+    pub continuous: Option<InstrumentId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,9 +192,11 @@ impl RangePull {
     fn protected(&self) -> HashMap<Contract, BTreeSet<NaiveDate>> {
         let mut out: HashMap<Contract, BTreeSet<NaiveDate>> = HashMap::new();
         for d in &self.days {
-            out.entry(Contract::new(&d.source, &d.contract))
-                .or_default()
-                .insert(d.date);
+            for kept in std::iter::once(&d.contract).chain(&d.continuous) {
+                out.entry(Contract::new(&d.source, kept))
+                    .or_default()
+                    .insert(d.date);
+            }
         }
         out
     }
@@ -277,6 +285,9 @@ pub struct PullProgress {
     pub out_of_reach: u32,
     /// Failed (asked again later).
     pub failed: u32,
+    /// Saved from the connection's continuous symbol because the dated contract expired (also
+    /// counted as fetched or already saved).
+    pub continuous: u32,
     /// Not all sent by the connection yet (asked again later).
     pub later: u32,
     /// Still to fetch.
@@ -333,6 +344,7 @@ pub struct PullSummary {
 pub struct CoverageDay {
     pub date: NaiveDate,
     pub contract: InstrumentId,
+    pub continuous: bool,
     pub prints: Held,
     pub bars: Held,
     pub out_of_reach: bool,
@@ -536,6 +548,7 @@ pub async fn plan_on(
             Some(PullDay {
                 date: s.trade_date,
                 contract,
+                continuous: None,
                 source: conn.id().to_owned(),
                 status: if s.open.0 < reach {
                     DayStatus::OutOfReach
@@ -737,6 +750,14 @@ impl Pulls {
             self.work.clock.now(),
         )
         .await?;
+        let continuous: HashMap<InstrumentId, InstrumentId> = planned
+            .days
+            .iter()
+            .filter_map(|d| {
+                let c = self.work.router.continuous_of(&d.contract)?;
+                Some((d.contract.clone(), c))
+            })
+            .collect();
         let mut minutes: HashMap<(String, InstrumentId), Vec<Span>> = HashMap::new();
         if let Some(bars) = self.work.router.bar_cache() {
             for d in &planned.days {
@@ -763,15 +784,27 @@ impl Pulls {
                 .iter()
                 .map(|d| {
                     let spans = day_spans(calendar, d.date, scope);
-                    let contract = Contract::new(&d.source, &d.contract);
-                    let unsaved: Vec<Span> = spans
-                        .iter()
-                        .flat_map(|w| {
-                            store
-                                .missing(contract.key(), w.start, w.end)
-                                .unwrap_or_else(|_| vec![*w])
-                        })
-                        .collect();
+                    let unsaved_of = |instrument: &InstrumentId| -> Vec<Span> {
+                        let contract = Contract::new(&d.source, instrument);
+                        spans
+                            .iter()
+                            .flat_map(|w| {
+                                store
+                                    .missing(contract.key(), w.start, w.end)
+                                    .unwrap_or_else(|_| vec![*w])
+                            })
+                            .collect()
+                    };
+                    let dated = unsaved_of(&d.contract);
+                    let kept = continuous
+                        .get(&d.contract)
+                        .filter(|_| held(&spans, &dated) == Held::Missing)
+                        .map(|c| (c, unsaved_of(c)))
+                        .filter(|(_, unsaved)| held(&spans, unsaved) != Held::Missing);
+                    let (contract, unsaved, from_continuous) = match kept {
+                        Some((c, unsaved)) => (c.clone(), unsaved, true),
+                        None => (d.contract.clone(), dated, false),
+                    };
                     let covered = minutes
                         .get(&(d.source.clone(), d.contract.clone()))
                         .map_or(&[][..], Vec::as_slice);
@@ -781,7 +814,8 @@ impl Pulls {
                         .collect();
                     CoverageDay {
                         date: d.date,
-                        contract: d.contract.clone(),
+                        contract,
+                        continuous: from_continuous,
                         prints: held(&spans, &unsaved),
                         bars: held(&spans, &unbarred),
                         out_of_reach: d.status == DayStatus::OutOfReach,
@@ -939,6 +973,9 @@ fn summarize(
         ..PullProgress::default()
     };
     for d in &pull.days {
+        if d.continuous.is_some() && d.status.answered() {
+            p.continuous += 1;
+        }
         match &d.status {
             DayStatus::Waiting | DayStatus::Retry { .. } => p.waiting += 1,
             DayStatus::Saved { prints } => {
@@ -1032,7 +1069,7 @@ impl Work {
         self.changed.send_modify(|n| *n += 1);
     }
 
-    fn finish(&self, job: &DayJob, status: DayStatus) {
+    fn finish(&self, job: &DayJob, fetched: Fetched) {
         *self.current.lock() = None;
         if let Some(day) = self
             .jobs
@@ -1041,7 +1078,8 @@ impl Work {
             .and_then(|p| p.days.iter_mut().find(|d| d.date == job.day.date))
             .filter(|d| d.status.pending().is_some())
         {
-            day.status = status;
+            day.status = fetched.status;
+            day.continuous = fetched.continuous.or(day.continuous.take());
         }
         self.bump();
     }
@@ -1295,27 +1333,104 @@ impl Work {
         true
     }
 
-    async fn fetch_day(&self, job: &DayJob) -> Option<DayStatus> {
-        let failed = |reason: String| {
-            Some(DayStatus::Failed {
-                reason,
-                tries: job.tries + 1,
-                at: Some(self.clock.now()),
-            })
-        };
-        let contract = Contract::new(&job.day.source, &job.day.contract);
+    fn failed(&self, job: &DayJob, reason: String) -> DayStatus {
+        DayStatus::Failed {
+            reason,
+            tries: job.tries + 1,
+            at: Some(self.clock.now()),
+        }
+    }
+
+    async fn fetch_day(&self, job: &DayJob) -> Option<Fetched> {
         let spans = day_spans(job.calendar, job.day.date, job.scope);
         self.router.foreground().idle().await;
         if !self.keep_minutes(job, &spans).await {
             return None;
         }
-        self.forget_unheld(&contract, &spans).await;
-        let holes = match self.holes(&contract, &spans).await {
+        let dated = job.day.contract.clone();
+        let refused = match self.on_continuous(job, &spans).await {
+            Ok(Some(continuous)) => return self.fetch_continuous(job, continuous, &spans).await,
+            Ok(None) => match self.fetch_spans(job, &dated, &spans).await? {
+                Asked::Answered(status) => return Some(Fetched::dated(status)),
+                Asked::Expired(why) => why,
+            },
+            Err(e) => return Some(Fetched::dated(self.failed(job, e))),
+        };
+        match self.router.continuous_of(&dated) {
+            Some(continuous) => self.fetch_continuous(job, continuous, &spans).await,
+            None => Some(Fetched::dated(self.failed(job, refused))),
+        }
+    }
+
+    async fn on_continuous(
+        &self,
+        job: &DayJob,
+        spans: &[Span],
+    ) -> Result<Option<InstrumentId>, String> {
+        if let Some(continuous) = &job.day.continuous {
+            return Ok(Some(continuous.clone()));
+        }
+        let Some(continuous) = self.router.continuous_of(&job.day.contract) else {
+            return Ok(None);
+        };
+        let dated = Contract::new(&job.day.source, &job.day.contract);
+        if self.holes(&dated, spans).await? != spans {
+            return Ok(None);
+        }
+        let kept = Contract::new(&job.day.source, &continuous);
+        Ok(self
+            .holes(&kept, spans)
+            .await?
+            .is_empty()
+            .then_some(continuous))
+    }
+
+    async fn fetch_continuous(
+        &self,
+        job: &DayJob,
+        continuous: InstrumentId,
+        spans: &[Span],
+    ) -> Option<Fetched> {
+        self.remember_continuous(job, &continuous).await;
+        let status = match self.fetch_spans(job, &continuous, spans).await? {
+            Asked::Answered(status) => status,
+            Asked::Expired(why) => return Some(Fetched::dated(self.failed(job, why))),
+        };
+        Some(Fetched {
+            status,
+            continuous: Some(continuous),
+        })
+    }
+
+    async fn remember_continuous(&self, job: &DayJob, continuous: &InstrumentId) {
+        let dated = Contract::new(&job.day.source, &job.day.contract);
+        let (id, source) = (continuous.clone(), job.day.source.clone());
+        let _ = self
+            .blocking(move |s| {
+                if let Some(listing) = s.contract(&dated) {
+                    let (instrument, spec) = continuous_listing(listing, &id);
+                    s.remember_contract(&source, &instrument, &spec);
+                }
+                Ok(())
+            })
+            .await;
+    }
+
+    async fn fetch_spans(
+        &self,
+        job: &DayJob,
+        instrument: &InstrumentId,
+        spans: &[Span],
+    ) -> Option<Asked> {
+        let failed = |reason: String| Some(Asked::Answered(self.failed(job, reason)));
+        let contract = Contract::new(&job.day.source, instrument);
+        self.forget_unheld(&contract, spans).await;
+        let holes = match self.holes(&contract, spans).await {
             Ok(h) => h,
             Err(e) => return failed(e),
         };
         if holes.is_empty() {
-            return Some(DayStatus::AlreadySaved);
+            return Some(Asked::Answered(DayStatus::AlreadySaved));
         }
         let mut had_some = holes != spans;
         let pieces = pieces(&holes);
@@ -1346,9 +1461,10 @@ impl Work {
                 continue;
             };
             let ask = Span::new(first.start, last.end);
-            let rows = match saved::ask(&self.router, &job.day.contract, ask).await {
+            let rows = match saved::ask(&self.router, instrument, ask).await {
                 Ok(rows) => rows,
                 Err(_) if self.blocked(job).is_some() => continue,
+                Err(e @ MarketError::Expired(_)) => return Some(Asked::Expired(e.to_string())),
                 Err(e) => return failed(e.to_string()),
             };
             fetched += rows.len() as u64;
@@ -1363,23 +1479,63 @@ impl Work {
             n += k;
             self.progress(job, n, pieces.len(), k);
         }
-        self.forget_unheld(&contract, &spans).await;
-        match self.holes(&contract, &spans).await {
+        self.forget_unheld(&contract, spans).await;
+        match self.holes(&contract, spans).await {
             Ok(left) if !left.is_empty() => {
-                return Some(DayStatus::Later {
+                return Some(Asked::Answered(DayStatus::Later {
                     tries: job.tries + 1,
                     at: self.clock.now(),
-                });
+                }));
             }
             Ok(_) => {}
             Err(e) => return failed(e),
         }
-        Some(if fetched == 0 && !had_some {
+        Some(Asked::Answered(if fetched == 0 && !had_some {
             DayStatus::NoTrades
         } else {
             DayStatus::Saved { prints: fetched }
-        })
+        }))
     }
+}
+
+struct Fetched {
+    status: DayStatus,
+    continuous: Option<InstrumentId>,
+}
+
+impl Fetched {
+    fn dated(status: DayStatus) -> Self {
+        Self {
+            status,
+            continuous: None,
+        }
+    }
+}
+
+enum Asked {
+    Answered(DayStatus),
+    Expired(String),
+}
+
+fn continuous_listing(
+    (mut instrument, mut spec): (Instrument, ContractSpec),
+    id: &InstrumentId,
+) -> (Instrument, ContractSpec) {
+    let root = instrument
+        .root
+        .clone()
+        .unwrap_or_else(|| id.symbol().to_owned());
+    instrument.id = id.clone();
+    instrument.symbol = id.symbol().to_owned();
+    instrument.name = format!("{root} continuous");
+    instrument.expiry = None;
+    instrument.is_front = false;
+    instrument.tradable = false;
+    spec.instrument = id.clone();
+    spec.expiry = None;
+    spec.last_trade = None;
+    spec.roll_date = None;
+    (instrument, spec)
 }
 
 async fn run(work: Arc<Work>) {
@@ -1397,11 +1553,11 @@ async fn run(work: Arc<Work>) {
             continue;
         };
         match line::behind(work.fetch_day(&job)).await {
-            Some(status) => {
-                if let DayStatus::Failed { reason, .. } = &status {
+            Some(fetched) => {
+                if let DayStatus::Failed { reason, .. } = &fetched.status {
                     tracing::warn!(pull = %job.pull, date = %job.day.date, %reason, "a pulled day failed");
                 }
-                work.finish(&job, status);
+                work.finish(&job, fetched);
             }
             None => *work.current.lock() = None,
         }

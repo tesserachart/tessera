@@ -10,9 +10,16 @@ export type CoverageDay = {
  */
 date: string, 
 /**
- * The dated contract that day (the front month, for a root).
+ * The dated contract that day (the front month, for a root), or the connection's
+ * continuous symbol when its prints came from there.
  */
 contract: string, 
+/**
+ * Its prints came from the connection's continuous symbol, because the connection refused
+ * the dated contract once it expired. That symbol rolls on the connection's own schedule:
+ * near a roll it may carry the other month.
+ */
+continuous: boolean, 
 /**
  * Its prints (each trade with its aggressor side).
  */

@@ -648,6 +648,7 @@ impl OrdersService {
         let plain = |e: MarketError| match e {
             MarketError::Unavailable(w)
             | MarketError::Unsupported(w)
+            | MarketError::Expired(w)
             | MarketError::InvalidRequest(w)
             | MarketError::UnknownInstrument(w) => ToolError::unavailable(w),
         };
@@ -733,6 +734,7 @@ impl OrdersService {
                     Err(
                         MarketError::Unavailable(w)
                         | MarketError::Unsupported(w)
+                        | MarketError::Expired(w)
                         | MarketError::InvalidRequest(w),
                     ) => Err(w),
                 }

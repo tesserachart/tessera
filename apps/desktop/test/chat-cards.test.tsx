@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { DataCoverageCard } from '../src/analyst/cards/DataCoverageCard.tsx';
 import {
   count,
+  dayTitle,
   downloadState,
   downloadWords,
   gaps,
@@ -22,6 +23,7 @@ const day = (
 ): CoverageDay => ({
   date,
   contract: 'NQZ6.CME',
+  continuous: false,
   prints,
   bars,
   outOfReach: false,
@@ -63,6 +65,16 @@ describe('the data coverage card', () => {
     expect(gaps(DAYS, 'prints').map(runWords)).toEqual(['Oct 19 – Oct 21 (3 days)', 'Oct 23']);
     expect(laneMark(count(DAYS, 'bars'))).toBe('partial');
     expect(laneMark(count([day('2026-10-22', 'saved')], 'prints'))).toBe('done');
+  });
+
+  it('says which days came from the continuous series', () => {
+    const continuous = { ...day('2026-07-01', 'saved', 'missing'), contract: 'NQ.CME', continuous: true };
+    const days = [continuous, day('2026-07-02', 'saved')];
+    expect(dayTitle(continuous)).toBe('Jul 1 · NQ.CME · from the continuous series · prints saved · bars missing');
+    expect(dayTitle(days[1]!)).toBe('Jul 2 · NQZ6.CME · prints saved · bars saved');
+    render(<DataCoverageCard body={{ ...coverage('NQ'), days }} actions={null} />);
+    expect(screen.getByText('2 of 2 days saved · 1 from the continuous series')).toBeTruthy();
+    expect(screen.getByText('1 of 2 days saved · 1 missing')).toBeTruthy();
   });
 
   it('shows every day of each lane and what is missing', () => {

@@ -32,6 +32,7 @@ pub struct Feed {
     pub first_answer: Duration,
     pub prints_per_sec: Option<f64>,
     pub silent_stop: usize,
+    pub expired: &'static [&'static str],
 }
 
 impl Feed {
@@ -142,6 +143,16 @@ fn tick_row(req: &RequestTickBarReplay, second: i64, k: u32, of: u32) -> Message
     frame(&r)
 }
 
+pub const EXPIRED_REFUSAL: [&str; 2] = ["7", "reference data not available"];
+
+fn expired_refusal(req: &RequestTickBarReplay) -> Message {
+    let mut end = ResponseTickBarReplay::default();
+    end.template_id = 207;
+    end.user_msg = req.user_msg.clone();
+    end.rp_code = EXPIRED_REFUSAL.map(String::from).to_vec();
+    frame(&end)
+}
+
 fn end_marker(req: &RequestTickBarReplay) -> Message {
     let mut end = ResponseTickBarReplay::default();
     end.template_id = 207;
@@ -155,6 +166,14 @@ where
     S: futures::Sink<Message> + Unpin,
 {
     tokio::time::sleep(feed.first_answer).await;
+    if req
+        .symbol
+        .as_deref()
+        .is_some_and(|s| feed.expired.contains(&s))
+    {
+        out.send(expired_refusal(req)).await.ok()?;
+        return Some(0);
+    }
     let (from, to) = (
         i64::from(req.start_index.unwrap_or(0)),
         i64::from(req.finish_index.unwrap_or(0)),

@@ -585,7 +585,9 @@ impl BarCache {
                     for chunk in chunks(s.base, hole) {
                         match self.fetch(conn, s, cal, chunk).await {
                             Ok(_) => {}
-                            Err(Failure::Market(MarketError::Unsupported(why))) => {
+                            Err(Failure::Market(
+                                MarketError::Unsupported(why) | MarketError::Expired(why),
+                            )) => {
                                 info!(instrument = %s.instrument, %why, "older bars were refused; answering with the bars found");
                                 return Ok(found);
                             }
@@ -1043,7 +1045,7 @@ impl BarCache {
         );
         let found = match line::ranked(lock.rank(), self.fetch(&conn, &s, cal, chunk)).await {
             Ok(n) => n,
-            Err(Failure::Market(MarketError::Unsupported(why))) => {
+            Err(Failure::Market(MarketError::Unsupported(why) | MarketError::Expired(why))) => {
                 info!(instrument = %id, from = %Timestamp(chunk.start), %why, "background history fill: the connection refused older bars");
                 run.floor = Some(chunk.end);
                 return Ok(Step::Done);

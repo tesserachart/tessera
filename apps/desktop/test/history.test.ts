@@ -171,6 +171,7 @@ describe('the status bar’s view of the pulls', () => {
         noTrades: 0,
         outOfReach: 0,
         failed: 2,
+        continuous: 0,
         later: 0,
         waiting: 0,
         prints: 9,

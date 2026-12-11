@@ -132,8 +132,14 @@ pub struct CoverageDownload {
 pub struct CoverageDay {
     /// The trade date, `YYYY-MM-DD`.
     pub date: String,
-    /// The dated contract that day (the front month, for a root).
+    /// The dated contract that day (the front month, for a root), or the connection's
+    /// continuous symbol when its prints came from there.
     pub contract: String,
+    /// Its prints came from the connection's continuous symbol, because the connection refused
+    /// the dated contract once it expired. That symbol rolls on the connection's own schedule:
+    /// near a roll it may carry the other month.
+    #[serde(default)]
+    pub continuous: bool,
     /// Its prints (each trade with its aggressor side).
     pub prints: Held,
     /// Its 1-minute bars.

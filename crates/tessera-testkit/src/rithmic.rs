@@ -522,6 +522,10 @@ impl MarketDataProvider for ServesMock {
         self.mock.contract_for(want).await
     }
 
+    fn continuous_of(&self, contract: &InstrumentId) -> Option<InstrumentId> {
+        self.mock.continuous_of(contract)
+    }
+
     async fn get_bars(&self, req: BarsRequest) -> Result<BarSeries, MarketError> {
         self.up()?;
         self.replays.push_bars(&req);

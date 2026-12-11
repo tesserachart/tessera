@@ -21,4 +21,10 @@ source: string,
 /**
  * What happened.
  */
-status: DayStatus, };
+status: DayStatus, 
+/**
+ * The connection's continuous symbol (`NQ.CME-RITHMIC`) the day came from instead, because
+ * the connection refused the dated contract once it expired. That symbol rolls on the
+ * connection's own schedule, not the volume roll: near a roll it may carry the other month.
+ */
+continuous: string | null, };

@@ -69,6 +69,7 @@ export function progressWords(p: PullSummary): string {
   const out = [`${count(done)} of ${plural(g.days, 'day')}`];
   if (g.saved) out.push(`${count(g.saved)} fetched`);
   if (g.alreadySaved) out.push(`${count(g.alreadySaved)} already saved`);
+  if (g.continuous) out.push(`${count(g.continuous)} from the continuous series`);
   if (g.noTrades) out.push(`${count(g.noTrades)} without trades`);
   if (g.outOfReach) out.push(`${count(g.outOfReach)} older than the connection keeps`);
   if (g.later) out.push(`${count(g.later)} not all sent yet`);

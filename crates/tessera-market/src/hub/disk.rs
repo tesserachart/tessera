@@ -588,7 +588,11 @@ async fn pull(
             }
             Err(e) => {
                 tracing::info!(%id, error = %e, "the connection gave no older trades");
-                if matches!(e, crate::provider::MarketError::Unsupported(_)) {
+                if matches!(
+                    e,
+                    crate::provider::MarketError::Unsupported(_)
+                        | crate::provider::MarketError::Expired(_)
+                ) {
                     disk.remember_refused(chunk);
                 }
                 f.reach.lock().refuse(chunk.end);

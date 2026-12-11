@@ -471,6 +471,18 @@ fn expired_contracts(
     out
 }
 
+fn continuous_fronts(catalog: &Catalog) -> HashMap<InstrumentId, InstrumentId> {
+    catalog
+        .products()
+        .iter()
+        .filter_map(|p| {
+            let front = &catalog.front_contract(&p.root)?.instrument;
+            let continuous = InstrumentId::from_parts(&p.root, Some(&front.exchange));
+            Some((continuous, front.id.clone()))
+        })
+        .collect()
+}
+
 struct Inner {
     config: MockConfig,
     catalog: Catalog,
@@ -478,6 +490,7 @@ struct Inner {
     drivers: RwLock<HashMap<DriverId, DriverState>>,
     series: HashMap<InstrumentId, Arc<RwLock<Series>>>,
     expired: HashMap<InstrumentId, Expired>,
+    continuous: HashMap<InstrumentId, InstrumentId>,
     order: Vec<InstrumentId>,
     events: broadcast::Sender<MarketEvent>,
     live: Mutex<LiveState>,
@@ -660,6 +673,7 @@ impl MockMarket {
             .collect();
 
         let expired = expired_contracts(&catalog, &series);
+        let continuous = continuous_fronts(&catalog);
         let (events, _) = broadcast::channel(16_384);
         Self {
             inner: Arc::new(Inner {
@@ -673,6 +687,7 @@ impl MockMarket {
                 drivers: RwLock::new(drivers),
                 series,
                 expired,
+                continuous,
                 order,
                 events,
                 last_event: AtomicI64::new(now.0),
@@ -745,6 +760,22 @@ impl MockMarket {
     }
 
     pub fn trades(&self, req: &TradesRequest) -> Result<Vec<Trade>, MarketError> {
+        if self.inner.expired.contains_key(&req.instrument) {
+            return Err(MarketError::Expired(format!(
+                "the mock market no longer serves the expired {}",
+                req.instrument
+            )));
+        }
+        if let Some(front) = self.inner.continuous.get(&req.instrument) {
+            let mut out = self.trades(&TradesRequest {
+                instrument: front.clone(),
+                ..req.clone()
+            })?;
+            for t in &mut out {
+                t.instrument = req.instrument.clone();
+            }
+            return Ok(out);
+        }
         let from = req.from.map_or(i64::MIN, |t| t.0);
         let to = req.to.map_or(i64::MAX, |t| t.0);
         let s = self.series(&req.instrument)?.read();
@@ -1259,6 +1290,15 @@ impl MarketDataProvider for MockMarket {
 
     fn keeps_trade_history(&self) -> bool {
         self.inner.config.keeps_trade_history
+    }
+
+    fn continuous_of(&self, contract: &InstrumentId) -> Option<InstrumentId> {
+        let dated = match self.inner.expired.get(contract) {
+            Some(e) => &e.instrument,
+            None => &self.inner.catalog.get(contract)?.instrument,
+        };
+        let id = InstrumentId::from_parts(dated.root.as_deref()?, Some(&dated.exchange));
+        self.inner.continuous.contains_key(&id).then_some(id)
     }
 
     fn capabilities(&self) -> MarketCapabilities {

@@ -35,11 +35,16 @@ export function laneMark(c: LaneCount): ChatCardMark {
   return 'partial';
 }
 
-export function laneWords(c: LaneCount): string {
+export function fromContinuous(days: readonly CoverageDay[], lane: Lane): number {
+  return lane === 'prints' ? days.filter((d) => d.continuous && d.prints !== 'missing').length : 0;
+}
+
+export function laneWords(c: LaneCount, continuous = 0): string {
   const total = c.saved + c.partial + c.missing;
   const parts = [`${String(c.saved)} of ${String(total)} days saved`];
   if (c.partial) parts.push(`${String(c.partial)} in part`);
   if (c.missing) parts.push(`${String(c.missing)} missing`);
+  if (continuous) parts.push(`${String(continuous)} from the continuous series`);
   return parts.join(' · ');
 }
 
@@ -79,7 +84,8 @@ export function spanWords(c: DataCoverage): string {
 
 export function dayTitle(d: CoverageDay): string {
   const word: Record<Held, string> = { saved: 'saved', partial: 'in part', missing: 'missing' };
-  const said = `${dayWords(d.date)} · ${d.contract} · prints ${word[d.prints]} · bars ${word[d.bars]}`;
+  const source = d.continuous ? `${d.contract} · from the continuous series` : d.contract;
+  const said = `${dayWords(d.date)} · ${source} · prints ${word[d.prints]} · bars ${word[d.bars]}`;
   return d.note && d.prints !== 'saved' ? `${said} · ${d.note}` : said;
 }
 

@@ -276,7 +276,7 @@ where
         }
         let got = match fetch(slice).await {
             Ok(got) => got,
-            Err(MarketError::Unsupported(why)) if rounds > 0 => {
+            Err(MarketError::Unsupported(why) | MarketError::Expired(why)) if rounds > 0 => {
                 info!(found = raw.len(), %why, "rithmic history: older bars were refused; returning what was found");
                 return Ok(finish(raw));
             }
@@ -434,12 +434,28 @@ async fn replay_pages(
     Ok(out)
 }
 
+const EXPIRED_CONTRACT_CODE: &str = "7";
+const EXPIRED_CONTRACT_WORDS: &str = "reference data not available";
+
+fn refused_as_expired(code: Option<&str>, message: Option<&str>) -> bool {
+    code.map(str::trim) == Some(EXPIRED_CONTRACT_CODE)
+        && message.is_some_and(|m| m.to_ascii_lowercase().contains(EXPIRED_CONTRACT_WORDS))
+}
+
 fn replay_failure(session: &Session, replay: &str, e: &RithmicError) -> MarketError {
     match e {
-        RithmicError::RequestRejected(r) => MarketError::Unsupported(session.redact(format!(
-            "Rithmic refused the {replay}: {}",
-            refusal_words(r.code.as_deref(), r.message.as_deref())
-        ))),
+        RithmicError::RequestRejected(r) => {
+            let (code, message) = (r.code.as_deref(), r.message.as_deref());
+            let words = session.redact(format!(
+                "Rithmic refused the {replay}: {}",
+                refusal_words(code, message)
+            ));
+            if refused_as_expired(code, message) {
+                MarketError::Expired(words)
+            } else {
+                MarketError::Unsupported(words)
+            }
+        }
         other => MarketError::Unavailable(session.redact(other)),
     }
 }
@@ -709,6 +725,17 @@ impl MarketDataProvider for RithmicMarket {
         instrument: &InstrumentId,
     ) -> Result<(Instrument, ContractSpec), MarketError> {
         self.load_spec(instrument).await
+    }
+
+    fn continuous_of(&self, contract: &InstrumentId) -> Option<InstrumentId> {
+        let (symbol, exchange) = self.key(contract).ok()?;
+        let root = symbols::continuous_symbol(&symbol, Self::year())?;
+        if let Some(grid) = self.session.feeds.grid(&(symbol, exchange.clone())) {
+            self.session
+                .feeds
+                .set_grid(&(root.clone(), exchange.clone()), grid);
+        }
+        Some(symbols::instrument_id(&root, &exchange))
     }
 
     async fn contract_for(

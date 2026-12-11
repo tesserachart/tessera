@@ -6,6 +6,7 @@ import {
   dayTitle,
   downloadState,
   downloadWords,
+  fromContinuous,
   gaps,
   laneMark,
   laneWords,
@@ -56,7 +57,12 @@ export function DataCoverageCard({ body, actions }: { body: DataCoverage; action
         const c = count(body.days, lane);
         const fetching = lane === 'prints' && body.download?.state === 'running';
         return (
-          <ChatCardRow key={lane} mark={fetching ? 'running' : laneMark(c)} label={label} value={laneWords(c)}>
+          <ChatCardRow
+            key={lane}
+            mark={fetching ? 'running' : laneMark(c)}
+            label={label}
+            value={laneWords(c, fromContinuous(body.days, lane))}
+          >
             <Days body={body} lane={lane} />
           </ChatCardRow>
         );

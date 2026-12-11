@@ -29,6 +29,11 @@ outOfReach: number,
  */
 failed: number, 
 /**
+ * Saved from the connection's continuous symbol because the dated contract expired (also
+ * counted as fetched or already saved).
+ */
+continuous: number, 
+/**
  * Not all sent by the connection yet (asked again later).
  */
 later: number, 

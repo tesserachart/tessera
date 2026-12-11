@@ -87,7 +87,7 @@ pub fn market_error(e: MarketError) -> ToolError {
         MarketError::UnknownInstrument(s) => ToolError::not_found(format!(
             "unknown instrument {s}; try market.search_instruments"
         )),
-        MarketError::Unsupported(s) => ToolError::unsupported(s),
+        MarketError::Unsupported(s) | MarketError::Expired(s) => ToolError::unsupported(s),
         MarketError::Unavailable(s) => ToolError::unavailable(s),
         MarketError::InvalidRequest(s) => ToolError::invalid_input(s),
     }

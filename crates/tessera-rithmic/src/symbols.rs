@@ -71,6 +71,10 @@ pub fn parse_contract(code: &str, reference_year: i32) -> Option<FuturesContract
     Some(c)
 }
 
+pub fn continuous_symbol(contract: &str, reference_year: i32) -> Option<String> {
+    parse_contract(contract, reference_year).map(|c| c.root)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Wanted {
     Root(&'static Product),
@@ -226,6 +230,14 @@ mod tests {
             parse_instrument_id(&InstrumentId::new("CLX6.NYMEX-RITHMIC").unwrap()),
             Some(("CLX6".into(), "NYMEX".into()))
         );
+    }
+
+    #[test]
+    fn a_dated_contract_names_its_roots_continuous_symbol() {
+        assert_eq!(continuous_symbol("NQU6", 2026).as_deref(), Some("NQ"));
+        assert_eq!(continuous_symbol("CLQ6", 2026).as_deref(), Some("CL"));
+        assert_eq!(continuous_symbol("MNQZ6", 2026).as_deref(), Some("MNQ"));
+        assert_eq!(continuous_symbol("NQ", 2026), None);
     }
 
     #[test]

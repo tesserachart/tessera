@@ -32,6 +32,7 @@ const failedPull = (root: string, failed: number): PullSummary =>
       noTrades: 0,
       outOfReach: 0,
       failed,
+      continuous: 0,
       later: 0,
       waiting: 0,
       prints: 9,

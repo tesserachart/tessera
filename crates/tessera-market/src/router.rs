@@ -777,6 +777,13 @@ impl MarketDataProvider for MarketRouter {
         self.route(instrument).ok()?.last_message_for(instrument)
     }
 
+    fn continuous_of(&self, contract: &InstrumentId) -> Option<InstrumentId> {
+        let owner = self.route(contract).ok()?;
+        let continuous = owner.continuous_of(contract)?;
+        self.bind(&continuous, owner.id());
+        Some(continuous)
+    }
+
     fn display_name(&self) -> &str {
         "Market data"
     }

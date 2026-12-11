@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use tessera_core::market::{Aggressor, AggressorSource};
 use tessera_core::time::Timestamp;
 use tessera_market::line;
-use tessera_market::{MarketDataProvider, TradesRequest};
+use tessera_market::{MarketDataProvider, MarketError, TradesRequest};
 use tessera_rithmic::history::TickPace;
 use tessera_rithmic::symbols;
 
@@ -25,6 +25,7 @@ fn steady(prints_per_sec: u32) -> Feed {
         first_answer: Duration::from_millis(40),
         prints_per_sec: None,
         silent_stop: tick_gateway::SILENT_STOP,
+        expired: &[],
     }
 }
 
@@ -256,5 +257,39 @@ async fn a_server_that_stops_every_reply_below_our_cap_still_gives_the_whole_spa
             seen.asked.len()
         );
     }
+    market.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_expired_contract_refused_by_its_replay_reads_from_the_roots_continuous_symbol() {
+    let feed = Feed {
+        expired: &["NQU6"],
+        ..steady(10)
+    };
+    let gw = Gateway::start(feed.clone()).await;
+    let market = gw.market();
+    market.reconnect().await.unwrap();
+    let dated = ask("NQU6");
+    let refused = market.replay_trades(dated.clone()).await;
+    assert!(
+        matches!(&refused, Err(MarketError::Expired(why)) if why.contains("(code 7)")),
+        "{refused:?}"
+    );
+
+    let continuous = market
+        .continuous_of(&dated.instrument)
+        .expect("a dated contract names its root's continuous symbol");
+    assert_eq!(continuous, symbols::instrument_id("NQ", "CME"));
+    let got = market
+        .replay_trades(TradesRequest {
+            instrument: continuous,
+            ..dated
+        })
+        .await
+        .unwrap();
+    exactly_the_feed(&feed, &got);
+
+    let listed = market.replay_trades(ask("NQZ6")).await.unwrap();
+    exactly_the_feed(&feed, &listed);
     market.shutdown().await;
 }

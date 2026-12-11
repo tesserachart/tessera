@@ -39,6 +39,7 @@ export function pull(root: string, done: number, over: Partial<PullSummary> = {}
       noTrades: 0,
       outOfReach: 0,
       failed: 0,
+      continuous: 0,
       later: 0,
       waiting: 5 - done,
       prints: 0,
@@ -46,7 +47,9 @@ export function pull(root: string, done: number, over: Partial<PullSummary> = {}
     current: { date: '2026-10-28', piecesDone: 1, pieces: 4, waitingFor: null, waitingWhy: null },
     etaSeconds: null,
     auto: false,
-    days: [{ date: WEEK.to, contract: `${root}Z6.CME`, source: 'rithmic', status: { kind: 'waiting' } }],
+    days: [
+      { date: WEEK.to, contract: `${root}Z6.CME`, source: 'rithmic', status: { kind: 'waiting' }, continuous: null },
+    ],
     ...over,
   };
 }

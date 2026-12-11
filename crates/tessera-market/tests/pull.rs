@@ -129,6 +129,9 @@ impl MarketDataProvider for Counting {
     fn keeps_trade_history(&self) -> bool {
         true
     }
+    fn continuous_of(&self, contract: &InstrumentId) -> Option<InstrumentId> {
+        self.inner.continuous_of(contract)
+    }
     async fn get_trades(&self, req: TradesRequest) -> Result<Vec<Trade>, MarketError> {
         let span = Span::new(req.from.unwrap().0, req.to.unwrap().0);
         self.asked_as.lock().push(line::priority());
@@ -906,6 +909,120 @@ async fn a_root_pull_takes_each_day_from_that_days_front_month() {
     }
     assert!(planned.days.iter().any(|d| d.date < roll));
     assert!(rig.feed.asked().is_empty(), "planning asks no prints");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_day_whose_expired_contract_is_refused_comes_from_the_continuous_series() {
+    let rig = Rig::memory();
+    let pulls = rig.pulls().await;
+    let roll = cme_equity_index_roll_date(cme_equity_index_expiry(2026, FuturesMonth::U));
+    let req = rth(
+        "NQ",
+        roll - chrono::Duration::days(3),
+        roll + chrono::Duration::days(3),
+    );
+    let pull = pulls.start(req.clone()).await.unwrap();
+    settled(&pulls).await;
+    let done = pulls.summary(&pull.id).unwrap();
+    let (before, after): (Vec<_>, Vec<_>) = done.days.iter().partition(|d| d.date < roll);
+    assert!(!before.is_empty() && !after.is_empty());
+    let nqu6 = InstrumentId::new("NQU6.CME").unwrap();
+    let continuous = InstrumentId::new("NQ.CME").unwrap();
+    let asked = rig.feed.asked.lock().clone();
+    let asked_for = |d: NaiveDate| -> Vec<InstrumentId> {
+        let mut on: Vec<InstrumentId> = asked
+            .iter()
+            .filter(|(_, s)| CAL.trade_date(Timestamp(s.start)) == d)
+            .map(|(i, _)| i.clone())
+            .collect();
+        on.dedup();
+        on
+    };
+    for d in &before {
+        assert_eq!(
+            d.contract, nqu6,
+            "{}: the roll still names the dated contract",
+            d.date
+        );
+        assert_eq!(d.continuous.as_ref(), Some(&continuous), "{}", d.date);
+        assert!(
+            matches!(d.status, DayStatus::Saved { prints } if prints > 0),
+            "{d:?}"
+        );
+        assert_eq!(
+            asked_for(d.date),
+            vec![nqu6.clone(), continuous.clone()],
+            "{}: the dated contract is asked first, the continuous series only once it is refused",
+            d.date
+        );
+        let spans = day_spans(CAL, d.date, Scope::Rth);
+        let kept = Contract::new("mock", &continuous);
+        assert!(
+            spans.iter().all(|w| rig
+                .saved
+                .store()
+                .missing(kept.key(), w.start, w.end)
+                .unwrap()
+                .is_empty()),
+            "{}: saved whole under the continuous symbol, not the dated contract",
+            d.date
+        );
+    }
+    for d in &after {
+        assert_eq!(d.contract.as_str(), NQZ6);
+        assert_eq!(
+            d.continuous, None,
+            "{}: a listed contract's day stays on it",
+            d.date
+        );
+        assert_eq!(asked_for(d.date), vec![d.contract.clone()], "{}", d.date);
+    }
+    assert_eq!(done.progress.continuous, before.len() as u32);
+    assert_eq!(done.progress.failed, 0);
+
+    let coverage = pulls.coverage(&req).await.unwrap();
+    for c in &coverage {
+        assert_eq!(c.prints, tessera_protocol::cards::Held::Saved, "{}", c.date);
+        assert_eq!(c.continuous, c.date < roll, "{}", c.date);
+        if c.continuous {
+            assert_eq!(c.contract, continuous);
+        }
+    }
+
+    let before_again = rig.feed.asked().len();
+    pulls
+        .start(rth("NQ", roll - chrono::Duration::days(1), roll))
+        .await
+        .unwrap();
+    settled(&pulls).await;
+    assert_eq!(
+        rig.feed.asked().len(),
+        before_again,
+        "a day kept from the continuous series asks nothing again, not even the refused contract"
+    );
+
+    let out = tempfile::tempdir().unwrap();
+    let exported = export_trades(
+        rig.saved.store(),
+        &ExportTradesInput {
+            instrument: "NQ".into(),
+            from: req.from,
+            to: req.to,
+            scope: Scope::Rth,
+            dir: out.path().display().to_string(),
+            source: None,
+        },
+    )
+    .unwrap();
+    assert!(exported.missing.is_empty(), "{:?}", exported.missing);
+    for f in &exported.files {
+        let want = if f.date < roll {
+            &continuous
+        } else {
+            &after[0].contract
+        };
+        assert_eq!(&f.contract, want.as_str(), "{}", f.date);
+    }
 }
 
 fn read_csv(path: &Path) -> Vec<(i64, String, String, i8)> {

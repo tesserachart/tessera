@@ -901,7 +901,9 @@ async fn history(
         };
         out = match router.get_trades(req).await {
             Ok(t) => t,
-            Err(MarketError::Unsupported(_) | MarketError::Unavailable(_)) => {
+            Err(
+                MarketError::Unsupported(_) | MarketError::Expired(_) | MarketError::Unavailable(_),
+            ) => {
                 unknown_before = Some(older_to.unwrap_or(Timestamp(i64::MAX)));
                 flow.map_or_else(Vec::new, |f| f.tape.lock().read(0, from, older_to, want))
             }
@@ -1268,7 +1270,7 @@ async fn fill_step(
     let rows = match saved::ask(router, id, span).await {
         Ok(rows) => rows,
         Err(e) => {
-            if matches!(e, MarketError::Unsupported(_)) {
+            if matches!(e, MarketError::Unsupported(_) | MarketError::Expired(_)) {
                 disk.remember_refused(span);
             }
             return Err(e);

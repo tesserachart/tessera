@@ -661,6 +661,7 @@ fn coverage_card(
                 .map(|d| CoverageDay {
                     date: d.date.to_string(),
                     contract: d.contract.to_string(),
+                    continuous: d.continuous,
                     prints: d.prints,
                     bars: d.bars,
                     out_of_reach: d.out_of_reach,
@@ -711,6 +712,10 @@ fn follow(
             };
             if d.status.answered() {
                 day.prints = Kept::Saved;
+            }
+            if let Some(continuous) = &d.continuous {
+                day.contract = continuous.to_string();
+                day.continuous = true;
             }
             match d.status {
                 DayStatus::Saved { .. } | DayStatus::NoTrades => {
@@ -883,7 +888,8 @@ mod tests {
             "request": {"instrument": instrument, "from": from, "to": from, "scope": "rth"},
             "state": state,
             "progress": {"days": days.len(), "saved": 0, "alreadySaved": 0, "noTrades": 0,
-                         "outOfReach": 0, "failed": 0, "later": 0, "waiting": 0, "prints": 0},
+                         "outOfReach": 0, "failed": 0, "continuous": 0, "later": 0, "waiting": 0,
+                         "prints": 0},
             "current": null,
             "etaSeconds": null,
             "days": days,

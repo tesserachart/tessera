@@ -14,6 +14,8 @@ pub enum MarketError {
     UnknownInstrument(String),
     #[error("unsupported: {0}")]
     Unsupported(String),
+    #[error("expired: {0}")]
+    Expired(String),
     #[error("unavailable: {0}")]
     Unavailable(String),
     #[error("invalid request: {0}")]
@@ -302,6 +304,10 @@ pub trait MarketDataProvider: Send + Sync + 'static {
 
     fn keeps_trade_history(&self) -> bool {
         false
+    }
+
+    fn continuous_of(&self, _contract: &InstrumentId) -> Option<InstrumentId> {
+        None
     }
 
     fn cache_bars(&self) -> bool {
