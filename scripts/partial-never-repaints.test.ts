@@ -12,8 +12,14 @@ const DRAWS_THE_WHOLE_ANSWER = `export function follow(refill: { ask(...a: unkno
 }
 `;
 
+const syntaxLint = new ESLint({
+  cwd: repo,
+  ruleFilter: ({ ruleId }) => ruleId === 'no-restricted-syntax',
+  overrideConfig: { languageOptions: { parserOptions: { projectService: false } } },
+});
+
 async function partialRepaints(code: string, filePath: string): Promise<number> {
-  const [result] = await new ESLint({ cwd: repo }).lintText(code, { filePath: join(repo, filePath) });
+  const [result] = await syntaxLint.lintText(code, { filePath: join(repo, filePath) });
   return (result?.messages ?? []).filter(
     (m) => m.ruleId === 'no-restricted-syntax' && m.message.startsWith('Partial is fine'),
   ).length;
