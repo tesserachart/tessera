@@ -913,6 +913,23 @@ impl Frame {
         self.put_flow(&flows, true)
     }
 
+    pub fn forget_flow(&mut self, from: i64, to: i64) {
+        let BarKind::Time(tf) = self.grid().bars else {
+            return;
+        };
+        let forgotten: Vec<(i64, Flow)> = self
+            .rows
+            .iter()
+            .filter(|r| r.t < to && r.t.saturating_add(tf.nanos()) > from && r.flow.known())
+            .map(|r| (r.t, Flow::UNKNOWN))
+            .collect();
+        if forgotten.is_empty() {
+            return;
+        }
+        self.put_flow(&forgotten, false);
+        self.refill_unknown();
+    }
+
     pub fn refill_unknown(&mut self) {
         self.flow.edits += 1;
         self.flow.filling = false;

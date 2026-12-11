@@ -1242,3 +1242,36 @@ fn a_bar_read_again_after_a_sessions_gap_keeps_the_gap() {
         "the session still counts from the bar its prints are known from"
     );
 }
+
+#[test]
+fn flow_whose_prints_were_rewritten_is_read_again_and_counts_as_before() {
+    let m = market(2, 36, false);
+    let (key, study) = built("delta", json!({"reset": "session"}));
+    let mut f = known_except(&m, 0..0);
+    let (_, before) = cvd_snapshot(&mut f, &key, &study);
+    let gone = 40..46;
+    f.forget_flow(m.bars[gone.start].t.0 + 1, m.bars[gone.end].t.0);
+    let (_, forgotten) = cvd_snapshot(&mut f, &key, &study);
+    for (i, v) in forgotten.iter().enumerate() {
+        assert_eq!(
+            v.is_nan(),
+            gone.contains(&i),
+            "bar {i}: only bars the span touches lose their flow"
+        );
+    }
+    let ask = next_ask(&f).expect("the forgotten bars are asked again");
+    let opens: Vec<i64> = ask.opens.iter().map(|t| t.0).collect();
+    assert_eq!(
+        opens,
+        m.bars[gone.clone()]
+            .iter()
+            .map(|b| b.t.0)
+            .collect::<Vec<_>>()
+    );
+    put_read(&mut f, &ask, read_of(&m, &ask));
+    let (_, again) = cvd_snapshot(&mut f, &key, &study);
+    assert_eq!(
+        again.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        before.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+}

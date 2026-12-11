@@ -211,6 +211,24 @@ impl RangePull {
         self.days.len() > before
     }
 
+    fn reopen_unsaved(&mut self, days: &[CoverageDay]) -> bool {
+        let mut any = false;
+        for d in &mut self.days {
+            let unsaved = days.iter().any(|c| {
+                c.date == d.date
+                    && c.contract == d.contract
+                    && c.source == d.source
+                    && c.prints != Held::Saved
+                    && !c.out_of_reach
+            });
+            if unsaved && d.status.answered() {
+                d.status = DayStatus::Waiting;
+                any = true;
+            }
+        }
+        any
+    }
+
     fn retry_due(&mut self, now: Timestamp) -> bool {
         let mut any = false;
         for d in &mut self.days {
@@ -685,14 +703,16 @@ impl Pulls {
         }
         let id = pull_id(req);
         let known = self.work.jobs.lock().get(&id).map(|p| {
-            (
-                p.state,
-                p.days.iter().map(|d| d.date).collect::<BTreeSet<_>>(),
-            )
+            let planned: BTreeSet<NaiveDate> = p.days.iter().map(|d| d.date).collect();
+            let idle_waiting = p.state != PullState::Running
+                && p.days.iter().any(|d| d.status == DayStatus::Waiting);
+            (p.state, planned, idle_waiting)
         });
         match known {
-            Some((PullState::Cancelled, _)) => return None,
-            Some((_, planned)) if wanted.iter().all(|d| planned.contains(d)) => return None,
+            Some((PullState::Cancelled, ..)) => return None,
+            Some((_, planned, false)) if wanted.iter().all(|d| planned.contains(d)) => {
+                return None;
+            }
             _ => {}
         }
         match self.start_as(req.clone(), true).await {
@@ -727,9 +747,17 @@ impl Pulls {
                 }
             }
         }
+        for d in &planned.days {
+            let contract = Contract::new(&d.source, &d.contract);
+            let spans = day_spans(planned.calendar, d.date, req.scope);
+            self.work
+                .saved
+                .check(&self.work.router, &contract, &spans)
+                .await;
+        }
         let store = Arc::clone(self.work.saved.store());
         let (scope, calendar) = (req.scope, planned.calendar);
-        tokio::task::spawn_blocking(move || {
+        let days: Vec<CoverageDay> = tokio::task::spawn_blocking(move || {
             planned
                 .days
                 .iter()
@@ -763,7 +791,9 @@ impl Pulls {
                 .collect()
         })
         .await
-        .map_err(|e| PullError::Invalid(e.to_string()))
+        .map_err(|e| PullError::Invalid(e.to_string()))?;
+        self.work.reopen_unsaved(scope, &days).await;
+        Ok(days)
     }
 
     pub async fn estimate(
@@ -1160,6 +1190,22 @@ impl Work {
         }
     }
 
+    async fn reopen_unsaved(&self, scope: Scope, days: &[CoverageDay]) {
+        let reopened: Vec<String> = self
+            .jobs
+            .lock()
+            .values_mut()
+            .filter(|p| p.request.scope == scope)
+            .filter_map(|p| p.reopen_unsaved(days).then(|| p.id.clone()))
+            .collect();
+        for id in &reopened {
+            self.persist(id).await;
+        }
+        if !reopened.is_empty() {
+            self.bump();
+        }
+    }
+
     async fn persist(&self, id: &str) {
         let _one = self.disk.lock().await;
         let body = self
@@ -1205,6 +1251,10 @@ impl Work {
             Ok(out)
         })
         .await
+    }
+
+    async fn forget_unheld(&self, contract: &Contract, spans: &[Span]) {
+        self.saved.check(&self.router, contract, spans).await;
     }
 
     async fn keep_minutes(&self, job: &DayJob, spans: &[Span]) -> bool {
@@ -1255,14 +1305,15 @@ impl Work {
         };
         let contract = Contract::new(&job.day.source, &job.day.contract);
         let spans = day_spans(job.calendar, job.day.date, job.scope);
-        let holes = match self.holes(&contract, &spans).await {
-            Ok(h) => h,
-            Err(e) => return failed(e),
-        };
         self.router.foreground().idle().await;
         if !self.keep_minutes(job, &spans).await {
             return None;
         }
+        self.forget_unheld(&contract, &spans).await;
+        let holes = match self.holes(&contract, &spans).await {
+            Ok(h) => h,
+            Err(e) => return failed(e),
+        };
         if holes.is_empty() {
             return Some(DayStatus::AlreadySaved);
         }
@@ -1312,6 +1363,7 @@ impl Work {
             n += k;
             self.progress(job, n, pieces.len(), k);
         }
+        self.forget_unheld(&contract, &spans).await;
         match self.holes(&contract, &spans).await {
             Ok(left) if !left.is_empty() => {
                 return Some(DayStatus::Later {

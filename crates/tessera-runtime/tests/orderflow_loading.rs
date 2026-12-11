@@ -3,13 +3,15 @@ mod common;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use tessera_core::session::SessionCalendar;
 use tessera_core::settle::settle;
 use tessera_core::time::NANOS_PER_MINUTE;
 use tessera_core::{InstrumentId, Origin, Timestamp};
-use tessera_market::saved::Contract;
+use tessera_market::saved::{Contract, by_trade_date};
 use tessera_protocol::tools::ToolErrorCode;
 use tessera_runtime::secrets::Secrets;
 use tessera_runtime::{Runtime, RuntimeConfig, RuntimeHandle};
+use tessera_store::ticks::{Span, TickRow, TickStore};
 use tessera_testkit::rithmic::{self, GOOD_PASSWORD, ReplayLog, SYSTEM, Serves};
 use tessera_testkit::{Fakes, frozen_clock};
 use tessera_tools::Invoker;
@@ -499,6 +501,156 @@ async fn profile_minutes_are_asked_once_and_kept_across_a_restart() {
         replays.asked_minutes(),
         asked,
         "after a restart the saved minutes are not asked again"
+    );
+    h.shutdown().await.unwrap();
+}
+
+fn saved_short_with_whole_coverage(data: &std::path::Path, id: &InstrumentId, hole: Span) {
+    let file = tessera_store::DataDir::new(data).ticks();
+    let contract = Contract::new(rithmic::CONNECTION_ID, id);
+    let (rows, covered) = {
+        let store = TickStore::open(&file).unwrap();
+        let covered = store.covered(contract.key(), i64::MIN, i64::MAX).unwrap();
+        let rows = store.read(contract.key(), i64::MIN, i64::MAX).unwrap();
+        (rows, covered)
+    };
+    for suffix in ["", "-wal", "-shm"] {
+        let mut path = file.clone().into_os_string();
+        path.push(suffix);
+        let _ = std::fs::remove_file(path);
+    }
+    let store = TickStore::open(&file).unwrap();
+    let short: Vec<TickRow> = rows.into_iter().filter(|r| !hole.contains(r.t)).collect();
+    for span in covered {
+        for (date, part) in by_trade_date(SessionCalendar::CmeEquityIndex, span) {
+            store.write(contract.key(), date, &short, part).unwrap();
+        }
+    }
+    assert_eq!(
+        store.missing(contract.key(), hole.start, hole.end).unwrap(),
+        Vec::<Span>::new()
+    );
+    assert!(
+        store
+            .read(contract.key(), hole.start, hole.end)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_hour_saved_short_under_whole_coverage_is_drawn_from_minutes_not_as_empty_bars() {
+    let ask = json!({"instrument": "NQ", "tf": "5m", "limit": 200, "rowTicks": 1});
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let secrets = Secrets::in_memory();
+    let first = ReplayLog::default();
+    let h = start_serving(
+        &data,
+        &secrets,
+        Serves {
+            replay_pause: Duration::ZERO,
+            profile_minutes: false,
+            replays: first.clone(),
+            ..Serves::default()
+        },
+    )
+    .await;
+    let inv = h.state.invoker.clone();
+    connect(&inv).await;
+    let whole = settled_answer(&inv, "market.get_footprint", &ask).await;
+    let candles = json!({"instrument": "NQ", "tf": "5m", "limit": 200});
+    settled_answer(&inv, "market.get_candles", &candles).await;
+    let cvd = json!({"indicator": "delta", "instrument": "NQ", "tf": "5m", "limit": 200});
+    let cvd_whole = call_user(&inv, "indicators.compute", cvd.clone()).await;
+    let nq = first.asked()[0].0.clone();
+    today_held_from_its_open(&h, &nq).await;
+    h.shutdown().await.unwrap();
+
+    let hole = Span::new(
+        Timestamp::parse("2026-10-02T03:00:00-04:00").unwrap().0,
+        Timestamp::parse("2026-10-02T04:00:00-04:00").unwrap().0,
+    );
+    saved_short_with_whole_coverage(&data, &nq, hole);
+
+    let again = ReplayLog::default();
+    let h = start_serving(
+        &data,
+        &secrets,
+        Serves {
+            replay_pause: Duration::ZERO,
+            replays: again.clone(),
+            ..Serves::default()
+        },
+    )
+    .await;
+    let inv = h.state.invoker.clone();
+    let hour_of = |answer: &Value| -> Vec<(Value, Value)> {
+        let plot = |key: &str| {
+            answer["plots"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["key"] == key)
+                .unwrap()["values"]
+                .clone()
+        };
+        let (volume, delta) = (plot("volume"), plot("delta"));
+        answer["time"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| hole.contains(t.as_i64().unwrap()))
+            .map(|(i, _)| (volume[i].clone(), delta[i].clone()))
+            .collect()
+    };
+    assert_eq!(hour_of(&cvd_whole).len(), 12);
+    let began = Instant::now();
+    loop {
+        if let Ok(read) = try_call(&inv, &Origin::User, "indicators.compute", cvd.clone()).await {
+            let hour = hour_of(&read);
+            assert!(
+                hour.iter().all(|(volume, _)| volume != &json!(0)),
+                "the hour the saved prints miss is unknown until filled, never empty: {hour:?}"
+            );
+            if hour == hour_of(&cvd_whole) {
+                break;
+            }
+        }
+        assert!(
+            began.elapsed() < SETTLED_WITHIN,
+            "the CVD of the hour the saved prints miss never came back"
+        );
+        tokio::time::sleep(ASK_AGAIN).await;
+    }
+    let reopened = settled_answer(&inv, "market.get_footprint", &ask).await;
+    let in_hole = |fp: &Value| -> Vec<Value> {
+        fp["bars"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|b| hole.contains(b["t"].as_i64().unwrap()))
+            .cloned()
+            .collect()
+    };
+    assert_eq!(in_hole(&whole).len(), 12);
+    assert_eq!(
+        without_print_order(Value::Array(in_hole(&reopened))),
+        without_print_order(Value::Array(in_hole(&whole))),
+        "the hour the saved prints miss is drawn whole again"
+    );
+    assert_eq!(without_print_order(reopened), without_print_order(whole));
+    let mut asked: Vec<Span> = again
+        .asked_minutes()
+        .iter()
+        .map(|(_, from, to)| Span::new(*from, *to))
+        .collect();
+    asked.sort_by_key(|s| s.start);
+    assert_eq!(
+        tessera_store::ticks::holes(&asked, hole),
+        Vec::<Span>::new(),
+        "the hour comes from profile minutes: {asked:?}"
     );
     h.shutdown().await.unwrap();
 }

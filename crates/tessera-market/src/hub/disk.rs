@@ -19,7 +19,7 @@ use crate::provider::MarketDataProvider;
 use crate::router::MarketRouter;
 use crate::saved::{self, Contract, DayPin, SavedTrades, by_trade_date};
 
-const LOOKBACK: i64 = 24 * NANOS_PER_HOUR;
+pub(crate) const LOOKBACK: i64 = 24 * NANOS_PER_HOUR;
 const SESSION_READ_POLL: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Debug)]

@@ -13,6 +13,7 @@ pub const CLOSE_GRACE: i64 = 10 * NANOS_PER_SEC;
 type Key = (String, InstrumentId, Timeframe, Timestamp);
 
 struct Entry {
+    rewrites: u64,
     bars: Vec<(u32, Arc<FootprintBar>)>,
 }
 
@@ -64,10 +65,11 @@ impl FootprintCache {
         tf: Timeframe,
         open: Timestamp,
         row_ticks: Option<u32>,
+        rewrites: u64,
     ) -> Option<(u32, Arc<FootprintBar>)> {
         let mut inner = self.inner.lock();
         let key = (provider.to_owned(), id.clone(), tf, open);
-        let e = inner.get(&key)?;
+        let e = inner.get(&key).filter(|e| e.rewrites == rewrites)?;
         let hit = e
             .bars
             .iter()
@@ -83,6 +85,7 @@ impl FootprintCache {
         tf: Timeframe,
         base_ticks: u32,
         bar: Arc<FootprintBar>,
+        rewrites: u64,
     ) {
         if bytes_of(&bar) > FOOTPRINT_CACHE_BYTES / 4 {
             return;
@@ -91,14 +94,19 @@ impl FootprintCache {
         let evicted = {
             let mut inner = self.inner.lock();
             match inner.get_mut(&key) {
-                Some(e) if e.bars.iter().any(|(b, _)| *b == base_ticks) => return,
-                Some(e) => {
+                Some(e)
+                    if e.rewrites == rewrites && e.bars.iter().any(|(b, _)| *b == base_ticks) =>
+                {
+                    return;
+                }
+                Some(e) if e.rewrites == rewrites => {
                     e.bars.push((base_ticks, bar));
                     inner.resize(&key)
                 }
-                None => inner.insert(
+                _ => inner.insert(
                     key,
                     Entry {
+                        rewrites,
                         bars: vec![(base_ticks, bar)],
                     },
                 ),
@@ -166,12 +174,12 @@ mod tests {
     fn a_row_height_reads_the_coarsest_bar_it_is_a_multiple_of() {
         let c = FootprintCache::default();
         let id = InstrumentId::new("NQZ6.CME").unwrap();
-        c.put("mock", &id, Timeframe::M5, 1, bar(0, 40));
-        c.put("mock", &id, Timeframe::M5, 4, bar(0, 10));
-        c.put("mock", &id, Timeframe::M5, 4, bar(0, 10));
+        c.put("mock", &id, Timeframe::M5, 1, bar(0, 40), 0);
+        c.put("mock", &id, Timeframe::M5, 4, bar(0, 10), 0);
+        c.put("mock", &id, Timeframe::M5, 4, bar(0, 10), 0);
         assert_eq!(c.len(), 2, "a row height is kept once");
         let at = |r| {
-            c.get("mock", &id, Timeframe::M5, Timestamp(0), r)
+            c.get("mock", &id, Timeframe::M5, Timestamp(0), r, 0)
                 .map(|h| h.0)
         };
         assert_eq!(at(Some(8)), Some(4));
@@ -179,13 +187,35 @@ mod tests {
         assert_eq!(at(Some(1)), Some(1));
         assert_eq!(at(None), Some(4), "sides come from any");
         assert_eq!(
-            c.get("other", &id, Timeframe::M5, Timestamp(0), Some(1)),
+            c.get("other", &id, Timeframe::M5, Timestamp(0), Some(1), 0),
             None
         );
         assert_eq!(
-            c.get("mock", &id, Timeframe::M1, Timestamp(0), Some(1)),
+            c.get("mock", &id, Timeframe::M1, Timestamp(0), Some(1), 0),
             None
         );
+    }
+
+    #[test]
+    fn bars_built_before_their_prints_were_rewritten_are_built_again() {
+        let c = FootprintCache::default();
+        let id = InstrumentId::new("NQZ6.CME").unwrap();
+        c.put("mock", &id, Timeframe::M5, 1, bar(0, 40), 0);
+        assert!(
+            c.get("mock", &id, Timeframe::M5, Timestamp(0), Some(1), 0)
+                .is_some()
+        );
+        assert_eq!(
+            c.get("mock", &id, Timeframe::M5, Timestamp(0), Some(1), 1),
+            None
+        );
+        c.put("mock", &id, Timeframe::M5, 4, bar(0, 10), 1);
+        assert_eq!(
+            c.get("mock", &id, Timeframe::M5, Timestamp(0), Some(4), 1)
+                .map(|h| h.0),
+            Some(4)
+        );
+        assert_eq!(c.len(), 1, "the bar from before is gone");
     }
 
     #[test]
@@ -196,21 +226,21 @@ mod tests {
         let each = bytes_of(&bar(0, rows));
         let fit = FOOTPRINT_CACHE_BYTES / each;
         for t in 0..fit as i64 {
-            c.put("mock", &id, Timeframe::M1, 1, bar(t, rows));
+            c.put("mock", &id, Timeframe::M1, 1, bar(t, rows), 0);
         }
         assert_eq!(c.len(), fit);
         assert!(
-            c.get("mock", &id, Timeframe::M1, Timestamp(0), Some(1))
+            c.get("mock", &id, Timeframe::M1, Timestamp(0), Some(1), 0)
                 .is_some()
         );
-        c.put("mock", &id, Timeframe::M1, 1, bar(fit as i64, rows));
+        c.put("mock", &id, Timeframe::M1, 1, bar(fit as i64, rows), 0);
         assert!(c.bytes() <= FOOTPRINT_CACHE_BYTES);
         assert!(
-            c.get("mock", &id, Timeframe::M1, Timestamp(0), Some(1))
+            c.get("mock", &id, Timeframe::M1, Timestamp(0), Some(1), 0)
                 .is_some()
         );
         assert!(
-            c.get("mock", &id, Timeframe::M1, Timestamp(1), Some(1))
+            c.get("mock", &id, Timeframe::M1, Timestamp(1), Some(1), 0)
                 .is_none()
         );
     }

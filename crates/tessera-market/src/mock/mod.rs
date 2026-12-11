@@ -760,7 +760,10 @@ impl MockMarket {
         let end = s.minutes.partition_point(|b| b.t < to);
         let tapes = Series::tapes(s, start, end);
         let seed = self.inner.config.seed;
-        let limit = req.limit.unwrap_or(TRADES_MAX);
+        let limit = req.limit.unwrap_or(match req.from {
+            Some(_) => usize::MAX,
+            None => TRADES_MAX,
+        });
         let mut chunks: Vec<Vec<Trade>> = Vec::new();
         let mut n = 0;
         for b in tapes.minutes.iter().rev() {

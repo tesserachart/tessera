@@ -791,6 +791,11 @@ impl IndicatorCache {
         .await;
     }
 
+    pub async fn forget_flow(&self, cell: &Arc<FrameCell>, from: i64, to: i64) {
+        cell.frame.lock().await.forget_flow(from, to);
+        self.settle_flow(cell, i64::MIN, None).await;
+    }
+
     pub async fn refill(&self, cell: &Arc<FrameCell>) {
         cell.frame.lock().await.refill_unknown();
         self.settle_flow(cell, i64::MIN, None).await;
@@ -929,6 +934,12 @@ impl IndicatorCache {
         let cell = match self.find(key) {
             Some(cell) => {
                 self.refresh(&cell, !cell.is_followed()).await?;
+                if !cell.is_followed() {
+                    let mut f = cell.frame.lock().await;
+                    if f.flow_filling() {
+                        f.refill_unknown();
+                    }
+                }
                 cell
             }
             None => {

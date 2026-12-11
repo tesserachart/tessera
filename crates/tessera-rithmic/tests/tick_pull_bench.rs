@@ -18,6 +18,7 @@ const LIVE_PRINTS_PER_SEC: f64 = 15_000.0;
 const HEARTBEAT_DROP: Duration = Duration::from_secs(50);
 
 const MINUTE_BURSTS: f64 = 0.5;
+const MOST_ASKS_PER_HALF_HOUR: usize = 12;
 
 fn unit(seed: i64) -> f64 {
     let mut z = (seed as u64).wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -62,15 +63,16 @@ fn nq_prints_per_sec(second: i64) -> f64 {
     rate
 }
 
-fn nq_feed() -> Feed {
+fn nq_feed(silent_stop: usize) -> Feed {
     Feed {
         prints_at: Arc::new(|s| (nq_prints_per_sec(s) * burst(s) * spread(s)) as u32),
         first_answer: LIVE_FIRST_ANSWER,
         prints_per_sec: Some(LIVE_PRINTS_PER_SEC),
+        silent_stop,
     }
 }
 
-fn asks_a_pull_makes(feed: &Feed, dates: &[NaiveDate], scope: Scope) -> Vec<(i64, i64)> {
+fn asks_a_pull_makes(feed: &Feed, dates: &[NaiveDate], scope: Scope) -> Vec<(i64, i64, usize)> {
     let mut out = Vec::new();
     for d in dates {
         let pieces = pieces(&day_spans(CAL, *d, scope));
@@ -83,7 +85,7 @@ fn asks_a_pull_makes(feed: &Feed, dates: &[NaiveDate], scope: Scope) -> Vec<(i64
                 k,
                 feed.count_between(from / NANOS_PER_SEC, to / NANOS_PER_SEC),
             );
-            out.push((from, to));
+            out.push((from, to, k));
             n += k;
         }
     }
@@ -94,10 +96,11 @@ struct Scene {
     name: &'static str,
     dates: Vec<NaiveDate>,
     scope: Scope,
+    rithmic_stops_at: usize,
 }
 
 async fn measure(scene: &Scene) {
-    let feed = nq_feed();
+    let feed = nq_feed(scene.rithmic_stops_at);
     let gw = Gateway::start(feed.clone()).await;
     let market = gw.market();
     market.reconnect().await.unwrap();
@@ -105,7 +108,9 @@ async fn measure(scene: &Scene) {
     let spans = asks_a_pull_makes(&feed, &scene.dates, scene.scope);
     let began = Instant::now();
     let mut pulled = 0u64;
-    for (from, to) in &spans {
+    let mut most_per_piece = 0usize;
+    for (from, to, pieces) in &spans {
+        let before = gw.seen.lock().asked.len();
         let got = market
             .replay_trades(TradesRequest {
                 instrument: instrument.clone(),
@@ -122,11 +127,13 @@ async fn measure(scene: &Scene) {
             "the prints of {from}..{to} are the feed's, once each, in order"
         );
         pulled += got.len() as u64;
+        let asked = gw.seen.lock().asked.len() - before;
+        most_per_piece = most_per_piece.max(asked.div_ceil(*pieces));
     }
     let took = began.elapsed();
     let whole: u64 = spans
         .iter()
-        .map(|(f, t)| feed.count_between(f / NANOS_PER_SEC, t / NANOS_PER_SEC))
+        .map(|(f, t, _)| feed.count_between(f / NANOS_PER_SEC, t / NANOS_PER_SEC))
         .sum();
     let used = market.history_use();
     {
@@ -141,11 +148,12 @@ async fn measure(scene: &Scene) {
         let streamed: usize = seen.answered.iter().map(|(_, rows)| rows).sum();
         let floor = LIVE_FIRST_ANSWER.as_secs_f64() + whole as f64 / LIVE_PRINTS_PER_SEC;
         println!(
-            "{:<16} {:>7.1} s  {:>4} requests  {:>9} prints (one full pull: {:>9})  \
+            "{:<16} {:>7.1} s  {:>4} requests (at most {:>2} a half hour)  {:>9} prints (one full pull: {:>9})  \
          {:>9} rows streamed ({:+.1}%)  {:>7.1} MB  longest reply {:>5.1} s  feed floor {:>5.1} s",
             scene.name,
             took.as_secs_f64(),
             seen.asked.len(),
+            most_per_piece,
             pulled,
             whole,
             streamed,
@@ -164,6 +172,10 @@ async fn measure(scene: &Scene) {
             "every replay lifts the 10,000-row cap and says how many prints it takes"
         );
         assert!(longest < HEARTBEAT_DROP, "a reply took {longest:?}");
+        assert!(
+            most_per_piece <= MOST_ASKS_PER_HALF_HOUR,
+            "{most_per_piece} requests for one half hour"
+        );
     }
     market.shutdown().await;
 }
@@ -172,16 +184,43 @@ async fn measure(scene: &Scene) {
 #[ignore = "a measurement, not a check"]
 async fn tick_pulls_against_a_feed_paced_like_live_rithmic() {
     let date = |d| NaiveDate::from_ymd_opt(2026, 12, d).unwrap();
+    let (stops_at_40k, stops_at_10k) = (40_000, 10_000);
     let scenes = [
         Scene {
             name: "NQ RTH",
             dates: vec![date(8)],
             scope: Scope::Rth,
+            rithmic_stops_at: tick_gateway::SILENT_STOP,
         },
         Scene {
             name: "NQ two sessions",
             dates: vec![date(7), date(8)],
             scope: Scope::Session,
+            rithmic_stops_at: tick_gateway::SILENT_STOP,
+        },
+        Scene {
+            name: "NQ RTH, 40k",
+            dates: vec![date(8)],
+            scope: Scope::Rth,
+            rithmic_stops_at: stops_at_40k,
+        },
+        Scene {
+            name: "NQ 2 sess, 40k",
+            dates: vec![date(7), date(8)],
+            scope: Scope::Session,
+            rithmic_stops_at: stops_at_40k,
+        },
+        Scene {
+            name: "NQ RTH, 10k",
+            dates: vec![date(8)],
+            scope: Scope::Rth,
+            rithmic_stops_at: stops_at_10k,
+        },
+        Scene {
+            name: "NQ 2 sess, 10k",
+            dates: vec![date(7), date(8)],
+            scope: Scope::Session,
+            rithmic_stops_at: stops_at_10k,
         },
     ];
     for scene in &scenes {

@@ -3,6 +3,7 @@ use std::path::Path;
 
 use chrono::NaiveDate;
 use rusqlite::{Connection, OptionalExtension, ToSql, Transaction, TransactionBehavior, params};
+use rust_decimal::Decimal;
 use tessera_core::market::{Aggressor, AggressorSource, DataSource, Trade};
 use tessera_core::money::{Price, Qty};
 use tessera_core::{InstrumentId, Timestamp};
@@ -191,27 +192,7 @@ impl TickStore {
     }
 
     pub fn read(&self, key: TickKey<'_>, from: i64, to: i64) -> Result<Vec<TickRow>> {
-        if to <= from {
-            return Ok(Vec::new());
-        }
-        let conn = self.db.lock();
-        let mut stmt = conn.prepare_cached(
-            "SELECT data FROM tick_blocks
-             WHERE source = ?1 AND instrument = ?2 AND block < ?4 AND last_t >= ?3
-             ORDER BY block",
-        )?;
-        let rows = stmt.query_map(params![key.source, key.instrument, from, to], |r| {
-            r.get::<_, Vec<u8>>(0)
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.extend(
-                unpack::<TickRow>(&row?)?
-                    .into_iter()
-                    .filter(|p| p.t >= from && p.t < to),
-            );
-        }
-        Ok(out)
+        rows_within(&self.db.lock(), key, from, to)
     }
 
     pub fn covered(&self, key: TickKey<'_>, from: i64, to: i64) -> Result<Vec<Span>> {
@@ -230,6 +211,68 @@ impl TickStore {
 
     pub fn missing(&self, key: TickKey<'_>, from: i64, to: i64) -> Result<Vec<Span>> {
         Ok(holes(&self.covered(key, from, to)?, Span::new(from, to)))
+    }
+
+    pub fn uncover_unheld(&self, key: TickKey<'_>, traded: &[Traded]) -> Result<Vec<Span>> {
+        let traded: Vec<Traded> = traded
+            .iter()
+            .filter(|m| !m.minute.is_empty() && m.volume.0 > Decimal::ZERO)
+            .copied()
+            .collect();
+        let (Some(first), Some(last)) = (
+            traded.iter().map(|m| m.minute.start).min(),
+            traded.iter().map(|m| m.minute.end).max(),
+        ) else {
+            return Ok(Vec::new());
+        };
+        let mut conn = self.db.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let covered = covered_within(&tx, key, Span::new(first, last))?;
+        let held: Vec<Span> = tx
+            .prepare_cached(
+                "SELECT first_t, last_t FROM tick_blocks
+                 WHERE source = ?1 AND instrument = ?2 AND block < ?4 AND last_t >= ?3",
+            )?
+            .query_map(params![key.source, key.instrument, first, last], |r| {
+                Ok(Span::new(r.get(0)?, r.get::<_, i64>(1)? + 1))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut unheld: Vec<Span> = traded
+            .iter()
+            .map(|m| m.minute)
+            .filter(|m| covered.iter().any(|c| c.start <= m.start && m.end <= c.end))
+            .filter(|m| !held.iter().any(|h| h.start < m.end && m.start < h.end))
+            .collect();
+        unheld.sort_by_key(|m| m.start);
+        let runs = unheld.into_iter().fold(Vec::<Span>::new(), |mut runs, m| {
+            match runs.last_mut() {
+                Some(r) if r.end >= m.start => r.end = r.end.max(m.end),
+                _ => runs.push(m),
+            }
+            runs
+        });
+        let mut gone = Vec::with_capacity(runs.len());
+        for run in runs {
+            let last_print_before: Option<i64> = tx
+                .prepare_cached(
+                    "SELECT last_t FROM tick_blocks
+                     WHERE source = ?1 AND instrument = ?2 AND block < ?3
+                     ORDER BY block DESC LIMIT 1",
+                )?
+                .query_row(params![key.source, key.instrument, run.start], |r| r.get(0))
+                .optional()?;
+            let from = match last_print_before {
+                Some(t) if cut_inside_its_minute(&tx, key, &traded, t)? => {
+                    (t + 1).clamp(first, run.start)
+                }
+                _ => run.start,
+            };
+            let run = Span::new(from, run.end);
+            uncover(&tx, key, run)?;
+            gone.push(run);
+        }
+        tx.commit()?;
+        Ok(gone)
     }
 
     pub fn days(&self, key: TickKey<'_>) -> Result<Vec<SavedDay>> {
@@ -542,6 +585,86 @@ fn covered_within(tx: &Transaction<'_>, key: TickKey<'_>, span: Span) -> Result<
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Traded {
+    pub minute: Span,
+    pub volume: Qty,
+}
+
+fn rows_within(conn: &Connection, key: TickKey<'_>, from: i64, to: i64) -> Result<Vec<TickRow>> {
+    if to <= from {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare_cached(
+        "SELECT data FROM tick_blocks
+         WHERE source = ?1 AND instrument = ?2 AND block < ?4 AND last_t >= ?3
+         ORDER BY block",
+    )?;
+    let rows = stmt.query_map(params![key.source, key.instrument, from, to], |r| {
+        r.get::<_, Vec<u8>>(0)
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.extend(
+            unpack::<TickRow>(&row?)?
+                .into_iter()
+                .filter(|p| p.t >= from && p.t < to),
+        );
+    }
+    Ok(out)
+}
+
+fn cut_inside_its_minute(
+    conn: &Connection,
+    key: TickKey<'_>,
+    traded: &[Traded],
+    last_print: i64,
+) -> Result<bool> {
+    let Some(minute) = traded
+        .iter()
+        .find(|m| m.minute.start <= last_print && last_print < m.minute.end)
+    else {
+        return Ok(false);
+    };
+    let saved: Decimal = rows_within(conn, key, minute.minute.start, minute.minute.end)?
+        .iter()
+        .map(|r| r.size.0)
+        .sum();
+    Ok(saved < minute.volume.0)
+}
+
+fn uncover(tx: &Transaction<'_>, key: TickKey<'_>, gone: Span) -> Result<()> {
+    let overlapping: Vec<(Span, String)> = tx
+        .prepare_cached(
+            "SELECT start, end, trade_date FROM tick_coverage
+             WHERE source = ?1 AND instrument = ?2 AND start < ?4 AND end > ?3",
+        )?
+        .query_map(
+            params![key.source, key.instrument, gone.start, gone.end],
+            |r| Ok((Span::new(r.get(0)?, r.get(1)?), r.get(2)?)),
+        )?
+        .collect::<rusqlite::Result<_>>()?;
+    for (span, date) in overlapping {
+        tx.execute(
+            "DELETE FROM tick_coverage WHERE source = ?1 AND instrument = ?2 AND start = ?3",
+            params![key.source, key.instrument, span.start],
+        )?;
+        for kept in [
+            Span::new(span.start, gone.start.min(span.end)),
+            Span::new(gone.end.max(span.start), span.end),
+        ] {
+            if !kept.is_empty() {
+                tx.execute(
+                    "INSERT INTO tick_coverage (source, instrument, start, end, trade_date)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![key.source, key.instrument, kept.start, kept.end, date],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn aggressor_code(a: Aggressor) -> u8 {
     match a {
         Aggressor::Buy => 0,
@@ -711,6 +834,79 @@ mod tests {
             unpack::<TickRow>(&pack::<TickRow>(&[]).unwrap())
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn traded_minutes_with_no_saved_print_are_no_longer_known_whole() {
+        let s = TickStore::open_in_memory().unwrap();
+        let min = 60 * SEC;
+        let session = Span::new(T0, T0 + 390 * min);
+        let cut_at = T0 + 242 * min + 30 * SEC;
+        let saved = rows(T0, 14_550, SEC);
+        assert!(saved.last().unwrap().t < cut_at);
+        s.write(KEY, date(2), &saved, session).unwrap();
+        let other = TickKey {
+            instrument: "ESZ6.CME",
+            ..KEY
+        };
+        s.write(other, date(2), &[], session).unwrap();
+        let traded: Vec<Traded> = (0..390)
+            .map(|m| Traded {
+                minute: Span::new(T0 + m * min, T0 + (m + 1) * min),
+                volume: Qty::from(10_000),
+            })
+            .collect();
+
+        let gone = s.uncover_unheld(KEY, &traded).unwrap();
+
+        let after_last_print = saved.last().unwrap().t + 1;
+        assert_eq!(gone, vec![Span::new(after_last_print, session.end)]);
+        assert_eq!(
+            s.covered(KEY, session.start, session.end).unwrap(),
+            vec![Span::new(session.start, after_last_print)]
+        );
+        assert_eq!(s.days(KEY).unwrap()[0].trade_date, date(2));
+        assert_eq!(
+            s.covered(other, session.start, session.end).unwrap(),
+            vec![session],
+            "another contract's coverage is left alone"
+        );
+        assert!(
+            s.uncover_unheld(KEY, &traded).unwrap().is_empty(),
+            "a minute only partly known whole is not judged"
+        );
+        let quiet: Vec<Traded> = traded[..200].to_vec();
+        assert!(s.uncover_unheld(KEY, &quiet).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_last_minute_holding_all_it_traded_stays_known_whole_up_to_the_next() {
+        let s = TickStore::open_in_memory().unwrap();
+        let min = 60 * SEC;
+        let hour = Span::new(T0, T0 + 60 * min);
+        let saved = rows(T0, 30 * 60, SEC);
+        s.write(KEY, date(2), &saved, hour).unwrap();
+        let volume_of = |m: i64| -> Qty {
+            Qty(saved
+                .iter()
+                .filter(|r| r.t >= T0 + m * min && r.t < T0 + (m + 1) * min)
+                .map(|r| r.size.0)
+                .sum())
+        };
+        let traded: Vec<Traded> = (0..60)
+            .map(|m| Traded {
+                minute: Span::new(T0 + m * min, T0 + (m + 1) * min),
+                volume: if m < 30 { volume_of(m) } else { Qty::from(50) },
+            })
+            .collect();
+
+        let gone = s.uncover_unheld(KEY, &traded).unwrap();
+
+        assert_eq!(
+            gone,
+            vec![Span::new(T0 + 30 * min, hour.end)],
+            "from the first minute that traded with no print, not from the last print"
         );
     }
 

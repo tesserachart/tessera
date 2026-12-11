@@ -31,6 +31,7 @@ pub struct Feed {
     pub prints_at: PrintsAt,
     pub first_answer: Duration,
     pub prints_per_sec: Option<f64>,
+    pub silent_stop: usize,
 }
 
 impl Feed {
@@ -109,7 +110,7 @@ fn resume_of(bytes: &[u8]) -> Option<RequestResumeBars> {
         .filter(|r| r.template_id == 210)
 }
 
-fn served_rows(req: &RequestTickBarReplay) -> usize {
+fn served_rows(req: &RequestTickBarReplay, silent_stop: usize) -> usize {
     let asked = req.user_max_count.map(|c| usize::try_from(c).unwrap_or(0));
     let cap = if req.resume_bars == Some(true) {
         asked.unwrap_or(usize::MAX)
@@ -118,7 +119,7 @@ fn served_rows(req: &RequestTickBarReplay) -> usize {
             .unwrap_or(ROWS_WITHOUT_RESUME)
             .min(ROWS_WITHOUT_RESUME)
     };
-    cap.min(SILENT_STOP)
+    cap.min(silent_stop)
 }
 
 fn tick_row(req: &RequestTickBarReplay, second: i64, k: u32, of: u32) -> Message {
@@ -158,7 +159,7 @@ where
         i64::from(req.start_index.unwrap_or(0)),
         i64::from(req.finish_index.unwrap_or(0)),
     );
-    let most = served_rows(req);
+    let most = served_rows(req, feed.silent_stop);
     let began = Instant::now();
     let mut sent = 0usize;
     'seconds: for second in from..=to {

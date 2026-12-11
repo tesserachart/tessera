@@ -19,16 +19,18 @@ use tessera_core::settle::{settle, settle_async};
 use tessera_core::time::{NANOS_PER_MINUTE, NANOS_PER_SEC, local_to_timestamp};
 use tessera_core::{InstrumentId, Price, Qty, Timeframe, Timestamp};
 use tessera_host::{EventBus, TopicSizing};
+use tessera_market::history::BarCache;
 use tessera_market::hub::{FILL_WAIT, MarketHub, PumpKey, REFUSED_AGAIN, Read};
 use tessera_market::io::{BigTradeTier, BigTradesOutput, GetBigTradesInput};
 use tessera_market::line::{self, Priority};
 use tessera_market::orderflow::tools::GetBigTrades;
-use tessera_market::saved::{Contract, SavedTrades};
+use tessera_market::saved::{Contract, Rewritten, SavedTrades};
 use tessera_market::{
     BarSeries, BarsRequest, LiveBar, MarketDataProvider, MarketError, MarketRouter, MarketStream,
     MockConfig, MockMarket, TradesRequest,
 };
 use tessera_protocol::topics::names;
+use tessera_store::bars::BarStore;
 use tessera_store::ticks::{Span, TickRow, TickStore};
 use tessera_tools::{Tool, ToolCtx};
 use tokio::sync::{broadcast, watch};
@@ -472,6 +474,106 @@ async fn a_session_saved_whole_opens_after_a_restart_with_no_request() {
         Vec::<Span>::new(),
         "nothing asked of the connection"
     );
+}
+
+async fn five_minute_volumes(hub: &MarketHub, opens: &[Timestamp], now: i64) -> Vec<Option<f64>> {
+    let read = hub
+        .bar_flows(&nq(), Timeframe::M5, opens, true, u64::MAX, Timestamp(now))
+        .await
+        .unwrap();
+    read.bars
+        .iter()
+        .map(|b| b.map(|f| f.sides.volume))
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn prints_saved_short_under_whole_coverage_are_asked_again_where_the_minutes_traded() {
+    let dir = tempfile::tempdir().unwrap();
+    let saved = saved_in(&dir);
+    let day = session(10, 2);
+    let (noon, one) = (at(10, 2, 12, 0), at(10, 2, 13, 0));
+    let short: Vec<TickRow> = truth(day)
+        .iter()
+        .filter(|t| t.ts.0 < noon || t.ts.0 >= one)
+        .map(TickRow::of)
+        .collect();
+    saved.save_now(&contract(), CAL, &short, day).unwrap();
+    let now = at(10, 2, 17, 30);
+    let fake = Replays::new(now);
+    let hub = hub(&fake, &saved);
+    let opens: Vec<Timestamp> = (0..12)
+        .map(|k| Timestamp(noon + k * 5 * NANOS_PER_MINUTE))
+        .collect();
+    let five = 5 * NANOS_PER_MINUTE;
+    let truly: Vec<Option<f64>> = opens
+        .iter()
+        .map(|o| {
+            let traded: Decimal = truth(Span::new(o.0, o.0 + five))
+                .iter()
+                .map(|t| t.size.0)
+                .sum();
+            Some(traded.to_string().parse().unwrap())
+        })
+        .collect();
+
+    assert_eq!(
+        five_minute_volumes(&hub, &opens, now).await,
+        vec![Some(0.0); 12],
+        "with nothing to check against, the saved day reads as it was saved"
+    );
+    assert!(fake.asked().is_empty());
+
+    hub.router().set_bar_cache(BarCache::new(
+        Arc::new(BarStore::open_in_memory().unwrap()) as _,
+        Arc::new(ManualClock::new(Timestamp(now))) as _,
+    ));
+    hub.router()
+        .get_bars(BarsRequest {
+            instrument: nq(),
+            tf: Timeframe::M1,
+            from: Some(Timestamp(day.start)),
+            to: Some(Timestamp(day.end - 1)),
+            limit: None,
+            rth_only: false,
+        })
+        .await
+        .unwrap();
+    let mut rewritten = saved.rewritten();
+    let _chart = hub.acquire(PumpKey::Trades(nq())).unwrap();
+    let first = five_minute_volumes(&hub, &opens, now).await;
+    assert!(
+        first.iter().all(Option::is_none),
+        "bars built from the short prints are not served again: {first:?}"
+    );
+    let Ok(Rewritten { instrument, span }) = rewritten.try_recv() else {
+        panic!("the hour the prints miss is announced");
+    };
+    assert_eq!(instrument, nq());
+    assert_eq!(
+        span,
+        Span::new(noon, one),
+        "from the first minute that traded with no saved print"
+    );
+    assert_eq!(
+        saved
+            .store()
+            .missing(contract().key(), day.start, day.end)
+            .unwrap(),
+        vec![span]
+    );
+
+    let (got, r) = pulled(&hub, &fake, day).await;
+    assert_eq!(seen(&got), seen(&truth(day)));
+    assert!(r.gaps.is_empty());
+    assert!(
+        fake.asked()
+            .iter()
+            .all(|a| a.start >= span.start && a.end <= one),
+        "only the hour the prints missed is asked: {:?}",
+        fake.asked()
+    );
+    assert_eq!(five_minute_volumes(&hub, &opens, now).await, truly);
 }
 
 #[tokio::test(start_paused = true)]

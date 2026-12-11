@@ -41,7 +41,7 @@ use crate::orderflow::bars::FootprintCache;
 use crate::orderflow::big_trades::{BigTradeModel, Grouping};
 use crate::provider::{BarsRequest, MarketDataProvider, MarketError, TradesRequest};
 use crate::router::{MarketRouter, source_of};
-use crate::saved::{self, Contract, SavedTrades};
+use crate::saved::{self, Contract, Rewritten, SavedTrades};
 use depth::View;
 use depth_history::{DepthArchive, DepthColumn, DepthRecorder, MINUTE_NS};
 use disk::{Disk, FillStep, Reach, Saving, Shown};
@@ -676,6 +676,13 @@ async fn disk_of(
     })
 }
 
+async fn check_disk(router: &MarketRouter, disk: &Disk, span: Span) {
+    if disk.contract.is_replay() || span.is_empty() {
+        return;
+    }
+    disk.saved.check_once(router, &disk.contract, span).await;
+}
+
 async fn calendar_of(router: &MarketRouter, id: &InstrumentId) -> Option<SessionCalendar> {
     router.spec(id).await.ok().map(|(_, spec)| spec.sessions)
 }
@@ -739,6 +746,10 @@ async fn with_saved(
         p.0
     };
     let before = req.to.map_or(ceiling, |t| t.0.min(ceiling));
+    let scan_from = req
+        .from
+        .map_or(before.saturating_sub(disk::LOOKBACK), |f| f.0);
+    check_disk(reading.router, &disk, Span::new(scan_from, before)).await;
     let reach = flow.map(|f| f.reach.lock().clone());
     let read = {
         let (d, from, limit) = (disk.clone(), req.from.map(|f| f.0), req.limit);
@@ -1227,6 +1238,7 @@ async fn fill_step(
         let span = Span::new(floor.max(to - FILL_SPAN), to);
         return Ok((span, saved::ask(router, id, span).await?));
     };
+    check_disk(router, disk, Span::new(floor, to)).await;
     let d = disk.clone();
     let step = tokio::task::spawn_blocking(move || d.fill_step(floor, to))
         .await
@@ -1528,6 +1540,23 @@ impl MarketHub {
 
     pub fn saved_trades(&self) -> Option<Arc<SavedTrades>> {
         self.saved.lock().clone()
+    }
+
+    pub(crate) async fn check_saved(&self, id: &InstrumentId, from: Timestamp, to: Timestamp) {
+        let Some(saved) = self.saved_trades() else {
+            return;
+        };
+        if let Some(disk) = disk_of(&self.router, &saved, id).await {
+            check_disk(&self.router, &disk, Span::new(from.0, to.0)).await;
+        }
+    }
+
+    pub fn prints_rewrites(&self, id: &InstrumentId) -> u64 {
+        self.saved_trades().map_or(0, |s| s.rewrites(id))
+    }
+
+    pub fn prints_rewritten(&self) -> Option<tokio::sync::broadcast::Receiver<Rewritten>> {
+        self.saved_trades().map(|s| s.rewritten())
     }
 
     pub async fn depth_history(&self, id: &InstrumentId, from: i64, to: i64) -> DepthSpan {

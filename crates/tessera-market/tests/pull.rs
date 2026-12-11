@@ -24,10 +24,12 @@ use tessera_market::pull::{
 };
 use tessera_market::saved::{Contract, SavedTrades};
 use tessera_market::{
-    BarSeries, BarsRequest, LiveBar, MarketDataProvider, MarketError, MarketRouter, MarketStream,
-    MockConfig, MockMarket, TradesRequest,
+    BarCache, BarSeries, BarsRequest, LiveBar, MarketDataProvider, MarketError, MarketRouter,
+    MarketStream, MockConfig, MockMarket, TradesRequest,
 };
-use tessera_store::ticks::{Span, TickStore};
+use tessera_protocol::cards::Held;
+use tessera_store::bars::BarStore;
+use tessera_store::ticks::{Span, TickRow, TickStore};
 
 const CAL: SessionCalendar = SessionCalendar::CmeEquityIndex;
 const NQZ6: &str = "NQZ6.CME";
@@ -48,6 +50,7 @@ struct Counting {
     blocked: Mutex<Option<String>>,
     hold_after: Mutex<Option<usize>>,
     asked_as: Mutex<Vec<Priority>>,
+    stops_after: Mutex<Option<usize>>,
 }
 
 impl Counting {
@@ -151,7 +154,11 @@ impl MarketDataProvider for Counting {
         {
             return Ok(Vec::new());
         }
-        self.inner.get_trades(req).await
+        let mut got = self.inner.get_trades(req).await?;
+        if let Some(n) = *self.stops_after.lock() {
+            got.truncate(n);
+        }
+        Ok(got)
     }
 }
 
@@ -181,6 +188,7 @@ impl Rig {
             blocked: Mutex::default(),
             hold_after: Mutex::default(),
             asked_as: Mutex::default(),
+            stops_after: Mutex::default(),
         });
         Self {
             feed,
@@ -447,6 +455,149 @@ async fn a_partial_day_asks_only_its_missing_span() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_day_once_saved_short_but_marked_whole_shows_partial_and_is_pulled_whole() {
+    let rig = Rig::memory();
+    keep_bars(&rig);
+    let d = date(9, 24);
+    let rth = day_spans(CAL, d, Scope::Rth)[0];
+    let ask = |from: i64, to: i64| TradesRequest {
+        instrument: InstrumentId::new(NQZ6).unwrap(),
+        from: Some(Timestamp(from)),
+        to: Some(Timestamp(to)),
+        limit: None,
+    };
+    let mut whole_day = Vec::new();
+    for half in tessera_market::pull::pieces(&[rth]) {
+        whole_day.extend(
+            rig.feed
+                .inner
+                .get_trades(ask(half.start, half.end))
+                .await
+                .unwrap(),
+        );
+    }
+    let cut_at = rth.start + 150 * MINUTE + 17 * 1_000_000_000;
+    let short: Vec<TickRow> = whole_day
+        .iter()
+        .filter(|t| t.ts.0 < cut_at)
+        .map(TickRow::of)
+        .collect();
+    assert!(short.len() < whole_day.len());
+    rig.saved.save_now(&nqz6(), CAL, &short, rth).unwrap();
+    assert!(whole(&rig, d, Scope::Rth), "saved short, yet marked whole");
+    rig.router
+        .get_bars(BarsRequest {
+            instrument: InstrumentId::new(NQZ6).unwrap(),
+            tf: Timeframe::M1,
+            from: Some(Timestamp(rth.start)),
+            to: Some(Timestamp(rth.end - 1)),
+            limit: None,
+            rth_only: false,
+        })
+        .await
+        .unwrap();
+
+    let pulls = rig.pulls().await;
+    let req = self::rth(NQZ6, d, d);
+    let seen = pulls.coverage(&req).await.unwrap();
+    assert_eq!(seen[0].prints, Held::Partial);
+    assert!(!whole(&rig, d, Scope::Rth));
+
+    pulls.start(req).await.unwrap();
+    settled(&pulls).await;
+    let asked = rig.feed.asked();
+    assert!(
+        !asked.is_empty() && asked.iter().all(|s| s.start >= cut_at - MINUTE),
+        "only what is missing is asked: {asked:?}"
+    );
+    assert!(whole(&rig, d, Scope::Rth));
+    assert_eq!(
+        rig.saved
+            .store()
+            .read(nqz6().key(), rth.start, rth.end)
+            .unwrap()
+            .len(),
+        whole_day.len()
+    );
+}
+
+fn keep_bars(rig: &Rig) {
+    rig.router.set_bar_cache(BarCache::new(
+        Arc::new(BarStore::open_in_memory().unwrap()) as _,
+        Arc::clone(&rig.clock) as _,
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_day_a_finished_pull_saved_short_reads_partial_and_the_same_pull_fetches_the_rest() {
+    let rig = Rig::memory();
+    let d = date(9, 24);
+    *rig.feed.stops_after.lock() = Some(4_000);
+    let pulls = rig.pulls().await;
+    let req = self::rth(NQZ6, d, d);
+    let pull = pulls.start(req.clone()).await.unwrap();
+    settled(&pulls).await;
+    assert!(matches!(
+        pulls.summary(&pull.id).unwrap().days[0].status,
+        DayStatus::Saved { .. }
+    ));
+    assert!(whole(&rig, d, Scope::Rth), "saved short, yet marked whole");
+
+    *rig.feed.stops_after.lock() = None;
+    keep_bars(&rig);
+    let rth = day_spans(CAL, d, Scope::Rth)[0];
+    rig.router
+        .get_bars(BarsRequest {
+            instrument: InstrumentId::new(NQZ6).unwrap(),
+            tf: Timeframe::M1,
+            from: Some(Timestamp(rth.start)),
+            to: Some(Timestamp(rth.end - 1)),
+            limit: None,
+            rth_only: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(pulls.coverage(&req).await.unwrap()[0].prints, Held::Partial);
+    assert_eq!(
+        pulls.summary(&pull.id).unwrap().days[0].status,
+        DayStatus::Waiting,
+        "the pull no longer counts the day as fetched"
+    );
+
+    pulls.start(req.clone()).await.unwrap();
+    settled(&pulls).await;
+    assert!(matches!(
+        pulls.summary(&pull.id).unwrap().days[0].status,
+        DayStatus::Saved { .. }
+    ));
+    assert!(whole(&rig, d, Scope::Rth));
+    let mut want = 0;
+    for half in tessera_market::pull::pieces(&[rth]) {
+        want += rig
+            .feed
+            .inner
+            .get_trades(TradesRequest {
+                instrument: InstrumentId::new(NQZ6).unwrap(),
+                from: Some(Timestamp(half.start)),
+                to: Some(Timestamp(half.end)),
+                limit: None,
+            })
+            .await
+            .unwrap()
+            .len();
+    }
+    assert_eq!(
+        rig.saved
+            .store()
+            .read(nqz6().key(), rth.start, rth.end)
+            .unwrap()
+            .len(),
+        want
+    );
+    assert_eq!(pulls.coverage(&req).await.unwrap()[0].prints, Held::Saved);
 }
 
 #[tokio::test(flavor = "multi_thread")]

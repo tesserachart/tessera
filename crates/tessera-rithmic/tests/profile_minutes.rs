@@ -20,6 +20,7 @@ fn every_other_second() -> Feed {
         prints_at: Arc::new(|s| if s < START || s % 2 == 0 { 0 } else { 3 }),
         first_answer: Duration::from_millis(20),
         prints_per_sec: None,
+        silent_stop: tick_gateway::SILENT_STOP,
     }
 }
 

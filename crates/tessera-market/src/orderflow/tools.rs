@@ -149,6 +149,12 @@ pub(crate) async fn footprint_bars(
     ask: &BarsAsk<'_>,
     opens: &[Timestamp],
 ) -> Result<BuiltBars, ToolError> {
+    if let (Some(first), Some(last)) = (opens.first(), opens.last()) {
+        let (from, _) = bar_range(ask.calendar, ask.tf, *first);
+        let (_, to) = bar_range(ask.calendar, ask.tf, *last);
+        hub.check_saved(ask.id, from, to).await;
+    }
+    let rewrites = hub.prints_rewrites(ask.id);
     let cache = hub.closed_bars();
     let row = |ticks: u32| Price(ask.tick.0 * Decimal::from(ticks));
     let shape = |base: u32, bar: Arc<FootprintBar>| match ask.row_ticks {
@@ -158,7 +164,7 @@ pub(crate) async fn footprint_bars(
     let range = |t: Timestamp| bar_range(ask.calendar, ask.tf, t);
     let kept: Vec<_> = opens
         .iter()
-        .map(|t| cache.get(ask.provider, ask.id, ask.tf, *t, ask.row_ticks))
+        .map(|t| cache.get(ask.provider, ask.id, ask.tf, *t, ask.row_ticks, rewrites))
         .collect();
     let mut bars_out: Vec<FootprintBar> = Vec::new();
     let mut out = BuiltBars::default();
@@ -217,6 +223,7 @@ pub(crate) async fn footprint_bars(
                     ask.tf,
                     ask.base_ticks,
                     Arc::clone(&bar),
+                    rewrites,
                 );
             }
             bars_out.push(shape(ask.base_ticks, bar));
@@ -525,8 +532,8 @@ fn recent_sessions(calendar: SessionCalendar, at: Timestamp, n: usize, rth: bool
     out
 }
 
-type PieceKey = (String, InstrumentId, Timestamp, Timestamp);
-type OpenKey = (String, InstrumentId, Timestamp);
+type PieceKey = (String, InstrumentId, Timestamp, Timestamp, u64);
+type OpenKey = (String, InstrumentId, Timestamp, u64);
 
 struct OpenPiece {
     read_to: Timestamp,
@@ -609,8 +616,10 @@ impl GetVolumeProfile {
     ) -> Result<Measured, ToolError> {
         let provider = s.provider.id().to_owned();
         let settled = Timestamp(now.0 - SETTLE_NS);
+        self.hub.check_saved(&s.id, p.from, p.to).await;
+        let rewrites = self.hub.prints_rewrites(&s.id);
         if p.to <= settled {
-            let key = (provider, s.id.clone(), p.from, p.to);
+            let key = (provider, s.id.clone(), p.from, p.to, rewrites);
             if let Some(b) = self.cache.lock().get(&key) {
                 return Ok(Measured {
                     builder: Arc::clone(b),
@@ -634,7 +643,7 @@ impl GetVolumeProfile {
             });
         }
         let cut = settled.max(p.from).min(p.to);
-        let key = (provider, s.id.clone(), p.from);
+        let key = (provider, s.id.clone(), p.from, rewrites);
         let held = self
             .open
             .lock()

@@ -34,7 +34,9 @@ use tracing::info;
 
 use crate::credentials::RithmicLogin;
 use crate::feeds::{FeedKey, MAX_DEPTH_LEVELS, Want};
-use crate::history::{self, BarPlan, PageVerdict, Pager, TickPace, TickPager, TickVerdict, Window};
+use crate::history::{
+    self, BarPlan, PageVerdict, Pager, TickAnswer, TickPace, TickPager, TickVerdict, Window,
+};
 use crate::map::{self, BarUnit};
 use crate::session::{OpenError, RithmicOptions, Session, refusal_words};
 use crate::symbols::{self, Wanted};
@@ -445,6 +447,7 @@ fn replay_failure(session: &Session, replay: &str, e: &RithmicError) -> MarketEr
 struct TickReply {
     rows: usize,
     cap: usize,
+    reached_end: bool,
     trades: Vec<Trade>,
 }
 
@@ -501,14 +504,16 @@ async fn replay_ticks(
                 Timestamp::from_secs(window.start),
                 Timestamp::from_secs(window.end),
             );
-            let trades = ticks
+            let mut trades: Vec<Trade> = ticks
                 .iter()
                 .filter_map(|t| map::replayed_trade(&instrument, t, grid))
-                .filter(|t| t.ts >= lo && t.ts < hi)
                 .collect();
+            let reached_end = trades.iter().any(|t| t.ts >= hi);
+            trades.retain(|t| t.ts >= lo && t.ts < hi);
             Ok(TickReply {
                 rows: ticks.len(),
                 cap,
+                reached_end,
                 trades,
             })
         })
@@ -852,13 +857,16 @@ impl MarketDataProvider for RithmicMarket {
                 turn,
             )
             .await?;
-            let seconds = reply
-                .trades
-                .iter()
-                .map(|t| t.ts.secs())
-                .min()
-                .zip(reply.trades.iter().map(|t| t.ts.secs()).max());
-            match pager.judge(reply.rows, reply.cap, seconds) {
+            let mut seconds: Vec<i64> = reply.trades.iter().map(|t| t.ts.secs()).collect();
+            seconds.sort_unstable();
+            let answer = TickAnswer {
+                rows: reply.rows,
+                cap: reply.cap,
+                seconds: &seconds,
+                reached_end: reply.reached_end,
+            };
+            let verdict = pager.judge(&mut self.tick_pace.lock(), answer);
+            match verdict {
                 TickVerdict::Whole => out.extend(reply.trades),
                 TickVerdict::Complete(c) => out.extend(
                     reply

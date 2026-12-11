@@ -24,6 +24,7 @@ fn steady(prints_per_sec: u32) -> Feed {
         prints_at: Arc::new(move |s| if s < START { 0 } else { prints_per_sec }),
         first_answer: Duration::from_millis(40),
         prints_per_sec: None,
+        silent_stop: tick_gateway::SILENT_STOP,
     }
 }
 
@@ -219,5 +220,41 @@ async fn a_background_second_too_dense_for_a_small_reply_is_asked_whole() {
         got.iter().map(|t| (t.ts, t.aggressor)).collect::<Vec<_>>(),
         feed.prints_between(START, START + 1)
     );
+    market.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_that_stops_every_reply_below_our_cap_still_gives_the_whole_span() {
+    let rithmic_stops_at = 40_000;
+    let feed = Feed {
+        silent_stop: rithmic_stops_at,
+        ..steady(700)
+    };
+    let total = usize::try_from(feed.count_between(START, START + SPAN)).unwrap();
+    let cap = TickPace::default().reply_cap();
+    assert!(rithmic_stops_at < cap && total > 2 * cap);
+    let gw = Gateway::start(feed.clone()).await;
+    let market = gw.market();
+    market.reconnect().await.unwrap();
+    let got = market.replay_trades(ask("NQZ6")).await.unwrap();
+    exactly_the_feed(&feed, &got);
+
+    {
+        let seen = gw.seen.lock();
+        assert_eq!(seen.answered[0].1, rithmic_stops_at);
+        assert!(
+            seen.asked
+                .iter()
+                .skip(2)
+                .all(|a| a.max_count == Some(rithmic_stops_at as i32)),
+            "once the server's stop is seen, replies are asked at it: {:?}",
+            seen.asked
+        );
+        assert!(
+            seen.asked.len() <= 2 * total.div_ceil(rithmic_stops_at) + 2,
+            "{} replies for {total} prints",
+            seen.asked.len()
+        );
+    }
     market.shutdown().await;
 }

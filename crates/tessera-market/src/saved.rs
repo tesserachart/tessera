@@ -6,10 +6,12 @@ use std::sync::{Arc, Weak};
 use chrono::NaiveDate;
 use parking_lot::Mutex;
 use tessera_core::instrument::{ContractSpec, Instrument};
+use tessera_core::profile_minute::minute_of;
 use tessera_core::session::SessionCalendar;
-use tessera_core::time::NANOS_PER_HOUR;
-use tessera_core::{InstrumentId, Timestamp};
-use tessera_store::ticks::{Span, TickKey, TickRow, TickStore};
+use tessera_core::time::{NANOS_PER_HOUR, NANOS_PER_MINUTE};
+use tessera_core::{InstrumentId, Qty, Timestamp};
+use tessera_store::ticks::{Span, TickKey, TickRow, TickStore, Traded, holes};
+use tokio::sync::broadcast;
 
 use crate::provider::{MarketDataProvider, MarketError, TradesRequest};
 use crate::router::MarketRouter;
@@ -74,7 +76,18 @@ pub struct SavedTrades {
     protected: Mutex<HashMap<String, HashMap<Contract, BTreeSet<NaiveDate>>>>,
     newest: Mutex<HashMap<Contract, NaiveDate>>,
     jobs: Mutex<mpsc::Sender<Job>>,
+    checked: Mutex<HashMap<Contract, Vec<Span>>>,
+    rewrites: Mutex<HashMap<InstrumentId, u64>>,
+    rewritten: broadcast::Sender<Rewritten>,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rewritten {
+    pub instrument: InstrumentId,
+    pub span: Span,
+}
+
+const REWRITTEN_FANOUT: usize = 64;
 
 impl std::fmt::Debug for SavedTrades {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -94,6 +107,9 @@ impl SavedTrades {
             protected: Mutex::default(),
             newest: Mutex::default(),
             jobs: Mutex::new(tx),
+            checked: Mutex::default(),
+            rewrites: Mutex::default(),
+            rewritten: broadcast::channel(REWRITTEN_FANOUT).0,
         });
         let weak = Arc::downgrade(&me);
         std::thread::Builder::new()
@@ -109,6 +125,127 @@ impl SavedTrades {
 
     pub fn keep(&self) -> usize {
         self.keep.load(Ordering::Relaxed)
+    }
+
+    pub fn rewrites(&self, instrument: &InstrumentId) -> u64 {
+        self.rewrites.lock().get(instrument).copied().unwrap_or(0)
+    }
+
+    pub fn rewritten(&self) -> broadcast::Receiver<Rewritten> {
+        self.rewritten.subscribe()
+    }
+
+    pub(crate) async fn check_once(
+        &self,
+        router: &MarketRouter,
+        contract: &Contract,
+        span: Span,
+    ) -> Vec<Span> {
+        let span = Span::new(span.start, span.end.min(minute_of(Timestamp::now()).0));
+        let unchecked = {
+            let checked = self.checked.lock();
+            holes(checked.get(contract).map_or(&[][..], Vec::as_slice), span)
+        };
+        if unchecked.is_empty() {
+            return Vec::new();
+        }
+        let (gone, known) = self.check_known(router, contract, &unchecked).await;
+        if !known.is_empty() {
+            let mut checked = self.checked.lock();
+            let spans = checked.entry(contract.clone()).or_default();
+            spans.extend(known);
+            *spans = merged(std::mem::take(spans));
+        }
+        gone
+    }
+
+    pub(crate) async fn check(
+        &self,
+        router: &MarketRouter,
+        contract: &Contract,
+        spans: &[Span],
+    ) -> Vec<Span> {
+        self.check_known(router, contract, spans).await.0
+    }
+
+    async fn check_known(
+        &self,
+        router: &MarketRouter,
+        contract: &Contract,
+        spans: &[Span],
+    ) -> (Vec<Span>, Vec<Span>) {
+        let mut known = Vec::new();
+        let mut traded = Vec::new();
+        if let Some(bars) = router.bar_cache() {
+            let kept = bars
+                .minutes_covered(&contract.source, &contract.instrument)
+                .await;
+            for span in spans.iter().flat_map(|s| clipped(&kept, *s)) {
+                let Ok(bars) = bars
+                    .kept_minutes(
+                        &contract.source,
+                        &contract.instrument,
+                        Timestamp(span.start),
+                        Timestamp(span.end),
+                    )
+                    .await
+                else {
+                    continue;
+                };
+                known.push(span);
+                traded.extend(bars.iter().map(|b| Traded {
+                    minute: Span::new(b.t.0, b.t.0 + NANOS_PER_MINUTE),
+                    volume: b.v,
+                }));
+            }
+        }
+        let (store, c, asked) = (Arc::clone(&self.store), contract.clone(), spans.to_vec());
+        let gone = tokio::task::spawn_blocking(move || {
+            let key = c.key();
+            for span in asked {
+                let covered = store.minutes_covered(key, span.start, span.end)?;
+                for part in covered {
+                    traded.extend(
+                        store
+                            .read_minutes(key, part.start, part.end)?
+                            .iter()
+                            .map(|m| Traded {
+                                minute: Span::new(m.t.0, m.end().0),
+                                volume: m
+                                    .rows
+                                    .iter()
+                                    .fold(Qty::ZERO, |v, r| v + r.buy + r.sell + r.unknown),
+                            }),
+                    );
+                    known.push(part);
+                }
+            }
+            Ok::<_, tessera_store::StoreError>((store.uncover_unheld(key, &traded)?, known))
+        })
+        .await;
+        let (gone, known) = match gone {
+            Ok(Ok(found)) => found,
+            other => {
+                tracing::warn!(instrument = %contract.instrument, ?other, "saved prints were not checked against their minutes");
+                return (Vec::new(), Vec::new());
+            }
+        };
+        if !gone.is_empty() {
+            let minutes: i64 = gone.iter().map(|g| g.len() / NANOS_PER_MINUTE).sum();
+            tracing::info!(instrument = %contract.instrument, minutes, "saved prints stop short of what traded; those minutes are asked again");
+            *self
+                .rewrites
+                .lock()
+                .entry(contract.instrument.clone())
+                .or_default() += 1;
+            for span in &gone {
+                let _ = self.rewritten.send(Rewritten {
+                    instrument: contract.instrument.clone(),
+                    span: *span,
+                });
+            }
+        }
+        (gone, known)
     }
 
     pub fn set_keep(&self, sessions: usize) {
@@ -384,6 +521,25 @@ pub fn by_trade_date(calendar: SessionCalendar, span: Span) -> Vec<(NaiveDate, S
         at = end;
     }
     out
+}
+
+fn clipped(spans: &[Span], part: Span) -> Vec<Span> {
+    spans
+        .iter()
+        .map(|s| Span::new(s.start.max(part.start), s.end.min(part.end)))
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn merged(mut spans: Vec<Span>) -> Vec<Span> {
+    spans.sort_by_key(|s| s.start);
+    spans.into_iter().fold(Vec::new(), |mut out: Vec<Span>, s| {
+        match out.last_mut() {
+            Some(last) if last.end >= s.start => last.end = last.end.max(s.end),
+            _ => out.push(s),
+        }
+        out
+    })
 }
 
 #[cfg(test)]
