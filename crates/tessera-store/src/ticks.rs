@@ -130,6 +130,27 @@ pub struct TickStore {
     pub(crate) db: LocalDb,
 }
 
+pub struct TickSnapshot<'a> {
+    tx: Transaction<'a>,
+}
+
+impl TickSnapshot<'_> {
+    pub fn read(&self, key: TickKey<'_>, from: i64, to: i64) -> Result<Vec<TickRow>> {
+        rows_within(&self.tx, key, from, to)
+    }
+
+    pub fn covered(&self, key: TickKey<'_>, from: i64, to: i64) -> Result<Vec<Span>> {
+        covered_within(&self.tx, key, Span::new(from, to))
+    }
+
+    pub fn oldest(&self, key: TickKey<'_>) -> Result<Option<i64>> {
+        let mut stmt = self.tx.prepare_cached(
+            "SELECT min(start) FROM tick_coverage WHERE source = ?1 AND instrument = ?2",
+        )?;
+        Ok(stmt.query_row(params![key.source, key.instrument], |r| r.get(0))?)
+    }
+}
+
 impl TickStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Ok(Self {
@@ -191,22 +212,24 @@ impl TickStore {
         Ok(kept)
     }
 
+    pub fn snapshot<R>(&self, read: impl FnOnce(&TickSnapshot<'_>) -> Result<R>) -> Result<R> {
+        let conn = self.db.lock();
+        let snapshot = TickSnapshot {
+            tx: conn.unchecked_transaction()?,
+        };
+        read(&snapshot)
+    }
+
     pub fn read(&self, key: TickKey<'_>, from: i64, to: i64) -> Result<Vec<TickRow>> {
-        rows_within(&self.db.lock(), key, from, to)
+        self.snapshot(|s| s.read(key, from, to))
     }
 
     pub fn covered(&self, key: TickKey<'_>, from: i64, to: i64) -> Result<Vec<Span>> {
-        let conn = self.db.lock();
-        let tx = conn.unchecked_transaction()?;
-        covered_within(&tx, key, Span::new(from, to))
+        self.snapshot(|s| s.covered(key, from, to))
     }
 
     pub fn oldest(&self, key: TickKey<'_>) -> Result<Option<i64>> {
-        let conn = self.db.lock();
-        let mut stmt = conn.prepare_cached(
-            "SELECT min(start) FROM tick_coverage WHERE source = ?1 AND instrument = ?2",
-        )?;
-        Ok(stmt.query_row(params![key.source, key.instrument], |r| r.get(0))?)
+        self.snapshot(|s| s.oldest(key))
     }
 
     pub fn missing(&self, key: TickKey<'_>, from: i64, to: i64) -> Result<Vec<Span>> {
@@ -1081,6 +1104,30 @@ mod tests {
         );
         assert!(s.delete_pull("a").unwrap());
         assert_eq!(s.pulls().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_snapshot_reads_prints_and_coverage_as_of_its_first_read_while_a_save_lands() {
+        let dir = tempfile::tempdir().unwrap();
+        let reader = TickStore::open_in_dir(dir.path()).unwrap();
+        let writer = TickStore::open_in_dir(dir.path()).unwrap();
+        let span = Span::new(T0, T0 + 10 * SEC);
+        let (rows_seen, covered_seen) = reader
+            .snapshot(|s| {
+                let prints = s.read(KEY, span.start, span.end)?;
+                writer
+                    .write(KEY, date(2), &rows(T0, 10, SEC), span)
+                    .expect("a save lands mid-read");
+                Ok((prints, s.covered(KEY, span.start, span.end)?))
+            })
+            .unwrap();
+        assert_eq!(
+            (rows_seen.len(), covered_seen),
+            (0, vec![]),
+            "the save is in neither the prints nor the coverage of the read"
+        );
+        assert_eq!(reader.read(KEY, span.start, span.end).unwrap().len(), 10);
+        assert_eq!(reader.covered(KEY, span.start, span.end).unwrap(), [span]);
     }
 
     #[test]

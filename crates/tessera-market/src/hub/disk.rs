@@ -50,41 +50,43 @@ impl Disk {
         before: i64,
         limit: Option<usize>,
     ) -> tessera_store::Result<Stored> {
-        let store = self.saved.store();
         let key = self.contract.key();
-        let floor = match from {
-            Some(f) => f.min(before),
-            None => store.oldest(key)?.unwrap_or(before).min(before),
-        };
-        let mut parts = Vec::new();
-        let mut held = 0;
-        let mut at = before;
-        let full = loop {
-            let lo = match from {
-                Some(_) => floor,
-                None => at.saturating_sub(LOOKBACK).max(floor),
+        let (rows, covered, scanned) = self.saved.store().snapshot(|store| {
+            let floor = match from {
+                Some(f) => f.min(before),
+                None => store.oldest(key)?.unwrap_or(before).min(before),
             };
-            let mut rows = store.read(key, lo, at)?;
-            if let Some(l) = limit {
-                let left = l.saturating_sub(held);
-                rows.drain(..rows.len().saturating_sub(left));
-            }
-            held += rows.len();
-            parts.push(rows);
-            at = lo;
-            let full = limit.is_some_and(|l| held >= l);
-            if full || at <= floor {
-                break full;
-            }
-        };
-        parts.reverse();
-        let rows = parts.concat();
-        let seen_from = match rows.first() {
-            Some(r) if full => r.t,
-            _ => at,
-        };
-        let scanned = Span::new(seen_from, before);
-        let covered = store.covered(key, scanned.start, scanned.end)?;
+            let mut parts = Vec::new();
+            let mut held = 0;
+            let mut at = before;
+            let full = loop {
+                let lo = match from {
+                    Some(_) => floor,
+                    None => at.saturating_sub(LOOKBACK).max(floor),
+                };
+                let mut rows = store.read(key, lo, at)?;
+                if let Some(l) = limit {
+                    let left = l.saturating_sub(held);
+                    rows.drain(..rows.len().saturating_sub(left));
+                }
+                held += rows.len();
+                parts.push(rows);
+                at = lo;
+                let full = limit.is_some_and(|l| held >= l);
+                if full || at <= floor {
+                    break full;
+                }
+            };
+            parts.reverse();
+            let rows = parts.concat();
+            let seen_from = match rows.first() {
+                Some(r) if full => r.t,
+                _ => at,
+            };
+            let scanned = Span::new(seen_from, before);
+            let covered = store.covered(key, scanned.start, scanned.end)?;
+            Ok((rows, covered, scanned))
+        })?;
         let gaps = Gaps::in_session(Some(self.calendar), holes(&covered, scanned));
         let refused = self.refused(scanned)?;
         Ok(Stored {
@@ -134,26 +136,27 @@ impl Disk {
     }
 
     pub(crate) fn fill_step(&self, floor: i64, to: i64) -> tessera_store::Result<FillStep> {
-        let store = self.saved.store();
         let key = self.contract.key();
-        let mut whole_from = to;
-        let mut below = floor;
-        for c in store.covered(key, floor, to)?.iter().rev() {
-            if c.end >= whole_from && c.start < whole_from {
-                whole_from = c.start;
-            } else if c.end < whole_from {
-                below = c.end.max(floor);
-                break;
+        self.saved.store().snapshot(|store| {
+            let mut whole_from = to;
+            let mut below = floor;
+            for c in store.covered(key, floor, to)?.iter().rev() {
+                if c.end >= whole_from && c.start < whole_from {
+                    whole_from = c.start;
+                } else if c.end < whole_from {
+                    below = c.end.max(floor);
+                    break;
+                }
             }
-        }
-        if whole_from < to {
-            let from = whole_from.max(floor);
-            return Ok(FillStep::Saved(
-                Span::new(from, to),
-                store.read(key, from, to)?,
-            ));
-        }
-        Ok(FillStep::Ask(Span::new(below.max(to - FILL_SPAN), to)))
+            if whole_from < to {
+                let from = whole_from.max(floor);
+                return Ok(FillStep::Saved(
+                    Span::new(from, to),
+                    store.read(key, from, to)?,
+                ));
+            }
+            Ok(FillStep::Ask(Span::new(below.max(to - FILL_SPAN), to)))
+        })
     }
 
     pub(crate) fn missing(&self, want: Span) -> tessera_store::Result<Vec<Span>> {
