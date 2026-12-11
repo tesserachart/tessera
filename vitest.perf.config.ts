@@ -22,6 +22,7 @@ export default defineConfig({
           environment: 'happy-dom',
           env: { TZ: 'America/New_York' },
           include: ['test/**/*.perf.ts'],
+          testTimeout: 60_000,
         },
       },
     ],

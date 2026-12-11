@@ -319,19 +319,67 @@ export function overlapShare(distance: number, small: number, big: number): numb
   return lens / (Math.PI * small * small);
 }
 
-function nudgeOffLarger(placed: Placed[]): void {
-  for (let k = 1; k < placed.length; k++) {
-    const p = placed[k]!;
-    for (let j = 0; j < k; j++) {
-      const q = placed[j]!;
-      if (q.r < p.r || Math.abs(q.x - p.x) > q.r || Math.abs(q.y - p.y) > q.r) continue;
-      if (overlapShare(Math.hypot(q.x - p.x, q.y - p.y), p.r, q.r) <= OVERLAP_NUDGE_FROM) continue;
-      let shift = NUDGE_STEP_PX;
-      const reach = p.r + q.r;
-      while (shift < reach && overlapShare(Math.hypot(q.x - p.x - shift, q.y - p.y), p.r, q.r) > OVERLAP_NUDGE_FROM)
-        shift += NUDGE_STEP_PX;
-      p.x += shift;
+class BubbleGrid {
+  private readonly columns = new Map<number, Map<number, number[]>>();
+
+  constructor(private readonly cell: number) {}
+
+  add(k: number, x: number, y: number): void {
+    const cx = Math.floor(x / this.cell);
+    const cy = Math.floor(y / this.cell);
+    let column = this.columns.get(cx);
+    if (!column) {
+      column = new Map();
+      this.columns.set(cx, column);
     }
+    const held = column.get(cy);
+    if (held) held.push(k);
+    else column.set(cy, [k]);
+  }
+
+  after(first: number, x: number, y: number): number[] {
+    const cx = Math.floor(x / this.cell);
+    const cy = Math.floor(y / this.cell);
+    const near: number[] = [];
+    for (let dx = -1; dx <= 1; dx++) {
+      const column = this.columns.get(cx + dx);
+      if (!column) continue;
+      for (let dy = -1; dy <= 1; dy++) {
+        const held = column.get(cy + dy);
+        if (held) for (const j of held) if (j >= first) near.push(j);
+      }
+    }
+    return near.sort((a, b) => a - b);
+  }
+}
+
+function shiftOffLarger(p: Placed, q: Placed): number {
+  if (q.r < p.r || Math.abs(q.x - p.x) > q.r || Math.abs(q.y - p.y) > q.r) return 0;
+  if (overlapShare(Math.hypot(q.x - p.x, q.y - p.y), p.r, q.r) <= OVERLAP_NUDGE_FROM) return 0;
+  let shift = NUDGE_STEP_PX;
+  const reach = p.r + q.r;
+  while (shift < reach && overlapShare(Math.hypot(q.x - p.x - shift, q.y - p.y), p.r, q.r) > OVERLAP_NUDGE_FROM)
+    shift += NUDGE_STEP_PX;
+  return shift;
+}
+
+function nudgeOffLarger(placed: Placed[]): void {
+  let largest = 1;
+  for (const p of placed) largest = Math.max(largest, p.r);
+  const grid = new BubbleGrid(largest);
+  for (let k = 0; k < placed.length; k++) {
+    const p = placed[k]!;
+    let near = grid.after(0, p.x, p.y);
+    let n = 0;
+    while (n < near.length) {
+      const j = near[n++]!;
+      const shift = shiftOffLarger(p, placed[j]!);
+      if (shift === 0) continue;
+      p.x += shift;
+      near = grid.after(j + 1, p.x, p.y);
+      n = 0;
+    }
+    grid.add(k, p.x, p.y);
   }
 }
 
@@ -343,6 +391,13 @@ interface Placed extends BigTradeMarker {
   label: string;
   labelPx: number;
   sprite: { canvas: unknown; size: number } | null;
+  labelSprite: LabelSprite | null;
+}
+
+interface LabelSprite {
+  canvas: unknown;
+  w: number;
+  h: number;
 }
 
 export class BigTradesLayer implements Layer, FlowReadout, AskSource {
@@ -366,7 +421,10 @@ export class BigTradesLayer implements Layer, FlowReadout, AskSource {
   private readonly createCanvas: CanvasFactory | null;
   private readonly sprites = new Map<string, { canvas: unknown; size: number }>();
   private readonly widths = new Map<string, number>();
-  private readonly labelSprites = new Map<string, { canvas: unknown; w: number; h: number }>();
+  private readonly labelSprites = new Map<string, LabelSprite>();
+  private readonly fits = new Map<string, BubbleLabel>();
+  private fitsFont = '';
+  private labelKey = '';
   private sorted: { trades: readonly BigTrade[]; order: BigTrade[] } | null = null;
   private placedFor: { trades: readonly BigTrade[]; key: string } | null = null;
   private spriteKey = '';
@@ -513,12 +571,16 @@ export class BigTradesLayer implements Layer, FlowReadout, AskSource {
       const natural = bubbleRadius(t.size, reference, spacing);
       const cap = stem ? Math.max(LANE_MIN, spacing / 2 + CELL_SPILL) : Number.NaN;
       const r = Number.isNaN(cap) ? natural : Math.max(LANE_MIN, Math.min(natural, cap));
-      placed.push({ x, y, r, trade: t, label: '', labelPx: 0, sprite: null });
+      placed.push({ x, y, r, trade: t, label: '', labelPx: 0, sprite: null, labelSprite: null });
     }
     nudgeOffLarger(placed);
+    if (labelFont !== this.fitsFont) {
+      this.fits.clear();
+      this.fitsFont = labelFont;
+    }
     if (labelled)
       for (const p of placed) {
-        const fitted = fitBubbleLabel(p.trade.size, p.r, widthAt);
+        const fitted = this.fitted(p.trade.size, p.r, widthAt);
         p.label = fitted.text;
         p.labelPx = fitted.px;
       }
@@ -542,6 +604,12 @@ export class BigTradesLayer implements Layer, FlowReadout, AskSource {
     const spriteKey = `${String(dpr)}|${String(g)}|${fl.bubbleBuy}|${fl.bubbleSell}`;
     const fresh = spriteKey !== this.spriteKey;
     this.spriteKey = spriteKey;
+    const labelKey = `${theme.fontMono}|${theme.background}|${fl.text}|${buy.key}|${sell.key}|${String(dpr)}`;
+    const freshLabels = labelKey !== this.labelKey;
+    if (freshLabels) {
+      this.labelSprites.clear();
+      this.labelKey = labelKey;
+    }
     for (const p of this.drawOrder) {
       if (this.createCanvas) {
         if (fresh || !p.sprite) p.sprite = this.sprite(inkOfSide(p.trade.side), p.r, dpr, g);
@@ -560,7 +628,8 @@ export class BigTradesLayer implements Layer, FlowReadout, AskSource {
       if (!p.label) continue;
       const ink = inkOfSide(p.trade.side);
       if (this.createCanvas) {
-        const sp = this.labelSprite(p.label, p.labelPx, ink, theme, fl.text, dpr);
+        if (freshLabels || !p.labelSprite) p.labelSprite = this.labelSprite(p, ink, theme, fl.text, dpr);
+        const sp = p.labelSprite;
         const x = Math.round((p.x - sp.w / 2) * dpr) / dpr;
         const y = Math.round((p.y + 0.5 - sp.h / 2) * dpr) / dpr;
         ctx.drawImage(sp.canvas as CanvasImageSource, x, y, sp.w, sp.h);
@@ -588,16 +657,21 @@ export class BigTradesLayer implements Layer, FlowReadout, AskSource {
     }
   }
 
-  private labelSprite(
-    label: string,
-    px: number,
-    ink: Ink,
-    theme: ChartTheme,
-    text: string,
-    dpr: number,
-  ): { canvas: unknown; w: number; h: number } {
+  private fitted(size: number, r: number, widthAt: LabelWidth): BubbleLabel {
+    const key = `${String(size)}|${String(r)}`;
+    let fit = this.fits.get(key);
+    if (!fit) {
+      fit = fitBubbleLabel(size, r, widthAt);
+      if (this.fits.size > 16384) this.fits.clear();
+      this.fits.set(key, fit);
+    }
+    return fit;
+  }
+
+  private labelSprite(p: Placed, ink: Ink, theme: ChartTheme, text: string, dpr: number): LabelSprite {
+    const { label, labelPx: px } = p;
     const ground = theme.background;
-    const key = `${label}|${String(px)}|${ink.key}|${theme.fontMono}|${ground}|${text}|${String(dpr)}`;
+    const key = `${label}|${String(px)}|${String(p.trade.side)}`;
     const held = this.labelSprites.get(key);
     if (held) return held;
     const halo = labelHalo(px);

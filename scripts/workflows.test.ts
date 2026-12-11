@@ -255,8 +255,9 @@ describe('the workflows', () => {
     expect(runners({ vars: {}, event: 'pull_request' })['ci.yml check']).toBe('tessera-vm');
   });
 
-  it('give each of our runners its own sccache server and cargo home, so one job ending never breaks another’s builds', async () => {
+  it('give each of our runners its own sccache server, cargo home, target directory and package cache, so one job ending never breaks another’s builds', async () => {
     const rust = steps(action('rust'));
+    const bun = steps(action('bun'));
     const at = (name: string) => rust.findIndex((step) => step.includes(`- name: ${name}`));
     const script = (step: string) => {
       const block = /run: \|\n((?: {8}.*(?:\n|$))+)/.exec(step);
@@ -269,13 +270,14 @@ describe('the workflows', () => {
       rust.findIndex((step) => step.includes('Swatinem/rust-cache')),
     );
     const home = await mkdtemp(join(tmpdir(), 'runner-home-'));
-    const set = async (step: number, runner: string) => {
+    const run = async (step: string, runner: string) => {
       const env = join(await mkdtemp(join(tmpdir(), 'runner-env-')), 'env');
-      await execFileAsync('bash', ['-c', script(rust[step]!)], {
-        env: { ...process.env, HOME: home, RUNNER_NAME: runner, GITHUB_ENV: env },
+      await execFileAsync('bash', ['-c', script(step)], {
+        env: { ...process.env, HOME: home, RUNNER_NAME: runner, RUNNER_OS: 'Linux', GITHUB_ENV: env },
       });
       return readFileSync(env, 'utf8').trim();
     };
+    const set = (step: number, runner: string) => run(rust[step]!, runner);
     const runnerNames = ['tessera-vm', 'tessera-vm-2'];
     const ports = await Promise.all(runnerNames.map((runner) => set(sccache, runner)));
     expect(new Set(ports).size).toBe(2);
@@ -285,6 +287,19 @@ describe('the workflows', () => {
     expect(new Set(homes).size).toBe(2);
     expect(homes).not.toContain(`CARGO_HOME=${home}/.cargo`);
     for (const line of homes) expect(line.startsWith(`CARGO_HOME=${home}/`), line).toBe(true);
+    const targets = await Promise.all(
+      runnerNames.map((runner) => set(at('A cargo target directory this runner keeps'), runner)),
+    );
+    expect(new Set(targets).size).toBe(2);
+    for (const line of targets) expect(line.startsWith(`CARGO_TARGET_DIR=${home}/`), line).toBe(true);
+    const packageCache = bun.find((step) => step.includes('- name: A package cache this runner keeps'))!;
+    const caches = await Promise.all(runnerNames.map((runner) => run(packageCache, runner)));
+    expect(new Set(caches).size).toBe(2);
+    for (const line of caches) expect(line.startsWith(`BUN_INSTALL_CACHE_DIR=${home}/`), line).toBe(true);
+    for (const step of [...rust, ...bun].filter((s) => /uses: (Swatinem\/rust-cache|actions\/cache)@/.test(s)))
+      expect(step, 'a download our own runner already has on its disk').toMatch(
+        /^\s+if: runner\.environment == 'github-hosted'$/m,
+      );
   });
 
   it('run every job on GitHub-hosted runners once the HOSTED_RUNNERS variable is true', () => {

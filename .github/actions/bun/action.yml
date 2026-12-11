@@ -1,5 +1,5 @@
 name: Bun and the packages
-description: Sets up Bun (package.json packageManager) and Node 24, then runs bun install --frozen-lockfile with Bun's package cache from the Actions cache, keyed on bun.lock; our own Windows runner keeps its own Bun and package cache
+description: Sets up Bun (package.json packageManager) and Node 24, then runs bun install --frozen-lockfile with Bun's package cache from the Actions cache, keyed on bun.lock, on a GitHub-hosted runner; our own runners keep a package cache each, and the Windows one its own Bun
 
 runs:
   using: composite
@@ -13,8 +13,13 @@ runs:
       with:
         node-version: 24
 
+    - name: A package cache this runner keeps
+      if: runner.environment == 'self-hosted' && runner.os != 'Windows'
+      shell: bash
+      run: echo "BUN_INSTALL_CACHE_DIR=$HOME/.bun-cache-$(printf '%s' "$RUNNER_NAME" | tr -c 'A-Za-z0-9_-' '_')" >> "$GITHUB_ENV"
+
     - name: Bun package cache
-      if: runner.os != 'Windows' || runner.environment == 'github-hosted'
+      if: runner.environment == 'github-hosted'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.bun/install/cache

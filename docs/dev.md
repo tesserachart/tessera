@@ -216,7 +216,10 @@ order-flow-5m` measures NQ 5m with VWAP, the volume profile, Delta and CVD and t
 **CI.** `.github/workflows/ci.yml` runs `Check` on `boat-large`. For a pull request,
 `.github/actions/changed` decides whether the Rust code reads a changed file (`scripts/rust-affected.ts`), whether
 the shell or runtime crates changed, and which e2e agent specs cover the change (`scripts/e2e-affected.ts`). The job
-runs the `ts` steps, then the Rust steps that need to run.
+runs the `ts` steps, then the Rust steps that need to run. Each of our own runners keeps a cargo target directory, a cargo home, an sccache server
+and a Bun package cache of its own, named after the runner, so two runners on one machine never share a build and a
+job starts from the last one's builds; a GitHub-hosted runner restores the dependencies' builds (rust-cache) and Bun's
+cache from the Actions cache instead.
 
 **Which e2e specs a pull request runs.** `SPEC_SOURCES` in `scripts/e2e-affected.ts` lists, for each spec, the source
 paths it covers. A pull request runs a spec when its diff touches the spec, one of its recordings, or one of its

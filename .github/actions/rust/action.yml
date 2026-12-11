@@ -1,5 +1,5 @@
 name: Rust
-description: Gives the runner an sccache server of its own, updates Rust's stable toolchain (installing rustup on a runner without one on its PATH) and gives cargo warm target directories, the Windows runner's kept one or the dependencies' builds from rust-cache in both workspaces (docs/dev.md §8)
+description: Gives the runner an sccache server of its own, updates Rust's stable toolchain (installing rustup on a runner without one on its PATH) and gives cargo a warm target directory, one our own runner keeps between jobs or the dependencies' builds from rust-cache on a GitHub-hosted runner (docs/dev.md §8)
 
 inputs:
   cache-key:
@@ -39,20 +39,21 @@ runs:
         if [ -f "$HOME/.cargo/config.toml" ]; then ln -sf "$HOME/.cargo/config.toml" "$home/config.toml"; fi
         echo "CARGO_HOME=$home" >> "$GITHUB_ENV"
 
-    - name: Cargo target directory
-      if: runner.os == 'Windows'
+    - name: A cargo target directory this runner keeps
+      if: runner.environment == 'self-hosted'
       shell: bash
       run: |
-        target="${CI_TARGET_DIR:-$HOME/ci/target}"
+        target="$HOME/ci/target-$(printf '%s' "$RUNNER_NAME" | tr -c 'A-Za-z0-9_-' '_')"
         floor="${CI_FREE_DISK_MIN_GB:-12}"
         mkdir -p "$target"
         free=$(df -BG --output=avail "$target" | tail -1 | tr -dc 0-9)
         echo "$target: $free GB free on its disk (floor $floor GB)"
         if [ "$free" -lt "$floor" ]; then rm -rf "$target"; fi
-        echo "CARGO_TARGET_DIR=$(cygpath -m "$target")" >> "$GITHUB_ENV"
+        if [ "$RUNNER_OS" = Windows ]; then target=$(cygpath -m "$target"); fi
+        echo "CARGO_TARGET_DIR=$target" >> "$GITHUB_ENV"
 
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      if: runner.os != 'Windows'
+      if: runner.environment == 'github-hosted'
       with:
         key: ${{ inputs.cache-key }}
         workspaces: |
