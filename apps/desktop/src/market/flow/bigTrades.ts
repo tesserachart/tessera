@@ -394,8 +394,8 @@ export class BigTradeFeed {
     };
   }
 
-  get whole(): boolean {
-    return this.allSettled;
+  get autoReady(): boolean {
+    return this.drawn !== null;
   }
 
   get cuts(): BigTradeCuts | null {
@@ -415,6 +415,7 @@ export class BigTradeFeed {
     if (status.error !== null || filter.kind === 'size') return status;
     if (this.cannotSize) return { ...status, notice: AUTO_NEEDS_HISTORY };
     if (this.allSettled) return status;
+    if (this.drawn !== null) return { ...status, reading: true };
     return status.loaded || this.newest === null
       ? { ...status, reading: true }
       : { ...status, reading: true, notice: AUTO_SIZING };
@@ -428,7 +429,7 @@ export class BigTradeFeed {
   }
 
   get sizing(): boolean {
-    const rule = this.allSettled ? this.drawn : (this.newest?.rule ?? null);
+    const rule = this.drawn ?? this.newest?.rule ?? null;
     return rule !== null && rule.cuts === null;
   }
 
@@ -549,7 +550,7 @@ export class BigTradeFeed {
   private syncLive(): void {
     const agg = this.grouped.agg;
     const epoch = this.flow.tape.epoch;
-    const answered = this.allSettled ? this.drawn : null;
+    const answered = this.drawn;
     const floor = this.floor;
     const tiering = floor === null ? '' : answered ? tieringKey(answered, floor) : String(floor);
     if (epoch !== this.liveEpoch || tiering !== this.liveTiering || agg.end < this.cursor) {
@@ -669,6 +670,10 @@ export class BigTradeFeed {
     this.reads.run(
       question,
       (out) => {
+        if (this.startsAtTodaysOpen(span, out)) {
+          next(0);
+          return;
+        }
         this.take(out, span);
         this.changed.emit();
         this.sessionTries = 0;
@@ -721,6 +726,15 @@ export class BigTradeFeed {
     );
   }
 
+  private startsAtTodaysOpen(span: HistoryRead, out: BigTradesOutput): boolean {
+    const walk = this.walk;
+    if (span.kind !== 'walk' || !walk || walk.days > 0 || out.rule.reachFrom === null) return false;
+    const open = normalizeEpochMs(out.rule.reachFrom);
+    if (open <= span.from || open >= span.to) return false;
+    walk.dayFrom = open;
+    return true;
+  }
+
   private note(out: BigTradesOutput, span: HistoryRead): void {
     if (out.aggressorSource) this.flow.info.aggressorSource = out.aggressorSource;
     if (span.to >= (this.newest?.to ?? -Infinity)) {
@@ -762,9 +776,10 @@ export class BigTradeFeed {
       this.allSettled = true;
       this.version++;
     }
-    const next = this.settledNewest?.rule;
-    if (!this.allSettled || !next || (this.drawn !== null && this.drawn.reachFrom === next.reachFrom)) return;
-    this.drawn = next;
+    const next = this.settledNewest;
+    if (!next || next.to < (this.newest?.to ?? -Infinity)) return;
+    if (this.drawn !== null && this.drawn.reachFrom === next.rule.reachFrom) return;
+    this.drawn = next.rule;
     this.version++;
   }
 
@@ -804,7 +819,7 @@ export class BigTradeView implements BigTradeSource {
   }
 
   between(fromMs: number, toMs: number): readonly BigTrade[] {
-    if (this.filter.kind === 'auto' && !this.feed.whole) return NONE;
+    if (this.filter.kind === 'auto' && !this.feed.autoReady) return NONE;
     const all = this.feed.between(fromMs, toMs);
     let shown = this.kept.get(all);
     if (!shown) {

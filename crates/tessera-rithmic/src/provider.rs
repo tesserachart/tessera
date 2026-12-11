@@ -874,6 +874,7 @@ impl MarketDataProvider for RithmicMarket {
         let mut pager = TickPager::new(window);
         let mut out = Vec::new();
         let mut turn = line::priority().turn();
+        let _pages = self.session.claim_history();
         while let Some(w) = pager.next_window() {
             let reply = replay_ticks(
                 &self.session,

@@ -599,6 +599,7 @@ impl MarketDataProvider for ServesMock {
         self.up()?;
         self.replays.push(&req);
         self.sent();
+        let _pages = self.line.as_ref().map(crate::line::Line::claim);
         let asked = tokio::time::Instant::now();
         let (instrument, from, to) = (req.instrument.clone(), req.from, req.to);
         let trades: Vec<Trade> = self
@@ -648,7 +649,7 @@ impl MarketDataProvider for ServesMock {
             None => tokio::time::sleep(self.replay_pause).await,
         }
         self.answered(1, minutes_on_the_wire(&minutes));
-        tracing::debug!(%instrument, ?from, ?to, minutes = minutes.len(), ms = asked.elapsed().as_millis() as u64, "fake gateway served volume-profile minutes");
+        tracing::debug!(%instrument, ?from, ?to, minutes = minutes.len(), priority = ?tessera_market::line::priority(), ms = asked.elapsed().as_millis() as u64, "fake gateway served volume-profile minutes");
         Ok(minutes)
     }
 }

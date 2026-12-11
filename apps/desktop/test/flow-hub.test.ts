@@ -173,7 +173,7 @@ const bigTradesOutput = (over: Partial<BigTradesOutput> = {}): BigTradesOutput =
     modelSessions: 5,
     modelMinutes: 6900,
     reachTicks: Array.from({ length: 46 }, () => 2),
-    reachFrom: ns(T0 - 60 * 60_000),
+    reachFrom: null,
   },
   trades: [],
   count: 0,
@@ -1164,7 +1164,7 @@ describe('the order-flow hub', () => {
     release();
   });
 
-  it('never shows a tier from a model still being read: a size shows events as they come, each takes its tier once, and Auto appears once, whole', async () => {
+  it('never shows a tier from a model still being read: a size shows events as they come, each takes its tier once, and Auto shows today once its model is whole, then adds older days as they settle', async () => {
     let todayDone = false;
     let olderDone = false;
     const event = (t: number, size: number, tier: BigTradeTier | null): BigTrade => ({
@@ -1212,10 +1212,13 @@ describe('the order-flow hub', () => {
     const sized = bigTrades(flow, size(5));
     const span = (b: typeof auto) => b.view.between(T0 - 3 * DAY, T0 + 1000).map((t) => [t.size, t.tier]);
     const tiers = new Map<number, Set<BigTradeTier>>();
+    const autoTiers = new Map<number, Set<BigTradeTier | null | undefined>>();
     const autoSeen: string[] = [];
     const watch = () => {
       for (const t of sized.view.between(T0 - 3 * DAY, T0 + 1000))
         if (t.tier) tiers.set(t.size, (tiers.get(t.size) ?? new Set()).add(t.tier));
+      for (const t of auto.view.between(T0 - 3 * DAY, T0 + 1000))
+        autoTiers.set(t.size, (autoTiers.get(t.size) ?? new Set()).add(t.tier));
       const shown = JSON.stringify(span(auto));
       if (autoSeen.at(-1) !== shown) autoSeen.push(shown);
     };
@@ -1236,7 +1239,8 @@ describe('the order-flow hub', () => {
       [80, null],
       [40, 'medium'],
     ]);
-    expect(span(auto), 'Auto still waits for the older day').toEqual([]);
+    expect(span(auto), 'Auto shows today once its model is whole').toEqual([[40, 'medium']]);
+    expect(auto.feed.cutFor('low'), 'its size comes from the whole model').toBe(20);
 
     olderDone = true;
     await vi.advanceTimersByTimeAsync(10_000);
@@ -1249,13 +1253,18 @@ describe('the order-flow hub', () => {
       [40, 'medium'],
     ]);
     expect(auto.feed.cutFor('low')).toBe(20);
-    expect(autoSeen, 'Auto goes from nothing to whole in one change').toEqual([
+    expect(autoSeen, 'Auto adds the older day once it settles, changing nothing it drew').toEqual([
       '[]',
+      JSON.stringify([[40, 'medium']]),
       JSON.stringify([
         [80, 'high'],
         [40, 'medium'],
       ]),
     ]);
+    expect(
+      [...autoTiers.values()].map((s) => [...s]),
+      'no Auto bubble ever changes tier',
+    ).toEqual([['medium'], ['high']]);
     expect(
       [...tiers.values()].map((s) => [...s]),
       'no event ever shows two tiers',
@@ -1634,6 +1643,37 @@ describe('big trades as charts read them', () => {
     expect(spans).toEqual(Array.from({ length: 11 }, (_, k) => [ns(T0 - (k + 1) * DAY), ns(T0 - k * DAY)]));
     expect(open(T0 - 5.5 * DAY)).toBe(false);
     big.release();
+    release();
+  });
+
+  it('starts its walk at today’s session open, so Auto draws once today’s model is whole while yesterday’s still fills', async () => {
+    const todayOpen = Date.parse('2026-10-01T18:00:00-04:00');
+    const rt = fakeRuntime({
+      answers: {
+        'market.get_trades': () => threshold(8),
+        'market.get_big_trades': (input) => {
+          const span = input as { from: number; to: number };
+          const opens = span.to > ns(todayOpen) ? todayOpen : todayOpen - DAY;
+          return bigTradesOutput({
+            rule: { ...bigTradesOutput().rule, reachFrom: ns(opens) },
+            filling: span.from < ns(opens),
+          });
+        },
+      },
+    });
+    const hub = new FlowHub({ now: () => T0 }, { keepMs: 0 });
+    const { flow, release } = hub.acquire('ES', 0.25, 2);
+    const auto = bigTrades(flow, AUTO, TESSERA_GROUPING, 2);
+    await vi.waitFor(() => expect(auto.feed.autoReady).toBe(true));
+    const spans = rt.toolCalls('market.get_big_trades').map((c) => {
+      const span = c.input as { from: number; to: number };
+      return [span.from, span.to];
+    });
+    expect(spans.slice(0, 2)).toEqual([
+      [ns(T0 - DAY), ns(T0)],
+      [ns(todayOpen), ns(T0)],
+    ]);
+    auto.release();
     release();
   });
 

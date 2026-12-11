@@ -113,7 +113,7 @@ impl ConceptLevels {
         &self,
         instrument: &InstrumentId,
     ) -> Result<(tessera_core::Timestamp, Vec<tessera_core::levels::Level>), MarketError> {
-        self.profiles.period_levels(instrument).await
+        tessera_market::line::behind(self.profiles.period_levels(instrument)).await
     }
 
     async fn initial_balance(
@@ -374,7 +374,7 @@ async fn refresh(
         let mut next = parts.clone();
         if prior_day_at.elapsed() >= REFRESH {
             prior_day_at = tokio::time::Instant::now();
-            if let Ok(p) = levels.prior_day(&instrument).await {
+            if let Ok(p) = tessera_market::line::behind(levels.prior_day(&instrument)).await {
                 next.prior_day = Some(p);
             }
         }

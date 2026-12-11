@@ -343,6 +343,56 @@ async fn the_forming_minutes_go_stale_as_the_market_moves_not_as_the_wall_clock_
 }
 
 #[tokio::test]
+async fn cold_reads_at_once_share_one_ask_for_their_minutes_and_the_forming_ones() {
+    let d = desk_with(|f| f.delay = Duration::from_millis(50)).await;
+    let reads = (0..3).map(|_| d.read(d.latest(Timeframe::M1, 300), Read::Through));
+    let answers = futures::future::join_all(reads).await;
+    assert!(answers.windows(2).all(|w| w[0] == w[1]));
+    let asked = d.fake.requests();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(asked[0].to, None);
+}
+
+#[tokio::test]
+async fn a_read_up_to_the_closed_bars_brings_the_forming_minutes_for_a_chart_reading_beside_it() {
+    let d = desk_with(|f| f.delay = Duration::from_millis(50)).await;
+    let mut closed = d.latest(Timeframe::M1, 300);
+    closed.to = Some(Timestamp(d.settled().0 - 1));
+    let (closed, live) = futures::future::join(
+        d.read(closed, Read::Through),
+        d.read(d.latest(Timeframe::M1, 300), Read::Through),
+    )
+    .await;
+    assert!(closed.bars.iter().all(|b| b.t < d.settled()));
+    assert_eq!(live.bars.last().unwrap().t, noon());
+    let asked = d.fake.requests();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(asked[0].to, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_chart_opening_while_the_fill_asks_todays_minutes_gets_the_forming_ones_from_that_ask() {
+    let d = desk_with(|f| f.delay = Duration::from_millis(500)).await;
+    let (publish, _seen) = collect();
+    let _guard = d
+        .cache
+        .fill(&d.router, &d.id, Timeframe::M1, publish)
+        .unwrap();
+    requested(&d, |n| n == 1).await;
+    let chart = d.read(d.latest(Timeframe::M5, 50), Read::Through).await;
+    assert_eq!(
+        chart.bars.last().unwrap().t,
+        CAL.bucket_start(noon(), Timeframe::M5)
+    );
+    let asked = d.fake.requests();
+    assert_eq!(asked[0].to, None, "{asked:?}");
+    assert!(
+        asked.iter().all(|r| r.from != Some(d.settled())),
+        "no separate ask for the forming minutes: {asked:?}"
+    );
+}
+
+#[tokio::test]
 async fn reads_at_once_share_one_ask_for_the_forming_minutes() {
     let d = desk_with(|f| f.delay = Duration::from_millis(50)).await;
     d.read(d.latest(Timeframe::M1, 300), Read::Through).await;
@@ -356,18 +406,16 @@ async fn reads_at_once_share_one_ask_for_the_forming_minutes() {
 }
 
 #[tokio::test]
-async fn kept_minutes_are_served_and_only_the_tail_is_asked_again() {
+async fn a_cold_read_asks_its_minutes_and_the_forming_ones_at_once_then_only_the_tail() {
     let d = desk().await;
     let cold = d.read(d.latest(Timeframe::M1, 300), Read::Through).await;
     assert_eq!(cold.bars.len(), 300);
     assert_eq!(cold.bars.last().unwrap().t, noon());
     assert!(cold.last_bar_open);
     let asked = d.fake.requests();
-    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert_eq!(asked.len(), 1, "one request through now: {asked:?}");
     assert_eq!(asked[0].tf, Timeframe::M1);
-    assert_eq!(asked[0].to, Some(Timestamp(d.settled().0 - 1)));
-    assert_eq!(asked[1].from, Some(d.settled()));
-    assert_eq!(asked[1].to, None);
+    assert_eq!(asked[0].to, None);
     let kept = d.store.covered(d.key()).unwrap();
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].end, d.settled().0);
@@ -388,10 +436,9 @@ async fn kept_minutes_are_served_and_only_the_tail_is_asked_again() {
         noon().add_nanos(30 * NANOS_PER_MINUTE)
     );
     let asked = d.fake.requests();
-    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert_eq!(asked.len(), 1, "{asked:?}");
     assert_eq!(asked[0].from, Some(before));
-    assert_eq!(asked[0].to, Some(Timestamp(d.settled().0 - 1)));
-    assert_eq!(asked[1].from, Some(d.settled()));
+    assert_eq!(asked[0].to, None);
     assert_eq!(d.store.covered(d.key()).unwrap().len(), 1);
 }
 
@@ -575,7 +622,10 @@ async fn bars_written_is_sent_once_per_stored_span() {
         d.fake
             .requests()
             .iter()
-            .filter_map(|r| Some((r.from?, Timestamp(r.to?.0 + 1))))
+            .filter_map(|r| {
+                let to = r.to.map_or(d.settled(), |t| Timestamp(t.0 + 1));
+                Some((r.from?, to))
+            })
             .collect()
     };
     d.read(d.latest(Timeframe::M1, 300), Read::Through).await;
@@ -732,11 +782,16 @@ async fn the_background_fill_reaches_its_depth_in_small_requests_and_stops() {
     for w in asked.windows(2) {
         assert!(w[1].from.unwrap() < w[0].from.unwrap());
     }
+    assert_eq!(
+        asked[0].to, None,
+        "the newest ask brings the forming minutes"
+    );
     for r in &asked {
         assert_eq!(r.tf, Timeframe::M1);
-        let rows = d.fake.minutes(r.from.unwrap(), r.to.unwrap()).len();
+        let to = r.to.unwrap_or(d.settled());
+        let rows = d.fake.minutes(r.from.unwrap(), to).len();
         assert!(rows < 9_000, "{rows}");
-        let wall = (r.to.unwrap().0 - r.from.unwrap().0) / NANOS_PER_MINUTE;
+        let wall = (to.0 - r.from.unwrap().0) / NANOS_PER_MINUTE;
         assert!(wall < 9_000, "{wall}");
     }
     let froms: Vec<Timestamp> = seen.lock().iter().filter_map(|k| k.from).collect();

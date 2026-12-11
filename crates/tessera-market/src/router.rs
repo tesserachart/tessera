@@ -402,20 +402,27 @@ impl MarketRouter {
         req: BarsRequest,
         read: Read,
     ) -> Result<BarSeries, MarketError> {
-        let _foreground = (read != Read::Kept && line::priority() == Priority::Foreground)
-            .then(|| self.foreground.enter());
-        if !conn.cache_bars() {
-            return conn.get_bars(req).await;
-        }
-        match (self.bar_cache(), read) {
-            (Some(cache), _) => cache.get_bars(conn, req, read).await,
-            (None, Read::Through | Read::Recent) => conn.get_bars(req).await,
-            (None, Read::Kept) => Ok(BarSeries {
-                instrument: req.instrument,
-                tf: req.tf,
-                bars: Vec::new(),
-                last_bar_open: false,
-            }),
+        let shown = read != Read::Kept && line::priority() == Priority::Foreground;
+        let _foreground = shown.then(|| self.foreground.enter());
+        let read_bars = async {
+            if !conn.cache_bars() {
+                return conn.get_bars(req).await;
+            }
+            match (self.bar_cache(), read) {
+                (Some(cache), _) => cache.get_bars(conn, req, read).await,
+                (None, Read::Through | Read::Recent) => conn.get_bars(req).await,
+                (None, Read::Kept) => Ok(BarSeries {
+                    instrument: req.instrument,
+                    tf: req.tf,
+                    bars: Vec::new(),
+                    last_bar_open: false,
+                }),
+            }
+        };
+        if shown {
+            line::ranked(Arc::new(|| Priority::Bars), read_bars).await
+        } else {
+            read_bars.await
         }
     }
 

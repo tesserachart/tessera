@@ -21,6 +21,12 @@ const SCENES = {
     layers: ['vwap', 'volume_profile', 'delta', 'footprint'],
     baseline: 'load-baseline.order-flow-5m.json',
   },
+  'big-trades-5m': {
+    tf: '5m',
+    template: null,
+    layers: ['vwap', 'volume_profile', 'delta', 'footprint', 'big_trades'],
+    baseline: 'load-baseline.big-trades-5m.json',
+  },
 } as const satisfies Record<
   string,
   { tf: string; template: string | null; layers: readonly string[]; baseline: string }

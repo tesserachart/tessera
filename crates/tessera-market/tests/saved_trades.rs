@@ -21,7 +21,9 @@ use tessera_core::{InstrumentId, Price, Qty, Timeframe, Timestamp};
 use tessera_host::{EventBus, TopicSizing};
 use tessera_market::history::BarCache;
 use tessera_market::hub::minutes::FlowPiece;
-use tessera_market::hub::{FILL_WAIT, MarketHub, PumpKey, REFUSED_AGAIN, Read};
+use tessera_market::hub::{
+    FILL_WAIT, MarketHub, PULL_SPAN, PumpKey, RECORDING_LINGER, REFUSED_AGAIN, Read,
+};
 use tessera_market::io::{
     BigTradeTier, BigTradesOutput, CompactFootprint, FootprintUpdate, GetBigTradesInput,
 };
@@ -499,7 +501,11 @@ async fn a_session_saved_whole_opens_after_a_restart_with_no_request() {
         let (got, r) = read(&hub, day).await;
         assert_eq!(seen(&got), seen(&truth(day)));
         assert_eq!((r.gaps.spans(), r.filling), (&[][..], false));
-        assert_eq!(fake.asked().len(), 46, "23 hours in half hours");
+        assert_eq!(
+            fake.asked().len(),
+            5,
+            "23 hours: the newest half hour, then pieces of six hours"
+        );
         drop(chart);
         closed_chart(&hub).await;
         saved.settle();
@@ -658,11 +664,8 @@ async fn a_partly_saved_session_asks_only_the_span_it_misses() {
     settled(&hub, &fake).await;
     assert_eq!(
         fake.asked(),
-        vec![
-            Span::new(at(10, 2, 12, 15), gap_end),
-            Span::new(noon, at(10, 2, 12, 15)),
-        ],
-        "the missing 45 minutes, newest half hour first"
+        vec![Span::new(noon, gap_end)],
+        "the missing 45 minutes in one ask"
     );
     let (got, r) = read(&hub, day).await;
     assert_eq!(seen(&got), seen(&truth(day)));
@@ -711,10 +714,10 @@ async fn a_studied_instrument_fills_its_session_before_a_watched_market_or_a_dow
     settled(&hub, &fake).await;
     let asked = fake.asked_for.lock().clone();
     let charted: Vec<usize> = (0..asked.len()).filter(|&k| asked[k] == nq()).collect();
-    assert!(
-        charted.len() > 30,
-        "the session is asked in half hours: {}",
-        charted.len()
+    assert_eq!(
+        charted.len(),
+        5,
+        "the newest half hour, then pieces of six hours: {asked:?}"
     );
     let (first, last) = (charted[0], charted[charted.len() - 1]);
     assert_eq!(
@@ -755,9 +758,41 @@ async fn a_watched_market_fills_behind_the_chart_and_a_studied_one_in_front() {
         watched.iter().all(|p| *p == Priority::Background),
         "{watched:?}"
     );
+    assert_eq!(
+        studied.first(),
+        Some(&Priority::Foreground),
+        "the studied market's newest half hour is the study's: {studied:?}"
+    );
     assert!(
-        studied.iter().all(|p| *p == Priority::Foreground),
-        "{studied:?}"
+        studied[1..].iter().all(|p| *p == Priority::Prints),
+        "the rest of its session goes behind the studies: {studied:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_chart_with_big_trades_alone_reads_its_prints_in_front_of_the_background() {
+    let dir = tempfile::tempdir().unwrap();
+    let saved = saved_in(&dir);
+    let now = at(10, 2, 17, 30);
+    let fake = Replays::new(now);
+    let hub = hub(&fake, &saved);
+    hub.set_linger(RECORDING_LINGER);
+    let tool = GetBigTrades(Arc::clone(&hub));
+    let _chart = hub.acquire(PumpKey::Trades(nq())).unwrap();
+    let reading = big_trades(&tool, now - 30 * NANOS_PER_MINUTE, now).await;
+    assert!(reading.filling);
+    settled(&hub, &fake).await;
+    let asked: Vec<Priority> = fake
+        .asked_as
+        .lock()
+        .iter()
+        .filter(|(i, _)| *i == nq())
+        .map(|(_, p)| *p)
+        .collect();
+    assert!(!asked.is_empty());
+    assert!(
+        asked.iter().all(|p| *p != Priority::Background),
+        "big trades on screen are a study, so their prints never wait behind a download: {asked:?}"
     );
 }
 
@@ -822,11 +857,12 @@ async fn scrolling_back_past_the_saved_days_pulls_older_sessions_one_request_at_
     for d in [session(10, 1), session(9, 30)] {
         let mut end = d.end;
         while end > d.start {
-            want.push(Span::new(end - 30 * NANOS_PER_MINUTE, end));
-            end -= 30 * NANOS_PER_MINUTE;
+            let start = (end - PULL_SPAN).max(d.start);
+            want.push(Span::new(start, end));
+            end = start;
         }
     }
-    assert_eq!(fake.asked(), want, "each half hour once, newest first");
+    assert_eq!(fake.asked(), want, "each six hours once, newest first");
     assert_eq!(fake.most_in_flight.load(Ordering::SeqCst), 1);
 
     saved.settle();
@@ -1490,6 +1526,105 @@ async fn on_a_fresh_install_the_first_chart_scores_big_trades_against_five_pulle
         strays,
         Vec::<Span>::new(),
         "asked only today's session and the five the model reads"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_models_pull_shares_the_line_with_todays_read_and_asks_no_span_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let saved = saved_in(&dir);
+    let now = at(10, 2, 12, 0);
+    let fake = Replays::new(now);
+    let hub = hub(&fake, &saved);
+    let tool = GetBigTrades(Arc::clone(&hub));
+    let today = session(10, 2);
+    let trailing = [(9, 25), (9, 28), (9, 29), (9, 30), (10, 1)].map(|(m, d)| session(m, d));
+    let _footprint = hub
+        .acquire(PumpKey::Footprint(nq(), Timeframe::M1, 1))
+        .unwrap();
+    settle("today's read under way", || fake.asked().len(), |n| *n > 0).await;
+    big_trades(&tool, now - 30 * NANOS_PER_MINUTE, now).await;
+    let whole_on_disk = |s: &Span| {
+        saved
+            .store()
+            .missing(contract().key(), s.start, s.end)
+            .unwrap()
+            .iter()
+            .all(|h| !CAL.is_open(Timestamp(h.start)))
+    };
+    settle(
+        "the model's five trailing sessions pulled and saved",
+        || {
+            let whole: Vec<bool> = trailing.iter().map(whole_on_disk).collect();
+            (whole, fake.asked().len())
+        },
+        |(whole, _)| whole.iter().all(|w| *w),
+    )
+    .await;
+    settled(&hub, &fake).await;
+
+    let asked = fake.asked();
+    let todays = |a: &Span| today.start <= a.start && a.end <= today.end;
+    let last_of_today = asked.iter().rposition(todays).unwrap();
+    let first_older = asked.iter().position(|a| a.end <= today.start).unwrap();
+    assert!(
+        first_older < last_of_today,
+        "the model's pull began before today's read ended: {asked:?}"
+    );
+    let mut sorted = asked.clone();
+    sorted.sort_by_key(|a| a.start);
+    assert!(
+        sorted.windows(2).all(|w| w[0].end <= w[1].start),
+        "no span asked twice: {sorted:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn todays_auto_firms_up_once_its_five_sessions_are_in_while_older_days_still_pull() {
+    let dir = tempfile::tempdir().unwrap();
+    let saved = saved_in(&dir);
+    let now = at(10, 4, 18, 30);
+    let fake = Replays::new(now);
+    let hub = hub(&fake, &saved);
+    let tool = GetBigTrades(Arc::clone(&hub));
+    let trailing = [(9, 28), (9, 29), (9, 30), (10, 1), (10, 2)].map(|(m, d)| session(m, d));
+    fake.held_before.send_replace(Some(trailing[0].start));
+    let _chart = hub.acquire(PumpKey::Trades(nq())).unwrap();
+    let friday = session(10, 2);
+    big_trades(&tool, friday.start, friday.end).await;
+    let today = || big_trades(&tool, now - 30 * NANOS_PER_MINUTE, now);
+    assert!(
+        today().await.filling,
+        "the trailing sessions are still to come"
+    );
+
+    let whole_on_disk = |s: &Span| {
+        saved
+            .store()
+            .missing(contract().key(), s.start, s.end)
+            .unwrap()
+            .iter()
+            .all(|h| !CAL.is_open(Timestamp(h.start)))
+    };
+    settle(
+        "today's five trailing sessions pulled and saved",
+        || trailing.iter().map(whole_on_disk).collect::<Vec<_>>(),
+        |whole| whole.iter().all(|w| *w),
+    )
+    .await;
+    let firm = settle_async(
+        "today's Auto answer",
+        || async {
+            let a = today().await;
+            (a.filling, a.rule.model_sessions)
+        },
+        |(filling, sessions)| !*filling && *sessions == 5,
+    )
+    .await;
+    assert_eq!(firm, (false, 5));
+    assert!(
+        !whole_on_disk(&session(9, 25)),
+        "the older day's session is still being pulled"
     );
 }
 

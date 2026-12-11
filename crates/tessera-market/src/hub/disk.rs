@@ -14,7 +14,8 @@ use tessera_store::ticks::{Span, TickRow, holes};
 
 use super::gaps::{Gaps, session_parts};
 use super::past::Known;
-use super::{FILL_SPAN, Flow, REFUSED_AGAIN, REFUSED_AGAIN_MAX};
+use super::{FILL_SPAN, Flow, PULL_SPAN, REFUSED_AGAIN, REFUSED_AGAIN_MAX};
+use crate::line;
 use crate::provider::MarketDataProvider;
 use crate::router::MarketRouter;
 use crate::saved::{self, Contract, DayPin, SavedTrades, by_trade_date};
@@ -135,7 +136,12 @@ impl Disk {
         });
     }
 
-    pub(crate) fn fill_step(&self, floor: i64, to: i64) -> tessera_store::Result<FillStep> {
+    pub(crate) fn fill_step(
+        &self,
+        floor: i64,
+        to: i64,
+        size: i64,
+    ) -> tessera_store::Result<FillStep> {
         let key = self.contract.key();
         self.saved.store().snapshot(|store| {
             let mut whole_from = to;
@@ -155,7 +161,7 @@ impl Disk {
                     store.read(key, from, to)?,
                 ));
             }
-            Ok(FillStep::Ask(Span::new(below.max(to - FILL_SPAN), to)))
+            Ok(FillStep::Ask(Span::new(below.max(to - size), to)))
         })
     }
 
@@ -169,6 +175,23 @@ impl Disk {
             .into_iter()
             .flat_map(|m| unrefused(&refused, m))
             .collect())
+    }
+
+    pub(crate) fn beside_session_read(&self, held: Known) -> Option<Known> {
+        if !held.loading {
+            return Some(held);
+        }
+        let from = held.from?;
+        Some(Known {
+            from: Some(Timestamp(self.session_open_at(from.0))),
+            ..held
+        })
+    }
+
+    pub(crate) fn session_open_at(&self, t: i64) -> i64 {
+        self.calendar
+            .session(self.calendar.trade_date(Timestamp(t)))
+            .map_or(t, |s| s.open.0.min(t))
     }
 
     pub(crate) fn source(&self) -> tessera_core::market::DataSource {
@@ -296,6 +319,8 @@ pub(crate) struct Reach {
     asked: Vec<Span>,
     refusals: u32,
     held_back: bool,
+    near_refusal: bool,
+    landing: Vec<Span>,
 }
 
 pub(crate) struct Wanted {
@@ -357,7 +382,21 @@ impl Reach {
             })
             .flat_map(|m| holes(&self.asked, m).into_iter().rev())
             .find_map(|h| session_parts(calendar, h).pop())
-            .map(|p| Span::new(p.start.max(p.end - FILL_SPAN), p.end))
+            .map(|p| Span::new(p.start.max(p.end - self.piece()), p.end))
+    }
+
+    fn piece(&self) -> i64 {
+        if self.near_refusal {
+            FILL_SPAN
+        } else {
+            PULL_SPAN
+        }
+    }
+
+    fn refused_wide(&mut self, chunk: Span) -> bool {
+        let wide = chunk.end - chunk.start > FILL_SPAN;
+        self.near_refusal |= wide;
+        wide
     }
 
     pub(crate) fn is_refused(&self) -> bool {
@@ -379,8 +418,21 @@ impl Reach {
         }
     }
 
+    pub(crate) fn lands_within(&self, span: Span) -> bool {
+        self.landing
+            .iter()
+            .any(|l| l.start < span.end && span.start < l.end)
+    }
+
+    fn landed(&mut self, chunk: Span) {
+        if let Some(i) = self.landing.iter().position(|l| *l == chunk) {
+            self.landing.swap_remove(i);
+        }
+    }
+
     fn mark(&mut self, chunk: Span) {
         self.refusals = 0;
+        self.landing.push(chunk);
         let i = self.asked.partition_point(|s| s.start < chunk.start);
         self.asked.insert(i, chunk);
         let mut merged: Vec<Span> = Vec::with_capacity(self.asked.len());
@@ -430,7 +482,7 @@ pub(crate) async fn pull_after_session_read(
         return false;
     };
     let weak = Arc::downgrade(flow);
-    if !held.loading {
+    if let Some(held) = disk.beside_session_read(held) {
         return pull_unheld(&weak, router, disk, id, want, held).await;
     }
     let waiting = WaitingPull::new(flow);
@@ -530,7 +582,7 @@ async fn reach(
     id: &InstrumentId,
     now: Timestamp,
 ) {
-    pull(flow, router, disk, id, now).await;
+    line::kept(pull(flow, router, disk, id, now)).await;
     if let Some(f) = flow.upgrade() {
         f.filled.send_modify(|n| *n += 1);
     }
@@ -543,7 +595,8 @@ async fn pull(
     id: &InstrumentId,
     now: Timestamp,
 ) {
-    let _foreground = router.foreground().enter();
+    let mut foreground = None;
+    let mut saving: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     loop {
         let Some(want) = flow.upgrade().and_then(|f| f.reach.lock().wanted()) else {
             return;
@@ -564,33 +617,49 @@ async fn pull(
                 return;
             }
             match r.next(disk.calendar, &missing, want) {
-                Some(c) => c,
-                None if r.settle(want) => return,
-                None => continue,
+                Some(c) => Some(c),
+                None if saving.is_empty() && r.settle(want) => return,
+                None => None,
             }
         };
+        let Some(chunk) = chunk else {
+            drop(f);
+            for s in saving.drain(..) {
+                let _ = s.await;
+            }
+            continue;
+        };
         f.shown.lock().pin(disk, chunk);
+        let rank = if beside_unstudied_read(&f) {
+            foreground = None;
+            line::Priority::Background
+        } else {
+            foreground.get_or_insert_with(|| router.foreground().enter());
+            line::Priority::Prints
+        };
         drop(f);
         router.minute_fills().idle().await;
-        let answer = super::once_served(router, id, || saved::ask(router, id, chunk)).await;
+        let ask = super::once_served(router, id, || saved::ask(router, id, chunk));
+        let answer = line::ranked(Arc::new(move || rank), ask).await;
         let Some(f) = flow.upgrade() else { return };
         match answer {
             Ok(rows) => {
-                let (d, c) = (disk.clone(), disk.contract.clone());
-                let kept = tokio::task::spawn_blocking(move || {
-                    d.saved.save_answer(&c, d.calendar, &rows, chunk, now)
-                })
-                .await;
-                if let Ok(Err(e)) = kept {
-                    tracing::warn!(%id, error = %e, "older trades were not saved");
-                }
                 f.reach.lock().mark(chunk);
-                if opens_its_session(disk.calendar, chunk) {
-                    f.filled.send_modify(|n| *n += 1);
-                }
+                saving.push(tokio::spawn(save_pulled(
+                    Weak::clone(flow),
+                    disk.clone(),
+                    id.clone(),
+                    rows,
+                    chunk,
+                    now,
+                )));
             }
             Err(e) => {
                 tracing::info!(%id, error = %e, "the connection gave no older trades");
+                let down = matches!(e, crate::provider::MarketError::Unavailable(_));
+                if !down && f.reach.lock().refused_wide(chunk) {
+                    continue;
+                }
                 if matches!(
                     e,
                     crate::provider::MarketError::Unsupported(_)
@@ -602,6 +671,37 @@ async fn pull(
             }
         }
     }
+}
+
+async fn save_pulled(
+    flow: Weak<Flow>,
+    disk: Disk,
+    id: InstrumentId,
+    rows: Vec<TickRow>,
+    chunk: Span,
+    now: Timestamp,
+) {
+    let calendar = disk.calendar;
+    let kept = tokio::task::spawn_blocking(move || {
+        disk.saved
+            .save_answer(&disk.contract, disk.calendar, &rows, chunk, now)
+    })
+    .await;
+    if let Ok(Err(e)) = kept {
+        tracing::warn!(%id, error = %e, "older trades were not saved");
+    }
+    let Some(f) = flow.upgrade() else {
+        return;
+    };
+    f.reach.lock().landed(chunk);
+    if opens_its_session(calendar, chunk) {
+        f.sessions_pulled.fetch_add(1, Ordering::Relaxed);
+        f.filled.send_modify(|n| *n += 1);
+    }
+}
+
+fn beside_unstudied_read(flow: &Flow) -> bool {
+    !flow.is_studied() && flow.held().is_some_and(|k| k.loading)
 }
 
 fn opens_its_session(calendar: SessionCalendar, chunk: Span) -> bool {
@@ -627,7 +727,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reach_asks_the_newest_unasked_session_time_in_half_hours() {
+    fn a_reach_asks_the_newest_unasked_session_time_in_pieces_of_six_hours() {
         let cal = SessionCalendar::CmeEquityIndex;
         let mut r = Reach::default();
         let want = Span::new(at(1, 15, 0), at(2, 9, 0));
@@ -639,13 +739,27 @@ mod tests {
         r.mark(Span::new(at(1, 18, 0), at(1, 18, 30)));
         assert_eq!(
             r.next(cal, &missing, want),
-            Some(Span::new(at(1, 16, 30), at(1, 17, 0))),
+            Some(Span::new(at(1, 15, 0), at(1, 17, 0))),
             "the maintenance hour is skipped"
         );
         r.refuse(at(1, 17, 0));
         assert_eq!(r.next(cal, &missing, want), None);
         r.reopen();
         assert!(r.next(cal, &missing, want).is_some());
+    }
+
+    #[test]
+    fn a_piece_answered_but_not_yet_saved_still_lands_within_its_span() {
+        let cal = SessionCalendar::CmeEquityIndex;
+        let mut r = Reach::default();
+        let want = Span::new(at(1, 12, 0), at(1, 18, 0));
+        let piece = Span::new(at(1, 12, 0), at(1, 18, 0));
+        r.mark(piece);
+        assert_eq!(r.next(cal, &[piece], want), None, "nothing is asked twice");
+        assert!(r.lands_within(Span::new(at(1, 12, 0), at(1, 13, 0))));
+        assert!(!r.lands_within(Span::new(at(1, 18, 0), at(1, 19, 0))));
+        r.landed(piece);
+        assert!(!r.lands_within(want), "once saved, a read of it is whole");
     }
 
     #[tokio::test(start_paused = true)]

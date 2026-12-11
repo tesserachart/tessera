@@ -5,21 +5,39 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 use tokio::sync::oneshot;
+use tokio::time::Instant;
 
 pub const FOREGROUND_TURN: Duration = Duration::from_secs(10);
+pub const PRINTS_TURN: Duration = Duration::from_secs(3);
 pub const BACKGROUND_TURN: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Priority {
+    Bars,
     Foreground,
+    Prints,
     Background,
 }
 
 impl Priority {
     pub fn turn(self) -> Duration {
         match self {
-            Priority::Foreground => FOREGROUND_TURN,
+            Priority::Bars | Priority::Foreground => FOREGROUND_TURN,
+            Priority::Prints => PRINTS_TURN,
             Priority::Background => BACKGROUND_TURN,
+        }
+    }
+
+    fn served_before(self, other: Priority) -> bool {
+        self.rank() < other.rank()
+    }
+
+    fn rank(self) -> u8 {
+        match self {
+            Priority::Bars => 0,
+            Priority::Foreground => 1,
+            Priority::Prints => 2,
+            Priority::Background => 3,
         }
     }
 }
@@ -42,8 +60,39 @@ pub async fn ranked<F: Future>(rank: Rank, work: F) -> F::Output {
     RANK.scope(rank, work).await
 }
 
+pub const KEPT_BETWEEN_ASKS: Duration = Duration::from_millis(500);
+
+tokio::task_local! {
+    static KEEP: Keep;
+}
+
+pub async fn kept<F: Future>(work: F) -> F::Output {
+    KEEP.scope(Keep::default(), work).await
+}
+
+#[derive(Clone, Default)]
+struct Keep(Arc<Mutex<Vec<Claim>>>);
+
+impl Keep {
+    fn on(&self, line: &Line, rank: Rank) -> u64 {
+        let mut claims = self.0.lock();
+        if let Some(c) = claims.iter().find(|c| Arc::ptr_eq(&c.queue, &line.queue)) {
+            return c.id;
+        }
+        let claim = line.claim_with(rank, true);
+        let id = claim.id;
+        claims.push(claim);
+        id
+    }
+}
+
+fn foreground() -> Rank {
+    Arc::new(|| Priority::Foreground)
+}
+
 struct Waiter {
     rank: Option<Rank>,
+    kept: Option<u64>,
     tx: oneshot::Sender<Turn>,
 }
 
@@ -55,10 +104,33 @@ impl Waiter {
     }
 }
 
+struct Held {
+    id: u64,
+    rank: Rank,
+    lapses: bool,
+    turns: usize,
+    idle_since: Instant,
+}
+
+impl Held {
+    fn lapses_at(&self) -> Option<Instant> {
+        (self.lapses && self.turns == 0).then(|| self.idle_since + KEPT_BETWEEN_ASKS)
+    }
+}
+
+enum Hold {
+    Free,
+    Held,
+    Until(Instant),
+}
+
 #[derive(Default)]
 struct Queue {
     busy: bool,
     waiting: VecDeque<Waiter>,
+    claims: Vec<Held>,
+    claimed: u64,
+    wake_at: Option<Instant>,
 }
 
 impl std::fmt::Debug for Queue {
@@ -71,14 +143,68 @@ impl std::fmt::Debug for Queue {
 }
 
 impl Queue {
-    fn next(&mut self) -> Option<oneshot::Sender<Turn>> {
-        let at = self
-            .waiting
-            .iter()
-            .position(|w| w.priority() == Priority::Foreground)
-            .unwrap_or(0);
-        self.waiting.remove(at).map(|w| w.tx)
+    fn next(&mut self) -> Next {
+        let mut at: Option<(usize, Priority)> = None;
+        for (i, w) in self.waiting.iter().enumerate() {
+            let p = w.priority();
+            if at.is_none_or(|(_, best)| p.served_before(best)) {
+                at = Some((i, p));
+            }
+        }
+        let Some((i, p)) = at else {
+            return Next::Idle;
+        };
+        match self.hold_for(p) {
+            Hold::Free => {}
+            Hold::Held => return Next::Idle,
+            Hold::Until(at) => return Next::WakeAt(at),
+        }
+        let Some(w) = self.waiting.remove(i) else {
+            return Next::Idle;
+        };
+        self.took(w.kept);
+        Next::Hand(w.tx, w.kept)
     }
+
+    fn hold_for(&self, p: Priority) -> Hold {
+        let now = Instant::now();
+        let mut until: Option<Instant> = None;
+        for c in self.claims.iter().filter(|c| (c.rank)().served_before(p)) {
+            match c.lapses_at() {
+                None => return Hold::Held,
+                Some(at) if at > now => until = Some(until.map_or(at, |u| u.max(at))),
+                Some(_) => {}
+            }
+        }
+        until.map_or(Hold::Free, Hold::Until)
+    }
+
+    fn took(&mut self, kept: Option<u64>) {
+        if let Some(c) = self.claims.iter_mut().find(|c| Some(c.id) == kept) {
+            c.turns += 1;
+        }
+    }
+
+    fn gave_back(&mut self, kept: Option<u64>) {
+        if let Some(c) = self.claims.iter_mut().find(|c| Some(c.id) == kept) {
+            c.turns = c.turns.saturating_sub(1);
+            c.idle_since = Instant::now();
+        }
+    }
+
+    fn wake(&mut self, at: Instant) -> Option<Instant> {
+        if self.wake_at.is_some_and(|w| w <= at) {
+            return None;
+        }
+        self.wake_at = Some(at);
+        Some(at)
+    }
+}
+
+enum Next {
+    Idle,
+    WakeAt(Instant),
+    Hand(oneshot::Sender<Turn>, Option<u64>),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -95,17 +221,56 @@ impl Line {
         self.wait(Some(Arc::new(move || priority))).await
     }
 
+    pub fn claim(&self) -> Claim {
+        self.claim_with(
+            RANK.try_with(Arc::clone).unwrap_or_else(|_| foreground()),
+            false,
+        )
+    }
+
+    fn claim_with(&self, rank: Rank, lapses: bool) -> Claim {
+        let mut q = self.queue.lock();
+        q.claimed += 1;
+        let id = q.claimed;
+        q.claims.push(Held {
+            id,
+            rank,
+            lapses,
+            turns: 0,
+            idle_since: Instant::now(),
+        });
+        Claim {
+            id,
+            queue: Arc::clone(&self.queue),
+        }
+    }
+
     async fn wait(&self, rank: Option<Rank>) -> Turn {
-        let wait = {
+        let kept = KEEP
+            .try_with(|k| k.on(self, rank.clone().unwrap_or_else(foreground)))
+            .ok();
+        let (wait, wake) = {
             let mut q = self.queue.lock();
-            if !q.busy {
-                q.busy = true;
-                return Turn::on(&self.queue);
+            if let Some(c) = q.claims.iter_mut().find(|c| Some(c.id) == kept) {
+                c.rank = rank.clone().unwrap_or_else(foreground);
             }
+            let priority = rank.as_ref().map_or(Priority::Foreground, |rank| rank());
+            let wake = match q.hold_for(priority) {
+                Hold::Free if !q.busy => {
+                    q.busy = true;
+                    q.took(kept);
+                    return Turn::on(&self.queue, kept);
+                }
+                Hold::Until(at) if !q.busy => q.wake(at),
+                _ => None,
+            };
             let (tx, rx) = oneshot::channel();
-            q.waiting.push_back(Waiter { rank, tx });
-            rx
+            q.waiting.push_back(Waiter { rank, kept, tx });
+            (rx, wake)
         };
+        if let Some(at) = wake {
+            wake_at(&self.queue, at);
+        }
         wait.await
             .expect("a waiting ask's sender is only dropped by handing it the turn")
     }
@@ -115,7 +280,7 @@ impl Line {
         let foreground = q
             .waiting
             .iter()
-            .filter(|w| w.priority() == Priority::Foreground)
+            .filter(|w| w.priority() != Priority::Background)
             .count();
         (foreground, q.waiting.len() - foreground)
     }
@@ -124,39 +289,89 @@ impl Line {
 #[derive(Debug)]
 pub struct Turn {
     queue: Option<Arc<Mutex<Queue>>>,
+    kept: Option<u64>,
 }
 
 impl Turn {
-    fn on(queue: &Arc<Mutex<Queue>>) -> Self {
+    fn on(queue: &Arc<Mutex<Queue>>, kept: Option<u64>) -> Self {
         Self {
             queue: Some(Arc::clone(queue)),
+            kept,
         }
     }
 }
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        let Some(queue) = self.queue.take() else {
-            return;
-        };
-        loop {
-            let next = {
-                let mut q = queue.lock();
-                let next = q.next();
-                q.busy = next.is_some();
-                next
-            };
-            let Some(next) = next else {
+        if let Some(queue) = self.queue.take() {
+            queue.lock().gave_back(self.kept);
+            hand_on(&queue, true);
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Claim {
+    id: u64,
+    queue: Arc<Mutex<Queue>>,
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        self.queue.lock().claims.retain(|c| c.id != self.id);
+        hand_on(&self.queue, false);
+    }
+}
+
+fn hand_on(queue: &Arc<Mutex<Queue>>, mut holding: bool) {
+    loop {
+        let next = {
+            let mut q = queue.lock();
+            if !holding && q.busy {
                 return;
-            };
-            match next.send(Turn::on(&queue)) {
-                Ok(()) => return,
-                Err(mut unwanted) => {
-                    unwanted.queue = None;
-                }
+            }
+            let next = q.next();
+            q.busy = matches!(next, Next::Hand(..));
+            match next {
+                Next::Idle => return,
+                Next::WakeAt(at) => match q.wake(at) {
+                    Some(at) => {
+                        drop(q);
+                        wake_at(queue, at);
+                        return;
+                    }
+                    None => return,
+                },
+                Next::Hand(tx, kept) => (tx, kept),
+            }
+        };
+        let (tx, kept) = next;
+        match tx.send(Turn::on(queue, kept)) {
+            Ok(()) => return,
+            Err(mut unwanted) => {
+                unwanted.queue = None;
+                queue.lock().gave_back(kept);
+                holding = true;
             }
         }
     }
+}
+
+fn wake_at(queue: &Arc<Mutex<Queue>>, at: Instant) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let queue = Arc::clone(queue);
+    runtime.spawn(async move {
+        tokio::time::sleep_until(at).await;
+        {
+            let mut q = queue.lock();
+            if q.wake_at == Some(at) {
+                q.wake_at = None;
+            }
+        }
+        hand_on(&queue, false);
+    });
 }
 
 #[cfg(test)]
@@ -225,6 +440,39 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn bars_go_first_then_studies_then_big_trades_prints_then_background() {
+        let line = Line::default();
+        let held = line.turn_as(Priority::Foreground).await;
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let ask = |name: &'static str, priority: Priority| {
+            let (l, o) = (line.clone(), Arc::clone(&order));
+            tokio::spawn(async move {
+                let _t = l.turn_as(priority).await;
+                o.lock().push(name);
+            })
+        };
+        let asks = [
+            ask("download", Priority::Background),
+            ask("model", Priority::Prints),
+            ask("ticks", Priority::Foreground),
+            ask("minutes", Priority::Foreground),
+            ask("bars", Priority::Bars),
+        ];
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(line.waiting(), (4, 1));
+        drop(held);
+        for a in asks {
+            a.await.unwrap();
+        }
+        assert_eq!(
+            *order.lock(),
+            ["bars", "ticks", "minutes", "model", "download"]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_waiting_ask_whose_work_comes_into_view_goes_first() {
         let line = Line::default();
         let held = line.turn_as(Priority::Background).await;
@@ -258,6 +506,119 @@ mod tests {
         recording.await.unwrap();
         download.await.unwrap();
         assert_eq!(*order.lock(), ["recording", "download"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_paged_reply_keeps_the_line_from_lower_ranks_between_its_pages() {
+        let line = Line::default();
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let (l, o) = (line.clone(), Arc::clone(&order));
+        let pages = tokio::spawn(ranked(Arc::new(|| Priority::Prints), async move {
+            let _claim = l.claim();
+            for n in 0..3 {
+                let _t = l.turn().await;
+                o.lock().push(format!("page {n}"));
+                sleep(secs(3)).await;
+            }
+        }));
+        tokio::task::yield_now().await;
+        let ask = |name: &'static str, priority: Priority| {
+            let (l, o) = (line.clone(), Arc::clone(&order));
+            tokio::spawn(async move {
+                let _t = l.turn_as(priority).await;
+                o.lock().push(name.to_owned());
+                sleep(secs(1)).await;
+            })
+        };
+        let download = ask("download", Priority::Background);
+        sleep(secs(1)).await;
+        let study = ask("study", Priority::Foreground);
+        pages.await.unwrap();
+        study.await.unwrap();
+        download.await.unwrap();
+        assert_eq!(
+            *order.lock(),
+            ["page 0", "study", "page 1", "page 2", "download"]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lower_ask_at_an_idle_line_waits_for_an_open_claim_to_end() {
+        let line = Line::default();
+        let claim = ranked(Arc::new(|| Priority::Prints), async { line.claim() }).await;
+        let l = line.clone();
+        let download = tokio::spawn(async move { drop(l.turn_as(Priority::Background).await) });
+        tokio::task::yield_now().await;
+        assert_eq!(line.waiting(), (0, 1));
+        let study = tokio::time::timeout(secs(1), line.turn_as(Priority::Foreground))
+            .await
+            .expect("a higher ask goes at once");
+        drop(study);
+        assert!(!download.is_finished());
+        drop(claim);
+        tokio::time::timeout(secs(1), download)
+            .await
+            .expect("the claim's end hands the line on")
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_kept_run_of_asks_holds_the_line_from_lower_ranks_between_its_asks() {
+        let line = Line::default();
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let (l, o) = (line.clone(), Arc::clone(&order));
+        let run = tokio::spawn(ranked(
+            Arc::new(|| Priority::Prints),
+            kept(async move {
+                for n in 0..3 {
+                    {
+                        let _t = l.turn().await;
+                        o.lock().push(format!("piece {n}"));
+                        sleep(secs(2)).await;
+                    }
+                    sleep(Duration::from_millis(100)).await;
+                }
+                sleep(secs(5)).await;
+            }),
+        ));
+        tokio::task::yield_now().await;
+        let (l, o) = (line.clone(), Arc::clone(&order));
+        let asked = Instant::now();
+        let download = tokio::spawn(async move {
+            let _t = l.turn_as(Priority::Background).await;
+            o.lock().push("download".to_owned());
+            asked.elapsed()
+        });
+        let waited = download.await.unwrap();
+        assert_eq!(*order.lock(), ["piece 0", "piece 1", "piece 2", "download"]);
+        assert_eq!(waited, Duration::from_millis(6_200) + KEPT_BETWEEN_ASKS);
+        run.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_kept_run_lets_a_study_in_between_its_asks() {
+        let line = Line::default();
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let (l, o) = (line.clone(), Arc::clone(&order));
+        let run = tokio::spawn(ranked(
+            Arc::new(|| Priority::Prints),
+            kept(async move {
+                for n in 0..2 {
+                    let _t = l.turn().await;
+                    o.lock().push(format!("piece {n}"));
+                    sleep(secs(2)).await;
+                }
+            }),
+        ));
+        tokio::task::yield_now().await;
+        let (l, o) = (line.clone(), Arc::clone(&order));
+        let study = tokio::spawn(async move {
+            let _t = l.turn_as(Priority::Foreground).await;
+            o.lock().push("study".to_owned());
+        });
+        study.await.unwrap();
+        run.await.unwrap();
+        assert_eq!(*order.lock(), ["piece 0", "study", "piece 1"]);
     }
 
     #[tokio::test(start_paused = true)]

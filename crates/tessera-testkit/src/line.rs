@@ -24,6 +24,10 @@ impl Line {
         (fits as usize).max(1)
     }
 
+    pub fn claim(&self) -> line::Claim {
+        self.turns.claim()
+    }
+
     pub async fn send(&self, rows: usize) {
         let _turn = self.turns.turn().await;
         tokio::time::sleep(self.first_answer + self.streams(rows)).await;
@@ -31,6 +35,7 @@ impl Line {
 
     pub async fn send_replies(&self, prints: usize) {
         let cap = self.reply_cap(line::priority());
+        let _pages = self.claim();
         let mut left = prints;
         loop {
             let reply = left.min(cap);
@@ -93,5 +98,22 @@ mod tests {
         let ((), chart_done) = tokio::join!(download, chart);
         assert_eq!(chart_done, Duration::from_millis(3_100));
         assert_eq!(began.elapsed(), Duration::from_millis(11_100));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_download_waits_for_the_whole_prints_replay_not_just_its_page() {
+        let line = line();
+        let began = Instant::now();
+        let prints = line::ranked(
+            std::sync::Arc::new(|| Priority::Prints),
+            line.send_replies(60_000),
+        );
+        let download = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            line::behind(line.send(1_000)).await;
+            began.elapsed()
+        };
+        let ((), download_done) = tokio::join!(prints, download);
+        assert_eq!(download_done, Duration::from_millis(9_100));
     }
 }

@@ -781,6 +781,30 @@ describe('ChartFeed timeframe switch', () => {
     h.sources.clear();
   });
 
+  it('asks for a warmed timeframe at once when it comes on screen before its warm read answers', async () => {
+    const h = harness({ keepMs: 60_000 });
+    const feed = new ChartFeed(h.chart, { sources: h.sources, warm: true });
+    const asked = (tf: Timeframe) =>
+      snapshots(h.rt).filter((c) => (c.input as { tf: Timeframe; warm?: boolean }).tf === tf);
+    const waiting = (tf: Timeframe, warm: boolean) =>
+      vi.waitFor(() => {
+        const call = asked(tf).find((c) => !c.settled && ((c.input as { warm?: boolean }).warm === true) === warm);
+        if (!call) throw new Error(`no ${warm ? 'warm' : 'chart'} read of ${tf} waiting`);
+        return call;
+      });
+    feed.load('NQ', '1m', spec);
+    (await waiting('1m', false)).ok(candlesOf('1m'));
+    const warm = await waiting('5m', true);
+    feed.load('NQ', '5m', spec);
+    (await waiting('5m', false)).ok(candlesOf('5m'));
+    await vi.waitFor(() => expect(rows(h.chart.setData.mock.calls.at(-1)?.[1])).toEqual(wireBars('5m')));
+    warm.ok({ ...candlesOf('5m', 2), keptOnly: true });
+    await pause();
+    expect(rows(h.chart.setData.mock.calls.at(-1)![1])).toEqual(wireBars('5m'));
+    feed.dispose();
+    h.sources.clear();
+  });
+
   it('draws the new timeframe inside load when its source is warm, with no clear and no loading in between', async () => {
     const h = harness({ keepMs: 60_000 }, answerEveryTimeframe);
     const onLoading = vi.fn<(loading: boolean) => void>();

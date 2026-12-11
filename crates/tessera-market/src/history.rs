@@ -253,7 +253,7 @@ impl SeriesLock {
         let waiting = Arc::clone(&self.charts_waiting);
         Arc::new(move || {
             if waiting.load(Ordering::SeqCst) > 0 {
-                line::Priority::Foreground
+                line::Priority::Bars
             } else {
                 line::Priority::Background
             }
@@ -639,7 +639,7 @@ impl BarCache {
         if plan.opens_before <= plan.kept_before {
             return Ok(Vec::new());
         }
-        let to = Some(Timestamp(plan.opens_before - 1)).filter(|t| *t < now);
+        let to = tail_to(plan, now);
         let live = to.is_none();
         let waited_from = tokio::time::Instant::now();
         let fetching = live.then(|| self.tail_lock(s));
@@ -647,16 +647,14 @@ impl BarCache {
             Some(l) => Some(l.lock().await),
             None => None,
         };
-        let kept = live
-            .then(|| self.tails.lock().get(s).cloned())
-            .flatten()
-            .filter(|t| {
-                let fresh = match plan.read {
-                    Read::Recent => now.0.saturating_sub(t.as_of.0) < TAIL_FRESH,
-                    Read::Through | Read::Kept => t.at >= waited_from,
-                };
-                t.kept_before == plan.kept_before && fresh
-            });
+        let kept = self.tails.lock().get(s).cloned().filter(|t| {
+            let fresh = match plan.read {
+                Read::Recent => now.0.saturating_sub(t.as_of.0) < TAIL_FRESH,
+                Read::Through | Read::Kept => t.at >= plan.began.min(waited_from),
+            };
+            let reaches = to.is_none_or(|to| t.as_of > to);
+            t.kept_before == plan.kept_before && fresh && reaches
+        });
         let bars = match kept {
             Some(t) => t.bars,
             None => {
@@ -685,9 +683,10 @@ impl BarCache {
                 tail.bars
             }
         };
+        let before = to.map_or(i64::MAX, |t| t.0.saturating_add(1));
         Ok(bars
             .into_iter()
-            .filter(|b| b.t.0 >= plan.kept_before.max(s.earliest))
+            .filter(|b| b.t.0 >= plan.kept_before.max(s.earliest) && b.t.0 < before)
             .collect())
     }
 
@@ -735,22 +734,46 @@ impl BarCache {
         cal: SessionCalendar,
         span: Span,
     ) -> Result<usize, Failure> {
+        let now = self.clock.now();
+        let settled = s.base.settled_before(cal, now);
+        let with_forming = meets_the_forming(s.base, span, settled, now);
         let got = conn
             .get_bars(BarsRequest {
                 instrument: s.instrument.clone(),
                 tf: s.base.tf(),
                 from: Some(Timestamp(span.start)),
-                to: Some(Timestamp(span.end - 1)),
+                to: (!with_forming).then(|| Timestamp(span.end - 1)),
                 limit: None,
                 rth_only: false,
             })
             .await
             .map_err(Failure::Market)?;
-        let mut bars: Vec<Bar> = got
-            .bars
-            .into_iter()
-            .filter(|b| span.contains(b.t.0))
-            .collect();
+        if !with_forming {
+            return self.keep_answer(s, cal, span, got.bars).await;
+        }
+        let from = settled.max(s.earliest);
+        let (kept, forming): (Vec<Bar>, Vec<Bar>) =
+            got.bars.into_iter().partition(|b| b.t.0 < span.end);
+        self.tails.lock().insert(
+            s.clone(),
+            Tail {
+                kept_before: settled,
+                at: tokio::time::Instant::now(),
+                as_of: now,
+                bars: forming.into_iter().filter(|b| b.t.0 >= from).collect(),
+            },
+        );
+        self.keep_answer(s, cal, span, kept).await
+    }
+
+    async fn keep_answer(
+        &self,
+        s: &Series,
+        cal: SessionCalendar,
+        span: Span,
+        got: Vec<Bar>,
+    ) -> Result<usize, Failure> {
+        let mut bars: Vec<Bar> = got.into_iter().filter(|b| span.contains(b.t.0)).collect();
         s.own(&mut bars);
         let n = bars.len();
         let known = known(
@@ -1151,6 +1174,7 @@ struct Plan {
     history_begins: i64,
     limit: usize,
     read: Read,
+    began: tokio::time::Instant,
 }
 
 impl Plan {
@@ -1180,6 +1204,7 @@ impl Plan {
             history_begins,
             limit,
             read,
+            began: tokio::time::Instant::now(),
         }
     }
 }
@@ -1297,6 +1322,14 @@ fn trading_part(cal: SessionCalendar, base: Base, hole: Span) -> Option<Span> {
         .map(|seg| Span::new(seg.start.0.max(hole.start), seg.end.0.min(hole.end)))
         .filter(|t| !t.is_empty())
         .reduce(|a, b| Span::new(a.start.min(b.start), a.end.max(b.end)))
+}
+
+fn tail_to(plan: &Plan, now: Timestamp) -> Option<Timestamp> {
+    Some(Timestamp(plan.opens_before - 1)).filter(|t| *t < now)
+}
+
+fn meets_the_forming(base: Base, span: Span, settled: i64, now: Timestamp) -> bool {
+    base.intraday() && span.end == settled && settled < now.0
 }
 
 fn chunks(base: Base, hole: Span) -> Vec<Span> {
@@ -1432,7 +1465,7 @@ mod tests {
         let l = Arc::clone(&lock);
         let chart = tokio::spawn(async move { drop(l.take().await) });
         tokio::time::timeout(Duration::from_secs(1), async {
-            while rank() != line::Priority::Foreground {
+            while rank() != line::Priority::Bars {
                 tokio::task::yield_now().await;
             }
         })

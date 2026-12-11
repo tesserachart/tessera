@@ -18,7 +18,7 @@ use tessera_core::settle::settle_async;
 use tessera_core::time::{NANOS_PER_MILLI, NANOS_PER_MINUTE, NANOS_PER_SEC, local_to_timestamp};
 use tessera_core::{InstrumentId, Price, Qty, Timeframe, Timestamp};
 use tessera_host::{EventBus, TopicSizing};
-use tessera_market::hub::MarketHub;
+use tessera_market::hub::{MarketHub, ModelFresh};
 use tessera_market::io::{
     BigTradeCuts, BigTradeMode, BigTradeOutcome, BigTradeOutcomeKind, BigTradeTier,
     BigTradesOutput, GetBigTradesInput,
@@ -503,7 +503,10 @@ async fn a_model_read_again_answers_on_the_one_it_replaces_until_the_new_one_is_
         today,
         Grouping::default(),
         kept,
-        Some(Duration::ZERO),
+        ModelFresh {
+            for_at_most: Some(Duration::ZERO),
+            sessions_pulled: 0,
+        },
     );
     tape.trailing_held.send_replace(true);
     let again = call_ok(&hub, ask("NQ")).await;

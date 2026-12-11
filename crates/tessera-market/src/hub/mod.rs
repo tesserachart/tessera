@@ -74,6 +74,8 @@ pub const SERVED_RETRIES: u32 = 4;
 const SERVED_AGAIN: tessera_core::backoff::Backoff =
     tessera_core::backoff::Backoff::new(Duration::from_secs(1), Duration::from_secs(8));
 pub const FILL_SPAN: i64 = 30 * NANOS_PER_MINUTE;
+
+pub const PULL_SPAN: i64 = 6 * NANOS_PER_HOUR;
 pub const REFUSED_AGAIN: Duration = Duration::from_secs(60);
 pub const REFUSED_AGAIN_MAX: Duration = Duration::from_secs(30 * 60);
 
@@ -112,6 +114,7 @@ struct Flow {
     tape: Mutex<Tape>,
     past: Mutex<Past>,
     filled: watch::Sender<u64>,
+    sessions_pulled: AtomicU64,
     depth: Mutex<DepthRecorder>,
     trades: broadcast::Sender<Arc<Printed>>,
     book: watch::Sender<BookState>,
@@ -209,6 +212,7 @@ impl Flow {
             tape: Mutex::new(Tape::new(id.clone(), TAPE_MAX)),
             past: Mutex::new(Past::default()),
             filled: watch::channel(0).0,
+            sessions_pulled: AtomicU64::new(0),
             depth: Mutex::new(DepthRecorder::default()),
             trades: broadcast::channel(TRADE_FANOUT).0,
             book: watch::channel(BookState::Unseen).0,
@@ -225,14 +229,11 @@ impl Flow {
         }
     }
 
-    fn studied(self: &Arc<Self>) -> OnDrop<impl FnMut() + use<>> {
+    fn studied(self: &Arc<Self>) -> Studying {
         if self.studies.fetch_add(1, Ordering::Relaxed) == 0 {
             self.studied_now.notify_waiters();
         }
-        let flow = Arc::clone(self);
-        OnDrop(move || {
-            flow.studies.fetch_sub(1, Ordering::Relaxed);
-        })
+        Studying(Arc::clone(self))
     }
 
     fn is_studied(&self) -> bool {
@@ -504,9 +505,16 @@ struct ModelKey {
     grouping: Grouping,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ModelFresh {
+    pub for_at_most: Option<Duration>,
+    pub sessions_pulled: u64,
+}
+
 struct KeptModel {
     model: Arc<BigTradeModel>,
     stale_at: Option<tokio::time::Instant>,
+    sessions_pulled: u64,
 }
 
 #[derive(Default)]
@@ -591,8 +599,17 @@ impl std::fmt::Debug for MarketHub {
 
 pub type MarketPumpGuard = PumpGuard<PumpKey>;
 
+struct Studying(Arc<Flow>);
+
+impl Drop for Studying {
+    fn drop(&mut self) {
+        self.0.studies.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 pub struct Lingering {
     guard: Option<MarketPumpGuard>,
+    study: Option<Studying>,
     linger: Duration,
     parked: Option<(Arc<Parked>, PumpKey)>,
 }
@@ -620,8 +637,10 @@ impl Drop for Lingering {
         }
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             let linger = self.linger;
+            let study = self.study.take();
             rt.spawn(async move {
                 tokio::time::sleep(linger).await;
+                drop(study);
                 drop(guard);
             });
         }
@@ -805,7 +824,17 @@ async fn with_saved(
             s.pin(&disk, stored.scanned);
             s.is_shown()
         };
-        let pulled = reading.pulls.within(stored.scanned);
+        let reach_to = match (held.loading, p.0) {
+            (false, _) => Some(ceiling),
+            (true, i64::MAX) => None,
+            (true, known_from) => Some(disk.session_open_at(known_from)),
+        };
+        let pulled = reading
+            .pulls
+            .within(stored.scanned)
+            .zip(reach_to)
+            .map(|(p, to)| Span::new(p.start, p.end.min(to)))
+            .filter(|p| !p.is_empty());
         let askable: Vec<Span> = gaps
             .spans()
             .iter()
@@ -814,13 +843,14 @@ async fn with_saved(
         let held_back = askable.len() != gaps.spans().len()
             || askable.iter().zip(gaps.spans()).any(|(a, g)| a != g);
         let work = shown
-            && !held.loading
-            && pulled.is_some_and(|p| reach.next(disk.calendar, &askable, p).is_some());
+            && pulled.is_some_and(|p| {
+                reach.next(disk.calendar, &askable, p).is_some() || reach.lands_within(p)
+            });
         let want_from = pulled.map_or(stored.scanned.start, |p| p.start);
         let wanted = {
             let mut r = flow.reach.lock();
             r.hold_back(held_back);
-            r.want(Span::new(want_from, ceiling), work)
+            r.want(Span::new(want_from, reach_to.unwrap_or(ceiling)), work)
         };
         if wanted.start {
             disk::spawn_reach(
@@ -1082,7 +1112,15 @@ fn start_fill(
                     Some(saved) => disk_of(router, saved, id).await,
                     None => None,
                 };
-                fill_session(router, disk.as_ref(), weak, rx, id, generation).await
+                line::kept(fill_session(
+                    router,
+                    disk.as_ref(),
+                    weak,
+                    rx,
+                    id,
+                    generation,
+                ))
+                .await
             }
         })
         .await;
@@ -1187,7 +1225,6 @@ async fn fill_session(
     let join_at = join_at.min(session.close).0;
     let join_at = join_at - join_at.rem_euclid(NANOS_PER_MICRO);
     let mut foreground = None;
-    let rank = studied_first(flow);
     let mut steps = 0u32;
     loop {
         if steps > 0 {
@@ -1214,8 +1251,13 @@ async fn fill_session(
                 () = studied_now => {}
             }
         }
-        let step = fill_step(router, disk, id, floor, to, Timestamp(join_at));
-        let (span, rows) = line::ranked(Arc::clone(&rank), step).await?;
+        let (rank, size) = if steps == 1 {
+            (studied_as(flow, line::Priority::Foreground), FILL_SPAN)
+        } else {
+            (studied_as(flow, line::Priority::Prints), PULL_SPAN)
+        };
+        let step = fill_step(router, disk, id, floor, to, size, Timestamp(join_at));
+        let (span, rows) = line::ranked(rank, step).await?;
         let Some(f) = flow.upgrade() else {
             return Ok(());
         };
@@ -1224,11 +1266,11 @@ async fn fill_session(
     }
 }
 
-fn studied_first(flow: &Weak<Flow>) -> line::Rank {
+fn studied_as(flow: &Weak<Flow>, studied: line::Priority) -> line::Rank {
     let flow = Weak::clone(flow);
     Arc::new(move || {
         if flow.upgrade().is_some_and(|f| f.is_studied()) {
-            line::Priority::Foreground
+            studied
         } else {
             line::Priority::Background
         }
@@ -1245,15 +1287,16 @@ async fn fill_step(
     id: &InstrumentId,
     floor: i64,
     to: i64,
+    size: i64,
     now: Timestamp,
 ) -> Result<(Span, Vec<TickRow>), MarketError> {
     let Some(disk) = disk else {
-        let span = Span::new(floor.max(to - FILL_SPAN), to);
+        let span = Span::new(floor.max(to - size), to);
         return Ok((span, saved::ask(router, id, span).await?));
     };
     check_disk(router, disk, Span::new(floor, to)).await;
     let d = disk.clone();
-    let step = tokio::task::spawn_blocking(move || d.fill_step(floor, to))
+    let step = tokio::task::spawn_blocking(move || d.fill_step(floor, to, size))
         .await
         .map_err(|e| MarketError::Unavailable(format!("saved trades were not read: {e}")))?
         .map_err(|e| MarketError::Unavailable(format!("saved trades were not read: {e}")))?;
@@ -1651,15 +1694,17 @@ impl MarketHub {
             date,
             grouping,
         };
-        let model = {
+        let (model, pulled_then) = {
             let kept = self.models.lock();
             let k = kept.get(&key)?;
             k.stale_at
                 .is_none_or(|d| tokio::time::Instant::now() < d)
-                .then(|| Arc::clone(&k.model))?
+                .then(|| (Arc::clone(&k.model), k.sessions_pulled))?
         };
-        let pulled = model.pulling && !self.flows.lock().get(id).is_some_and(|f| f.pulling());
-        (!pulled).then_some(model)
+        let still_pulling = self.flows.lock().get(id).is_some_and(|f| {
+            f.pulling() && f.sessions_pulled.load(Ordering::Relaxed) == pulled_then
+        });
+        (!model.pulling || still_pulling).then_some(model)
     }
 
     pub fn last_big_trade_model(
@@ -1725,7 +1770,7 @@ impl MarketHub {
         date: chrono::NaiveDate,
         grouping: Grouping,
         model: Arc<BigTradeModel>,
-        ttl: Option<Duration>,
+        fresh: ModelFresh,
     ) {
         let key = ModelKey {
             provider: provider.to_owned(),
@@ -1740,8 +1785,15 @@ impl MarketHub {
         {
             kept.remove(&oldest);
         }
-        let stale_at = ttl.map(|t| tokio::time::Instant::now() + t);
-        kept.insert(key, KeptModel { model, stale_at });
+        let stale_at = fresh.for_at_most.map(|t| tokio::time::Instant::now() + t);
+        kept.insert(
+            key,
+            KeptModel {
+                model,
+                stale_at,
+                sessions_pulled: fresh.sessions_pulled,
+            },
+        );
     }
 
     pub fn pump_count(&self) -> usize {
@@ -1821,9 +1873,18 @@ impl MarketHub {
         };
         Ok(Lingering {
             guard: Some(guard),
+            study: None,
             linger: Duration::from_millis(linger.load(Ordering::Relaxed)),
             parked,
         })
+    }
+
+    pub fn study_as(&self, id: &InstrumentId, asker: Asker) -> Result<Lingering, MarketError> {
+        let mut recording = self.linger_as(PumpKey::Trades(id.clone()), asker)?;
+        if asker == Asker::User {
+            recording.study = self.flows.lock().get(id).map(Flow::studied);
+        }
+        Ok(recording)
     }
 
     fn record(&self, id: &InstrumentId, asker: Asker) -> Arc<Flow> {
@@ -1904,6 +1965,13 @@ impl MarketHub {
         f: impl FnMut(&Trade),
     ) -> Result<Read, MarketError> {
         self.read_prints(id, from, to, Pulls::ALWAYS, f).await
+    }
+
+    pub fn sessions_pulled(&self, id: &InstrumentId) -> u64 {
+        self.flows
+            .lock()
+            .get(id)
+            .map_or(0, |f| f.sessions_pulled.load(Ordering::Relaxed))
     }
 
     pub async fn pull_missing(&self, id: &InstrumentId, from: Timestamp, to: Timestamp) -> bool {

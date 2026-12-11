@@ -11,6 +11,7 @@ use tessera_store::ticks::{Span, holes};
 use super::disk::Disk;
 use super::gaps::session_parts;
 use super::{Flow, MarketHub, Pulls, Read, disk_of, once_served};
+use crate::line::{self, Priority};
 use crate::provider::{MarketError, TradesRequest};
 use crate::router::MarketRouter;
 use crate::saved::{Contract, by_trade_date};
@@ -36,6 +37,7 @@ impl MinuteFills {
 #[derive(Debug, Default)]
 struct Fill {
     wanted: Vec<Span>,
+    behind: Vec<Span>,
     asking: Option<Span>,
     by_ticks: Vec<Span>,
     through: Option<i64>,
@@ -74,24 +76,41 @@ impl Fill {
         sorted_union(self.by_ticks.iter().copied().chain(after))
     }
 
-    fn want(&mut self, spans: &[Span]) -> bool {
+    fn want(&mut self, spans: &[Span], rank: Priority) -> bool {
         let skip = sorted_union(self.ticks_only().into_iter().chain(self.asking));
         let fresh = minus(spans, &skip);
-        if fresh.is_empty() {
-            return false;
+        if rank == Priority::Background {
+            let fresh = minus(&fresh, &self.wanted);
+            if fresh.is_empty() {
+                return false;
+            }
+            self.behind = sorted_union(self.behind.drain(..).chain(fresh));
+        } else {
+            if fresh.is_empty() {
+                return false;
+            }
+            self.behind = minus(&self.behind, &fresh);
+            self.wanted = sorted_union(self.wanted.drain(..).chain(fresh));
         }
-        self.wanted = sorted_union(self.wanted.drain(..).chain(fresh));
         let start = !self.running;
         self.running = true;
         start
     }
 
     fn busy(&self) -> bool {
-        self.running && (self.asking.is_some() || !self.wanted.is_empty())
+        self.running
+            && (self.asking.is_some() || !self.wanted.is_empty() || !self.behind.is_empty())
     }
 
-    fn next(&mut self, calendar: tessera_core::session::SessionCalendar) -> Option<Span> {
-        let Some(newest) = self.wanted.iter().copied().max_by_key(|s| s.end) else {
+    fn next(
+        &mut self,
+        calendar: tessera_core::session::SessionCalendar,
+    ) -> Option<(Span, Priority)> {
+        let newest = |spans: &[Span]| spans.iter().copied().max_by_key(|s| s.end);
+        let Some((newest, rank)) = newest(&self.wanted)
+            .map(|s| (s, Priority::Foreground))
+            .or_else(|| newest(&self.behind).map(|s| (s, Priority::Background)))
+        else {
             self.running = false;
             return None;
         };
@@ -105,9 +124,10 @@ impl Fill {
             .map_or(newest, |(_, part)| *part);
         let chunk = Span::new(day.start.max(newest.end - size), newest.end);
         self.wanted = minus(&self.wanted, &[chunk]);
+        self.behind = minus(&self.behind, &[chunk]);
         self.asking = Some(chunk);
         self.asks += 1;
-        Some(chunk)
+        Some((chunk, rank))
     }
 
     fn answered(&mut self, chunk: Span, covered_to: i64) {
@@ -286,7 +306,7 @@ impl MarketHub {
             .filter_map(|s| pulls.within(s))
             .collect();
         if !wanted.is_empty() {
-            let start = fill.lock().want(&wanted);
+            let start = fill.lock().want(&wanted, line::priority());
             if start {
                 self.spawn_minute_fill(disk, id.clone(), fill.clone());
             }
@@ -338,24 +358,30 @@ async fn run_fill(
     fill: &Mutex<Fill>,
     flow: Option<&Weak<Flow>>,
 ) {
-    let _foreground = router.foreground().enter();
-    let _minutes = router.minute_fills().enter();
+    let mut gates = None;
     loop {
         let next = fill.lock().next(disk.calendar);
-        let Some(chunk) = next else {
+        let Some((chunk, rank)) = next else {
             return;
         };
+        if rank == Priority::Background {
+            gates = None;
+        } else {
+            gates.get_or_insert_with(|| {
+                (router.foreground().enter(), router.minute_fills().enter())
+            });
+        }
         let req = TradesRequest {
             instrument: id.clone(),
             from: Some(Timestamp(chunk.start)),
             to: Some(Timestamp(chunk.end)),
             limit: None,
         };
-        let answer = once_served(router, id, || async {
+        let ask = once_served(router, id, || async {
             let p = router.route_async(id).await?;
             p.replay_profile_minutes(req.clone()).await
-        })
-        .await;
+        });
+        let answer = line::ranked(Arc::new(move || rank), ask).await;
         let covered_to = match answer {
             Ok(minutes) => {
                 let covered_to = fill.lock().published(chunk, &minutes);
@@ -475,16 +501,71 @@ mod tests {
     }
 
     #[test]
+    fn a_span_wanted_from_behind_waits_for_every_span_a_study_wants() {
+        let mut fill = Fill::default();
+        let month = Span::new(
+            at("2026-09-08T18:00:00-04:00").0,
+            at("2026-10-02T17:00:00-04:00").0,
+        );
+        let today = Span::new(
+            at("2026-10-06T18:00:00-04:00").0,
+            at("2026-10-07T11:00:00-04:00").0,
+        );
+        assert!(fill.want(&[month], Priority::Background));
+        assert!(!fill.want(&[today], Priority::Foreground));
+        let mut ranks = Vec::new();
+        while let Some((chunk, rank)) = fill.next(CAL) {
+            fill.answered(chunk, chunk.end);
+            ranks.push((today.contains(chunk.start), rank));
+        }
+        let first_behind = ranks
+            .iter()
+            .position(|(_, r)| *r == Priority::Background)
+            .unwrap();
+        assert!(
+            ranks[..first_behind]
+                .iter()
+                .all(|(t, r)| *t && *r == Priority::Foreground),
+            "{ranks:?}"
+        );
+        assert!(
+            ranks[first_behind..]
+                .iter()
+                .all(|(t, r)| !*t && *r == Priority::Background),
+            "{ranks:?}"
+        );
+    }
+
+    #[test]
+    fn a_span_a_study_wants_is_no_longer_behind() {
+        let mut fill = Fill::default();
+        let day = Span::new(
+            at("2026-10-05T18:00:00-04:00").0,
+            at("2026-10-06T17:00:00-04:00").0,
+        );
+        fill.want(&[day], Priority::Background);
+        fill.want(&[day], Priority::Foreground);
+        assert!(matches!(fill.next(CAL), Some((_, Priority::Foreground))));
+        assert!(
+            !fill.want(&[day], Priority::Background),
+            "already wanted in front"
+        );
+    }
+
+    #[test]
     fn the_fill_asks_newest_first_small_then_a_day_and_never_twice() {
         let mut fill = Fill::default();
         let open = at("2026-10-05T18:00:00-04:00").0;
         let now = at("2026-10-07T11:00:00-04:00").0;
-        assert!(fill.want(&[Span::new(open, now)]));
-        assert!(!fill.want(&[Span::new(open, now)]), "one fill at a time");
-        let first = fill.next(CAL).unwrap();
+        assert!(fill.want(&[Span::new(open, now)], Priority::Foreground));
+        assert!(
+            !fill.want(&[Span::new(open, now)], Priority::Foreground),
+            "one fill at a time"
+        );
+        let first = fill.next(CAL).unwrap().0;
         assert_eq!(first, Span::new(now - FIRST_MINUTE_ASK, now));
         assert!(
-            !fill.want(&[first]),
+            !fill.want(&[first], Priority::Foreground),
             "a span being asked is not wanted again"
         );
         let minutes = [ProfileMinute {
@@ -499,7 +580,7 @@ mod tests {
             "the minutes not yet published stay for prints"
         );
         fill.answered(first, covered_to);
-        let second = fill.next(CAL).unwrap();
+        let second = fill.next(CAL).unwrap().0;
         assert_eq!(
             second,
             Span::new(at("2026-10-06T18:00:00-04:00").0, first.start),
@@ -511,7 +592,7 @@ mod tests {
             "older than what was published"
         );
         fill.answered(second, second.end);
-        let third = fill.next(CAL).unwrap();
+        let third = fill.next(CAL).unwrap().0;
         assert_eq!(
             third,
             Span::new(open, second.start),
@@ -521,7 +602,7 @@ mod tests {
         assert_eq!(fill.next(CAL), None);
         assert!(!fill.busy());
         assert!(
-            !fill.want(&[Span::new(now - M, now)]),
+            !fill.want(&[Span::new(now - M, now)], Priority::Foreground),
             "published-after is prints"
         );
         assert_eq!(fill.ticks_only(), vec![Span::new(now - M, i64::MAX)]);

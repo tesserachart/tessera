@@ -15,7 +15,7 @@ use tessera_core::settle::settle;
 use tessera_core::time::NANOS_PER_SEC;
 use tessera_core::{InstrumentId, Price, Qty, Timeframe, Timestamp};
 use tessera_host::{EventBus, TopicSizing};
-use tessera_market::hub::{MarketHub, PumpKey};
+use tessera_market::hub::{MarketHub, ModelFresh, PumpKey};
 use tessera_market::io::{DepthKind, DepthUpdate, FootprintUpdate, TradesUpdate};
 use tessera_market::orderflow::big_trades::{
     Contract, Grouping, MIN_NOTIONAL, ModelBuilder, ModelCoverage,
@@ -1977,7 +1977,7 @@ async fn keeping_a_days_big_trade_model_leaves_the_instruments_other_days_served
             day(n),
             Grouping::default(),
             Arc::new(model),
-            None,
+            ModelFresh::default(),
         );
     };
     let served = |days: std::ops::RangeInclusive<u64>| -> Vec<u64> {

@@ -618,6 +618,10 @@ impl Session {
         })
     }
 
+    pub(crate) fn claim_history(&self) -> tessera_market::line::Claim {
+        self.line.claim()
+    }
+
     pub(crate) async fn with_history<T, F, Fut>(self: &Arc<Self>, f: F) -> Result<T, MarketError>
     where
         F: FnOnce(RithmicHistoryPlantHandle) -> Fut,

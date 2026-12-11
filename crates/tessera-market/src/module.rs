@@ -812,7 +812,7 @@ impl Tool for GetFootprint {
         };
         let row = Price(tick * Decimal::from(row_ticks));
         let opens: Vec<_> = series.bars.iter().map(|b| b.t).collect();
-        let _recording = self.0.linger_as(PumpKey::Trades(id.clone()), asker(ctx));
+        let _recording = self.0.study_as(&id, asker(ctx));
         let ask = flow::BarsAsk {
             provider: provider.id(),
             id: &id,

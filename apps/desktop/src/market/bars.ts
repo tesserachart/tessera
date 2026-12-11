@@ -139,6 +139,7 @@ export class BarSource {
   private keptFrom: number | null = null;
   private keptAsked: { first: number; from: number } | null = null;
   private fetching = false;
+  private fetchingWarm = false;
   private fetchAgain = false;
   private reading = false;
   private exhausted = false;
@@ -165,7 +166,7 @@ export class BarSource {
 
   hold(ahead: boolean): () => void {
     if (ahead) this.readAheads++;
-    else if (this.charts++ === 0 && this.keptOnly) this.fetch();
+    else if (this.charts++ === 0 && (this.keptOnly || this.fetchingWarm)) this.askAsChart();
     let held = true;
     return () => {
       if (!held) return;
@@ -332,15 +333,23 @@ export class BarSource {
     );
   }
 
+  private askAsChart(): void {
+    this.read.end();
+    this.fetchAgain = false;
+    this.fetch();
+  }
+
   private fetch(limit = SNAPSHOT_BARS): void {
     if (this.fetching) {
       this.fetchAgain = true;
       return;
     }
     this.fetching = true;
+    this.fetchingWarm = this.ask().warm === true;
     const live = this.read.live();
     const done = this.read.hold(() => {
       this.fetching = false;
+      this.fetchingWarm = false;
       this.buffer = [];
     });
     const attempt = async () => {

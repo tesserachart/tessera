@@ -32,7 +32,7 @@ use super::profile::{DEFAULT_VALUE_AREA, ProfileBuilder, VolumeProfile, auto_row
 use super::tpo::{MAX_TPO_MINUTES, TpoClock, TpoProfile, tpo_clock, tpo_profile};
 use crate::aggregate::{FootprintBuilder, bar_range, regroup};
 use crate::hub::minutes::{Detail, FlowPiece};
-use crate::hub::{CHUNK, Gaps, MarketHub, Pulls, PumpKey, Read};
+use crate::hub::{CHUNK, Gaps, MarketHub, ModelFresh, Pulls, Read};
 use crate::io::{
     BigTrade, BigTradeMode, BigTradeOutcome, BigTradeRule, BigTradeThreshold, BigTradeTier,
     BigTradeTierCounts, BigTradesOutput, CompactDeltaBar, CompactProfileRow, DeltaBasis,
@@ -322,6 +322,7 @@ async fn build_model(
     grouping: Grouping,
 ) -> Result<Arc<BigTradeModel>, ToolError> {
     let date = calendar.trade_date(at);
+    let sessions_pulled = hub.sessions_pulled(id);
     let spans = recent_sessions(calendar, at, MODEL_SESSIONS as usize + 1, false);
     let whole: Vec<Span> = spans
         .iter()
@@ -357,7 +358,10 @@ async fn build_model(
         date,
         grouping,
         Arc::clone(&model),
-        partial.then_some(PARTIAL_MODEL_TTL),
+        ModelFresh {
+            for_at_most: partial.then_some(PARTIAL_MODEL_TTL),
+            sessions_pulled,
+        },
     );
     Ok(model)
 }
@@ -926,9 +930,7 @@ impl Tool for GetVolumeProfile {
                     .collect()
             }
         };
-        let _recording = self
-            .hub
-            .linger_as(PumpKey::Trades(s.id.clone()), asker(ctx));
+        let _recording = self.hub.study_as(&s.id, asker(ctx));
         let mut source = None;
         let mut built = Vec::with_capacity(wanted.len());
         for w in wanted.iter().rev() {
@@ -1130,7 +1132,7 @@ impl Tool for GetBigTrades {
     fn meta(&self) -> ToolMeta {
         let (es, nq, other) = (floor_of(Some("ES")), floor_of(Some("NQ")), floor_of(None));
         ToolMeta::new("market.get_big_trades", "Get big trades", RiskTier::Read)
-            .description(format!("Big trades by Tessera's rule, the set the desk draws as bubbles. Prints join into aggressor events: a print continues an event on the same side that it does not retreat from, at most 5 ms after the event's last print (a sweep, or an algo order sliced across messages: orders says how many joined, levels at how many prices it printed, durationNs its first print to its last). Two settings, both on by default: joinOrders also joins one aggressor order's fills whatever the gap or price, and reachLimit stops an event 2 ticks past its extreme; with both off, prints join by the 5 ms chain alone and a sweep walks any number of ticks. The cuts come from events grouped the same way. A print with no known side is never big. Two modes, never both. Auto, the default (tiers: any of high, medium, low, default all three): an event is big when it clears the contract's floor (ES {es}, NQ {nq}, any other {other} lot) and $500k notional and is at least the Low cut. The cuts are measured, not fitted, one set for each whole trade date: the events over the floors in the {MODEL_SESSIONS} trailing whole sessions, largest first; Low is the size of about the {low}th largest a session, Medium the {medium}th and High the {high}th (each at least one lot over the tier below). The counts scale by the minutes of those sessions that held any event, over the minutes of one such session on the instrument's calendar, so a model on less history asks for fewer. With under {MIN_MODEL_MINUTES} such minutes the model is still sizing: rule.cuts is null and Auto shows nothing. Manual (minSize, maxSize): events of at least minSize lots (0 or absent: the contract's default, ES {}, NQ {}, any other {}) and at most maxSize (0 or absent: no limit); the floors and notional do not apply. In both modes an event that clears the floors and notional carries its Auto tier once the model is sized; one under them has none. Default span the last 60 minutes (up to a day); returns the newest `limit` (default 50) oldest first, with counts by tier, buy/sell volume and the rule: rule.cuts gives the low, medium and high cut for the trade date of `to` (null: still sizing), rule.sizeNow the smallest size shown on that date. These are measured sizes, not predictions. Each event carries outcome, what the market did next: the first print after its last one that reaches outcome.reachTicks past its far price its way (pushed: past its highest for a buy, its lowest for a sell) or back past its average price against it (absorbed: the other side held) decides it at that print's time (outcome.decided); none within 60 s of its last print is neither, decided at 60 s. The reach is half the median one-minute high-to-low range of the model's sessions in the event's half hour of its session on the instrument's calendar (the whole session's when that half hour has none), at least 2 ticks; rule.reachTicks lists it by half hour from rule.reachFrom, the open of the trade date's session. outcome is null until the prints that decide it are in. It says what happened, not what will. The model reads its five trailing sessions from what is held or saved; where part of them is missing on a connection that keeps no trade history, it pulls that part in the background once the session read has ended, while the instrument records (a chart shows it, or a call keeps it recording for a minute). An answer waits at most a second for the model (while it is read again, the answer uses the one it replaces); until it is read and that pull is done the answer says filling (true): the cuts rest on less (rule.modelSessions, rule.modelMinutes and rule.modelOrders say how much), so ask again shortly and the tiers firm up. {RECORDED_FROM}", manual_min_of(es), manual_min_of(nq), manual_min_of(other), low = per_session(BigTradeTier::Low), medium = per_session(BigTradeTier::Medium), high = per_session(BigTradeTier::High)))
+            .description(format!("Big trades by Tessera's rule, the set the desk draws as bubbles. Prints join into aggressor events: a print continues an event on the same side that it does not retreat from, at most 5 ms after the event's last print (a sweep, or an algo order sliced across messages: orders says how many joined, levels at how many prices it printed, durationNs its first print to its last). Two settings, both on by default: joinOrders also joins one aggressor order's fills whatever the gap or price, and reachLimit stops an event 2 ticks past its extreme; with both off, prints join by the 5 ms chain alone and a sweep walks any number of ticks. The cuts come from events grouped the same way. A print with no known side is never big. Two modes, never both. Auto, the default (tiers: any of high, medium, low, default all three): an event is big when it clears the contract's floor (ES {es}, NQ {nq}, any other {other} lot) and $500k notional and is at least the Low cut. The cuts are measured, not fitted, one set for each whole trade date: the events over the floors in the {MODEL_SESSIONS} trailing whole sessions, largest first; Low is the size of about the {low}th largest a session, Medium the {medium}th and High the {high}th (each at least one lot over the tier below). The counts scale by the minutes of those sessions that held any event, over the minutes of one such session on the instrument's calendar, so a model on less history asks for fewer. With under {MIN_MODEL_MINUTES} such minutes the model is still sizing: rule.cuts is null and Auto shows nothing. Manual (minSize, maxSize): events of at least minSize lots (0 or absent: the contract's default, ES {}, NQ {}, any other {}) and at most maxSize (0 or absent: no limit); the floors and notional do not apply. In both modes an event that clears the floors and notional carries its Auto tier once the model is sized; one under them has none. Default span the last 60 minutes (up to a day); returns the newest `limit` (default 50) oldest first, with counts by tier, buy/sell volume and the rule: rule.cuts gives the low, medium and high cut for the trade date of `to` (null: still sizing), rule.sizeNow the smallest size shown on that date. These are measured sizes, not predictions. Each event carries outcome, what the market did next: the first print after its last one that reaches outcome.reachTicks past its far price its way (pushed: past its highest for a buy, its lowest for a sell) or back past its average price against it (absorbed: the other side held) decides it at that print's time (outcome.decided); none within 60 s of its last print is neither, decided at 60 s. The reach is half the median one-minute high-to-low range of the model's sessions in the event's half hour of its session on the instrument's calendar (the whole session's when that half hour has none), at least 2 ticks; rule.reachTicks lists it by half hour from rule.reachFrom, the open of the trade date's session. outcome is null until the prints that decide it are in. It says what happened, not what will. The model reads its five trailing sessions from what is held or saved; where part of them is missing on a connection that keeps no trade history, it pulls that part in the background alongside today's session read, while the instrument records (a chart shows it, or a call keeps it recording for a minute). An answer waits at most a second for the model (while it is read again, the answer uses the one it replaces); until it is read and that pull is done the answer says filling (true): the cuts rest on less (rule.modelSessions, rule.modelMinutes and rule.modelOrders say how much), so ask again shortly and the tiers firm up. {RECORDED_FROM}", manual_min_of(es), manual_min_of(nq), manual_min_of(other), low = per_session(BigTradeTier::Low), medium = per_session(BigTradeTier::Medium), high = per_session(BigTradeTier::High)))
             .activity("Found big trades")
             .result_view("table")
             .timeout_ms(60_000)
@@ -1173,7 +1175,7 @@ impl Tool for GetBigTrades {
             },
             BigFilter::Auto(_) => contract,
         };
-        let _recording = self.0.linger_as(PumpKey::Trades(s.id.clone()), asker(ctx));
+        let _recording = self.0.study_as(&s.id, asker(ctx));
         let cal = s.spec.sessions;
         let mut models: Vec<Arc<BigTradeModel>> = Vec::new();
         for at in [from, Timestamp(to.0 - 1)] {
@@ -1520,7 +1522,7 @@ impl Tool for GetDelta {
         let (mut from_prints, mut source, mut gaps, mut filling) =
             (HashMap::new(), None, Gaps::default(), false);
         if !unknown.is_empty() && (caps.trades || caps.footprint) {
-            let _recording = self.0.linger_as(PumpKey::Trades(s.id.clone()), asker(ctx));
+            let _recording = self.0.study_as(&s.id, asker(ctx));
             (from_prints, source, gaps, filling) =
                 sides_from_prints(&self.0, &s, input.tf, &unknown, ctx.now).await?;
         }
