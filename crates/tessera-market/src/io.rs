@@ -397,6 +397,9 @@ pub struct BigTradeThreshold {
     pub orders: u64,
     /// Sessions read (whole, or the recording's part of one).
     pub sessions: u32,
+    /// The trailing sessions are still being read or pulled: the size rests on less until they
+    /// are in, so ask again shortly.
+    pub filling: bool,
 }
 
 /// `market.get_trades` output.

@@ -11,6 +11,8 @@ import {
   FEED_FAILED,
   feedErrorWords,
   keepLocalChartChange,
+  AUTO_NEEDS_HISTORY,
+  AUTO_SIZING,
   loadedWords,
   OLDER_HISTORY_REFUSED,
   refusedByFeed,
@@ -158,6 +160,8 @@ describe('how much of its days a study holds', () => {
     expect(loadedWords(loaded(1, 2, false, true))?.text).toBe(OLDER_HISTORY_REFUSED);
     expect(loadedWords(loaded(1, 2, false, false))).toBeNull();
     expect(OLDER_HISTORY_REFUSED).not.toMatch(RAW_ON_SCREEN);
+    for (const words of [...Object.values(AUTO_NEEDS_HISTORY), ...Object.values(AUTO_SIZING)])
+      expect(words).not.toMatch(RAW_ON_SCREEN);
   });
 });
 

@@ -188,7 +188,7 @@ export class TapeController {
     if (!this.list.frozen && this.view.scroll !== 0) this.view.scrollTo(0);
     const loading = flow !== null && !flow.tradesError && !this.historyIn;
     this.view.render(loading ? this.blank : this.list, Math.max(1, this.rowHeight()), this.clock, {
-      highlight: flow ? highlightSize(p, flow.threshold?.size ?? null) : null,
+      highlight: flow ? highlightSize(p, flow.autoSize) : null,
       byRule: p.highlight === 'auto',
       focus: this.focus,
       marked: this.marked,

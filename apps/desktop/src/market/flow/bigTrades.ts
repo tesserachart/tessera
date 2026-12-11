@@ -25,7 +25,7 @@ import { Lifetime, retrying } from '../../app/lifetime.ts';
 import { onMarketServed } from '../../app/health.ts';
 import { appClient } from '../../app/services.ts';
 import { toolCode } from '../../app/tools.ts';
-import { feedErrorWords, retryFeedError } from '../../shell/deskWords.ts';
+import { AUTO_NEEDS_HISTORY, AUTO_SIZING, feedErrorWords, retryFeedError } from '../../shell/deskWords.ts';
 import {
   DEFAULT_DAYS_TO_LOAD,
   Emitter,
@@ -50,6 +50,7 @@ const GAP_MS = 60_000;
 const SLICES = 6;
 const LIVE_MAX = 5000;
 const HALF_HOUR_MS = 30 * 60 * 1000;
+const NONE: readonly BigTrade[] = [];
 
 export type BigTradeFilter = { kind: 'auto'; tier: BigTradeTier } | { kind: 'size'; min: number; max: number | null };
 
@@ -311,7 +312,10 @@ export class BigTradeFeed {
   private lowering: (() => void) | null = null;
   private lowestCut: number | null = null;
   private newest: { to: number; rule: AnsweredRule } | null = null;
-  private loadedTo = -Infinity;
+  private settledNewest: { to: number; rule: AnsweredRule } | null = null;
+  private drawn: AnsweredRule | null = null;
+  private allSettled = false;
+  private readonly pending = new Set<string>();
   private readonly grouped: { agg: AggTape; release: () => void };
   private releaseTrades: (() => void) | null = null;
   private off: (() => void) | null = null;
@@ -390,8 +394,12 @@ export class BigTradeFeed {
     };
   }
 
+  get whole(): boolean {
+    return this.allSettled;
+  }
+
   get cuts(): BigTradeCuts | null {
-    return this.newest?.rule.cuts ?? null;
+    return this.drawn?.cuts ?? null;
   }
 
   cutFor(tier: BigTradeTier): number | null {
@@ -404,8 +412,12 @@ export class BigTradeFeed {
 
   statusFor(filter: BigTradeFilter): FlowStatus {
     const status = this.statusDownTo(filter.kind === 'size' ? filter.min : (this.cutFor(filter.tier) ?? this.floor));
-    if (filter.kind === 'size' || this.newest !== null || status.error !== null || this.refused) return status;
-    return { ...status, reading: true };
+    if (status.error !== null || filter.kind === 'size') return status;
+    if (this.cannotSize) return { ...status, notice: AUTO_NEEDS_HISTORY };
+    if (this.allSettled) return status;
+    return status.loaded || this.newest === null
+      ? { ...status, reading: true }
+      : { ...status, reading: true, notice: AUTO_SIZING };
   }
 
   private statusDownTo(size: number | null): FlowStatus {
@@ -416,7 +428,12 @@ export class BigTradeFeed {
   }
 
   get sizing(): boolean {
-    return this.newest !== null && this.newest.rule.cuts === null;
+    const rule = this.allSettled ? this.drawn : (this.newest?.rule ?? null);
+    return rule !== null && rule.cuts === null;
+  }
+
+  get cannotSize(): boolean {
+    return this.allSettled && this.sizing;
   }
 
   private demandsChanged(): void {
@@ -532,7 +549,7 @@ export class BigTradeFeed {
   private syncLive(): void {
     const agg = this.grouped.agg;
     const epoch = this.flow.tape.epoch;
-    const answered = this.newest?.rule ?? null;
+    const answered = this.allSettled ? this.drawn : null;
     const floor = this.floor;
     const tiering = floor === null ? '' : answered ? tieringKey(answered, floor) : String(floor);
     if (epoch !== this.liveEpoch || tiering !== this.liveTiering || agg.end < this.cursor) {
@@ -664,7 +681,13 @@ export class BigTradeFeed {
               this.changed.emit();
             },
             (filling) => {
-              if (span.kind === 'walk' || span.to >= this.loadedTo) this.loaded = loadedOf(filling);
+              this.take(filling, span, 'again');
+              this.changed.emit();
+            },
+            (e) => {
+              this.pending.delete(spanKey(span));
+              this.error = feedErrorWords(e);
+              this.firm();
               this.changed.emit();
             },
           );
@@ -673,6 +696,7 @@ export class BigTradeFeed {
       (e) => {
         this.refused = toolCode(e) === 'invalid_input';
         this.error = feedErrorWords(e);
+        this.firm();
         this.changed.emit();
         next(this.refused ? 0 : sessionAgainMs(++this.sessionTries));
       },
@@ -697,33 +721,51 @@ export class BigTradeFeed {
     );
   }
 
-  private take(out: BigTradesOutput, span: HistoryRead, pass: 'first' | 'again' = 'first'): void {
-    const { from, to } = span;
-    const settled = settledGapsOf(out);
-    if (settled) this.gaps = spliceGaps(this.gaps, from, to, settled);
+  private note(out: BigTradesOutput, span: HistoryRead): void {
     if (out.aggressorSource) this.flow.info.aggressorSource = out.aggressorSource;
-    if (to >= this.loadedTo) {
-      this.loadedTo = to;
+    if (span.to >= (this.newest?.to ?? -Infinity)) {
+      this.newest = { to: span.to, rule: out.rule };
       this.loaded = loadedOf(out);
     }
-    if (!out.filling && to >= this.loadedTo) this.newest = { to, rule: out.rule };
     const cut = out.rule.cuts?.low;
     if (cut !== undefined && (this.lowestCut === null || cut < this.lowestCut)) this.lowestCut = cut;
+  }
+
+  private take(out: BigTradesOutput, span: HistoryRead, pass: 'first' | 'again' = 'first'): void {
+    this.note(out, span);
+    const { from, to } = span;
+    const oldest = out.trades[0];
+    const answered = out.count > out.trades.length && oldest ? normalizeEpochMs(oldest.t) : from;
+    this.held = cover(this.held, answered, to, span.minSize);
+    if (span.kind !== 'band' && pass === 'first') this.advance(span, answered, out.orders > 0);
+    this.error = null;
+    if (out.filling) this.pending.add(spanKey(span));
+    else this.pending.delete(spanKey(span));
+    const settled = settledGapsOf(out);
+    if (settled) this.gaps = spliceGaps(this.gaps, from, to, settled);
+    if (!out.filling && to >= (this.settledNewest?.to ?? -Infinity)) this.settledNewest = { to, rule: out.rule };
     const read = out.trades.flatMap((t) => {
       const bubble = bubbleOf(t, `h:${String(t.t)}`);
       if (!bubble) return [];
       return [out.filling ? untiered(bubble) : bubble];
     });
-    const oldest = out.trades[0];
-    const answered = out.count > out.trades.length && oldest ? normalizeEpochMs(oldest.t) : from;
     const inSpan = (t: BigTrade) =>
       t.t >= answered && t.t < to && t.size >= span.minSize && (span.maxSize === null || t.size <= span.maxSize);
     const kept = this.history.filter((t) => !inSpan(t));
     this.history = [...kept, ...read].sort((a, b) => a.t - b.t);
     this.version++;
-    this.held = cover(this.held, answered, to, span.minSize);
-    if (span.kind !== 'band' && pass === 'first') this.advance(span, answered, out.orders > 0);
-    this.error = null;
+    this.firm();
+  }
+
+  private firm(): void {
+    if (!this.allSettled && this.pending.size === 0 && (this.walk === null || this.refused)) {
+      this.allSettled = true;
+      this.version++;
+    }
+    const next = this.settledNewest?.rule;
+    if (!this.allSettled || !next || (this.drawn !== null && this.drawn.reachFrom === next.reachFrom)) return;
+    this.drawn = next;
+    this.version++;
   }
 
   private advance(span: HistoryRead, reached: number, prints: boolean): void {
@@ -762,6 +804,7 @@ export class BigTradeView implements BigTradeSource {
   }
 
   between(fromMs: number, toMs: number): readonly BigTrade[] {
+    if (this.filter.kind === 'auto' && !this.feed.whole) return NONE;
     const all = this.feed.between(fromMs, toMs);
     let shown = this.kept.get(all);
     if (!shown) {

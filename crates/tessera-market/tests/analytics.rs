@@ -10,7 +10,7 @@ use tessera_core::ids::SessionId;
 use tessera_core::instrument::{AssetClass, ContractSpec, Instrument};
 use tessera_core::market::{Aggressor, Quote, Trade};
 use tessera_core::origin::Origin;
-use tessera_core::settle::settle;
+use tessera_core::settle::{settle, settle_async};
 use tessera_core::time::{NANOS_PER_MINUTE, NANOS_PER_SEC};
 use tessera_core::{InstrumentId, Price, Qty, Timeframe, Timestamp};
 use tessera_host::{EventBus, TopicSizing};
@@ -760,7 +760,15 @@ async fn big_trades_are_the_large_aggressor_orders_of_the_tape() {
     orders.extend(agg.finish());
     let min = 25;
     let expected: Vec<_> = orders.iter().filter(|o| o.size >= Qty::from(min)).collect();
-    let by_size = tool.call(&agent(now()), input(Some(min))).await.unwrap();
+    let by_size = settle_async(
+        "the model read",
+        || async {
+            let ctx = agent(now());
+            tool.call(&ctx, input(Some(min))).await.unwrap()
+        },
+        |out| !out.filling,
+    )
+    .await;
     let out = &by_size;
     assert_eq!(out.orders, orders.len() as u64);
     assert_eq!(out.count as usize, expected.len());
@@ -1842,9 +1850,15 @@ async fn time_and_sales_aggregates_filters_and_finds_its_big_trade_threshold() {
         joined.trades.iter().filter(|t| t.2 >= 20.0).count()
     );
 
-    let auto = call(serde_json::json!({
-        "instrument": "ES", "from": from, "limit": 10000, "aggregate": true, "minSize": "auto"
-    }))
+    let auto = settle_async(
+        "the model read",
+        || {
+            call(serde_json::json!({
+                "instrument": "ES", "from": from, "limit": 10000, "aggregate": true, "minSize": "auto"
+            }))
+        },
+        |out| out.threshold.as_ref().is_some_and(|t| !t.filling),
+    )
     .await;
     let t = auto.threshold.clone().expect("the threshold applied");
     assert_eq!(t.floor, Qty::from(20));

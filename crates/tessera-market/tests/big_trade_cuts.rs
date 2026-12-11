@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -13,6 +14,7 @@ use tessera_core::instrument::{AssetClass, ContractSpec, Instrument};
 use tessera_core::market::{Aggressor, AggressorSource, Quote, Trade};
 use tessera_core::origin::Origin;
 use tessera_core::session::SessionCalendar;
+use tessera_core::settle::settle_async;
 use tessera_core::time::{NANOS_PER_MILLI, NANOS_PER_MINUTE, NANOS_PER_SEC, local_to_timestamp};
 use tessera_core::{InstrumentId, Price, Qty, Timeframe, Timestamp};
 use tessera_host::{EventBus, TopicSizing};
@@ -21,7 +23,8 @@ use tessera_market::io::{
     BigTradeCuts, BigTradeMode, BigTradeOutcome, BigTradeOutcomeKind, BigTradeTier,
     BigTradesOutput, GetBigTradesInput,
 };
-use tessera_market::orderflow::tools::{GetBigTrades, big_trade_threshold};
+use tessera_market::orderflow::big_trades::Grouping;
+use tessera_market::orderflow::tools::{GetBigTrades, MODEL_WAIT, big_trade_threshold};
 use tessera_market::{
     BarSeries, BarsRequest, LiveBar, MarketDataProvider, MarketError, MarketRouter, MarketStream,
     MockConfig, MockMarket, TradesRequest,
@@ -29,6 +32,7 @@ use tessera_market::{
 use tessera_protocol::tools::ToolErrorCode;
 use tessera_protocol::topics::names;
 use tessera_tools::{Tool, ToolCtx, ToolError};
+use tokio::sync::watch;
 
 use Aggressor::{Buy, Sell, Unknown};
 use BigTradeTier::{High, Low, Medium};
@@ -165,6 +169,13 @@ fn tapes() -> HashMap<InstrumentId, Vec<Trade>> {
 struct Tape {
     mock: MockMarket,
     prints: HashMap<InstrumentId, Vec<Trade>>,
+    trailing_held: watch::Sender<bool>,
+    trailing_reads: AtomicUsize,
+    most_trailing_reads: AtomicUsize,
+}
+
+fn last_trailing_close() -> Timestamp {
+    at(10, 2, 17, 0)
 }
 
 #[async_trait]
@@ -201,6 +212,12 @@ impl MarketDataProvider for Tape {
     async fn get_trades(&self, req: TradesRequest) -> Result<Vec<Trade>, MarketError> {
         let from = req.from.unwrap_or(Timestamp(i64::MIN));
         let to = req.to.unwrap_or(Timestamp(i64::MAX)).min(now());
+        if to <= last_trailing_close() {
+            let n = self.trailing_reads.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most_trailing_reads.fetch_max(n, Ordering::SeqCst);
+            let _ = self.trailing_held.subscribe().wait_for(|held| !*held).await;
+            self.trailing_reads.fetch_sub(1, Ordering::SeqCst);
+        }
         let mut out: Vec<Trade> = self
             .prints
             .get(&req.instrument)
@@ -238,13 +255,23 @@ impl MarketDataProvider for Tape {
 }
 
 fn hub() -> Arc<MarketHub> {
+    hub_of(tape())
+}
+
+fn tape() -> Arc<Tape> {
     let mut cfg = MockConfig::new(Arc::new(ManualClock::new(now())));
     cfg.intraday_sessions = 1;
     cfg.daily_sessions = 1;
-    let tape = Arc::new(Tape {
+    Arc::new(Tape {
         mock: MockMarket::new(cfg),
         prints: tapes(),
-    });
+        trailing_held: watch::channel(false).0,
+        trailing_reads: AtomicUsize::new(0),
+        most_trailing_reads: AtomicUsize::new(0),
+    })
+}
+
+fn hub_of(tape: Arc<Tape>) -> Arc<MarketHub> {
     let router = MarketRouter::new();
     router.add(tape).unwrap();
     let bus = Arc::new(EventBus::new());
@@ -278,6 +305,10 @@ async fn call(
     GetBigTrades(Arc::clone(hub))
         .call(&ToolCtx::new(Origin::User, now()), input)
         .await
+}
+
+async fn call_ok(hub: &Arc<MarketHub>, input: GetBigTradesInput) -> BigTradesOutput {
+    call(hub, input).await.unwrap()
 }
 
 fn found(out: &BigTradesOutput) -> Vec<(Timestamp, Qty, Option<BigTradeTier>)> {
@@ -380,6 +411,116 @@ async fn auto_sizes_the_day_from_the_120th_45th_and_15th_largest_event_a_session
         (Qty::from(48), Qty::from(8), 5),
         "minSize auto is the Low cut of the day of the call"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_never_waits_long_on_the_model_and_every_ask_shares_one_read_of_it() {
+    let tape = tape();
+    tape.trailing_held.send_replace(true);
+    let hub = hub_of(Arc::clone(&tape));
+    let fixed = GetBigTradesInput {
+        min_size: Some(Qty::from(40)),
+        ..ask("NQ")
+    };
+    let nq = id("NQZ6.CME");
+    let asked = tokio::time::Instant::now();
+    let (first, auto, threshold) = tokio::join!(
+        call(&hub, fixed.clone()),
+        call(&hub, ask("NQ")),
+        big_trade_threshold(&hub, &nq, now()),
+    );
+    assert_eq!(
+        asked.elapsed(),
+        MODEL_WAIT,
+        "while the five trailing sessions are slow to read, each answer waits for them a second at most"
+    );
+    assert_eq!(
+        tape.most_trailing_reads.load(Ordering::SeqCst),
+        1,
+        "the two reads and the threshold share one read of the model"
+    );
+    let first = first.unwrap();
+    assert!(first.filling && first.rule.cuts.is_none());
+    assert_eq!(
+        found(&first),
+        vec![
+            big(asia_today(), 47, None),
+            big(minute(asia_today(), 1), 64, None),
+            big(us_today(), 47, None),
+            big(minute(us_today(), 1), 48, None),
+            big(minute(us_today(), 2), 64, None),
+            big(minute(us_today(), 3), 80, None),
+        ],
+        "Fixed shows today's events at once, untiered until the model is in"
+    );
+    let auto = auto.unwrap();
+    assert!(auto.filling && auto.rule.cuts.is_none() && auto.trades.is_empty());
+    let threshold = threshold.unwrap();
+    assert!(threshold.filling);
+    assert_eq!(threshold.size, threshold.floor, "the floor while sizing");
+
+    tape.trailing_held.send_replace(false);
+    let settled = settle_async(
+        "the model read",
+        || call_ok(&hub, fixed.clone()),
+        |out| !out.filling,
+    )
+    .await;
+    assert_eq!(
+        found(&settled),
+        vec![
+            big(asia_today(), 47, None),
+            big(minute(asia_today(), 1), 64, Some(Medium)),
+            big(us_today(), 47, None),
+            big(minute(us_today(), 1), 48, Some(Low)),
+            big(minute(us_today(), 2), 64, Some(Medium)),
+            big(minute(us_today(), 3), 80, Some(High)),
+        ],
+        "the same events, tiered once the model is in"
+    );
+    let auto = call(&hub, ask("NQ")).await.unwrap();
+    assert_eq!((auto.rule.cuts, auto.filling), (cuts([48, 64, 80]), false));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_model_read_again_answers_on_the_one_it_replaces_until_the_new_one_is_in() {
+    let tape = tape();
+    let hub = hub_of(Arc::clone(&tape));
+    let sized = call_ok(&hub, ask("NQ")).await;
+    assert_eq!(
+        (sized.rule.cuts, sized.filling),
+        (cuts([48, 64, 80]), false)
+    );
+
+    let nq = id("NQZ6.CME");
+    let today = date(10, 5);
+    let kept = hub
+        .big_trade_model("tape", &nq, today, Grouping::default())
+        .expect("the model is kept");
+    hub.keep_big_trade_model(
+        "tape",
+        &nq,
+        today,
+        Grouping::default(),
+        kept,
+        Some(Duration::ZERO),
+    );
+    tape.trailing_held.send_replace(true);
+    let again = call_ok(&hub, ask("NQ")).await;
+    assert_eq!(
+        (again.rule.cuts, again.filling, again.trades.len()),
+        (cuts([48, 64, 80]), true, 4),
+        "while the stale model is read again, Auto keeps its cuts and its events and says filling"
+    );
+
+    tape.trailing_held.send_replace(false);
+    let settled = settle_async(
+        "the model read again",
+        || call_ok(&hub, ask("NQ")),
+        |out| !out.filling,
+    )
+    .await;
+    assert_eq!(settled.rule.cuts, cuts([48, 64, 80]));
 }
 
 #[tokio::test(start_paused = true)]

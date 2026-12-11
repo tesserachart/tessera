@@ -24,6 +24,18 @@ const NOT_ON_THIS_LOGIN: Rule = {
 
 export const OLDER_HISTORY_REFUSED = 'Older history isn’t available on this login';
 
+export const AUTO_NEEDS_HISTORY: LegendNotice = {
+  text: 'Auto needs older history this login doesn’t have. Fixed sizes still show.',
+  short: 'Auto needs older history',
+  least: 'No older history',
+};
+
+export const AUTO_SIZING: LegendNotice = {
+  text: 'Loading · working out the Auto size',
+  short: 'Sizing Auto',
+  least: 'Loading…',
+};
+
 export function loadedWords(l: Loaded | null): LegendNotice | null {
   if (!l || l.loaded.held >= l.loaded.sessions) return null;
   const { held, sessions } = l.loaded;

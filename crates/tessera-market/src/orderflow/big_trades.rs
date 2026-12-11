@@ -437,6 +437,13 @@ pub struct BigTradeModel {
 }
 
 impl BigTradeModel {
+    pub fn still_pulling(self) -> Self {
+        Self {
+            pulling: true,
+            ..self
+        }
+    }
+
     pub fn trade_date(&self, t: Timestamp) -> NaiveDate {
         self.calendar.trade_date(t)
     }

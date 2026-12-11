@@ -2,6 +2,7 @@ import { FlowState, TESSERA_GROUPING, type AskTarget, type Grouping, type Sessio
 import {
   msToNs,
   type BigTrade,
+  type BigTradeCuts,
   type BigTradeTier,
   type BigTradesOutput,
   type CompactCell,
@@ -32,7 +33,7 @@ import { fakeRuntime, type FakeRuntime } from './support/fakeRuntime.ts';
 import { readsAgain } from './support/readsAgain.ts';
 import { ns } from './support/time.ts';
 import { putRuntimeSettings } from '../src/state/runtimeSettings.ts';
-import { OLDER_HISTORY_REFUSED } from '../src/shell/deskWords.ts';
+import { AUTO_NEEDS_HISTORY, AUTO_SIZING, OLDER_HISTORY_REFUSED } from '../src/shell/deskWords.ts';
 
 const counted = (cells: readonly [number, number, number][]): CompactCell[] =>
   cells.map(([price, bid, ask]) => [price, bid, ask, bid + ask > 0 ? 1 : 0]);
@@ -145,7 +146,8 @@ function bigTrades(flow: InstrumentFlow, filter: BigTradeFilter, grouping: Group
   };
 }
 
-const threshold = (n: number) => tradesOutput({ threshold: { size: n, floor: 2, orders: 900, sessions: 5 } });
+const threshold = (n: number) =>
+  tradesOutput({ threshold: { size: n, floor: 2, orders: 900, sessions: 5, filling: false } });
 
 const bigTradesOutput = (over: Partial<BigTradesOutput> = {}): BigTradesOutput => ({
   loaded: { sessions: 1, held: 1, refused: false },
@@ -928,7 +930,8 @@ describe('the order-flow hub', () => {
   it('reads Tessera’s size now once', async () => {
     const rt = fakeRuntime({
       answers: {
-        'market.get_trades': () => tradesOutput({ threshold: { size: 4, floor: 4, orders: 900, sessions: 5 } }),
+        'market.get_trades': () =>
+          tradesOutput({ threshold: { size: 4, floor: 4, orders: 900, sessions: 5, filling: false } }),
       },
     });
     const hub = new FlowHub({ now: () => T0 + 1000 }, { keepMs: 0 });
@@ -976,28 +979,29 @@ describe('the order-flow hub', () => {
     );
     await vi.waitFor(() => expect(flow.tape.seq).toBe(4));
     const shown = (b: typeof auto) => b.view.between(T0 - 1000, T0 + 1000).map((t) => [t.size, t.tier]);
-    expect(shown(all), 'a size shows its live events untiered until the whole answer').toEqual([
+    expect(shown(all), 'a size shows live events before any answer, untiered').toEqual([
       [3, null],
       [5, null],
       [9, null],
       [20, null],
       [30, null],
     ]);
-    expect(shown(auto), 'Auto shows none until the whole answer').toEqual([]);
+    expect(shown(auto), 'Auto waits for its whole model').toEqual([]);
     const rule = { ...bigTradesOutput().rule, floor: 4, minNotional: 2_000_000 };
     const answer = () => {
       for (const c of rt.toolCalls('market.get_big_trades')) if (!c.settled) c.ok(bigTradesOutput({ rule }));
     };
     await vi.waitFor(() => {
       answer();
-      expect(shown(all), 'under the floor, then under the notional, then the cuts').toEqual([
-        [3, null],
-        [5, null],
-        [9, 'low'],
-        [20, 'medium'],
-        [30, 'high'],
-      ]);
+      expect(shown(auto)).toHaveLength(3);
     });
+    expect(shown(all), 'under the floor, then under the notional, then the cuts').toEqual([
+      [3, null],
+      [5, null],
+      [9, 'low'],
+      [20, 'medium'],
+      [30, 'high'],
+    ]);
     expect(shown(auto)).toEqual([
       [9, 'low'],
       [20, 'medium'],
@@ -1044,13 +1048,275 @@ describe('the order-flow hub', () => {
       },
       0,
     );
+    await vi.waitFor(() =>
+      expect(sized.view.between(T0 - 1000, T0 + 1000).map((t) => [t.size, t.tier])).toEqual([
+        [7, null],
+        [400, null],
+      ]),
+    );
     await vi.waitFor(() => expect(auto.feed.sizing).toBe(true));
-    expect(sized.view.between(T0 - 1000, T0 + 1000).map((t) => [t.size, t.tier])).toEqual([
-      [7, null],
-      [400, null],
-    ]);
     expect(auto.view.between(T0 - 1000, T0 + 1000)).toEqual([]);
     for (const b of [auto, sized]) b.release();
+    release();
+  });
+  it('while Auto’s model is still coming it reads; once nothing more is coming it says Auto needs older history, while a size shows the day', async () => {
+    let coming = true;
+    const sizing = { ...bigTradesOutput().rule, cuts: null, modelOrders: 0, modelSessions: 0, modelMinutes: 0 };
+    const forty: BigTrade = {
+      t: ns(T0 - 60_000),
+      durationNs: 0,
+      side: 'buy',
+      size: 40,
+      price: 5800,
+      firstPrice: 5800,
+      lastPrice: 5800,
+      levels: 1,
+      rangeTicks: 0,
+      prints: 1,
+      orders: 1,
+      tier: null,
+      outcome: null,
+      seq: null,
+    };
+    fakeRuntime({
+      answers: {
+        'market.get_trades': () => threshold(8),
+        'market.get_big_trades': (input) => {
+          const trades = within([forty], input);
+          return bigTradesOutput({ rule: sizing, filling: coming, trades, count: trades.length });
+        },
+      },
+    });
+    const hub = new FlowHub({ now: () => T0 + 1000 }, { keepMs: 0 });
+    const { flow, release } = hub.acquire('ES', 0.25, 2);
+    const auto = bigTrades(flow, AUTO);
+    const sized = bigTrades(flow, size(5));
+    await vi.waitFor(() => expect(sized.feed.statusFor(size(5)).reading).toBe(false));
+    expect(sized.view.between(T0 - DAY, T0).map((t) => [t.size, t.tier])).toEqual([[40, null]]);
+    expect(auto.view.between(T0 - DAY, T0)).toEqual([]);
+    const loading = auto.feed.statusFor(AUTO);
+    expect(loading.reading, 'the model is still coming').toBe(true);
+    expect(loading.notice, 'every session is in, so it says the size is still being worked out').toBe(AUTO_SIZING);
+    const sizingState = new FlowState();
+    noteFrom(sizingState, [loading]);
+    expect(sizingState.notice?.text).toBe('Loading · working out the Auto size');
+
+    coming = false;
+    await vi.advanceTimersByTimeAsync(10_000);
+    const stopped = auto.feed.statusFor(AUTO);
+    expect(stopped.reading, 'nothing more is coming').toBe(false);
+    expect(stopped.notice).toBe(AUTO_NEEDS_HISTORY);
+    expect(sized.feed.statusFor(size(5)).notice ?? null, 'a size never says it').toBeNull();
+    const s = new FlowState();
+    noteFrom(s, [stopped]);
+    expect(s.notice?.short).toBe('Auto needs older history');
+    expect(s.reading).toBe(false);
+    for (const b of [auto, sized]) b.release();
+    release();
+  });
+
+  it('draws the day’s events as they come in while the model is still coming, and its loading words stay with the day', async () => {
+    let asked = 0;
+    const forty: BigTrade = {
+      t: ns(T0 - 60_000),
+      durationNs: 0,
+      side: 'buy',
+      size: 40,
+      price: 5800,
+      firstPrice: 5800,
+      lastPrice: 5800,
+      levels: 1,
+      rangeTicks: 0,
+      prints: 1,
+      orders: 1,
+      tier: null,
+      outcome: null,
+      seq: null,
+    };
+    fakeRuntime({
+      answers: {
+        'market.get_trades': () => threshold(8),
+        'market.get_big_trades': (input) => {
+          const today = Number(input.to) > ns(T0 - 1000);
+          const trades = today && ++asked > 1 ? within([forty], input) : [];
+          const loaded = { sessions: today ? 2 : 1, held: 0, refused: false };
+          return bigTradesOutput({ filling: true, trades, count: trades.length, loaded });
+        },
+      },
+    });
+    const hub = new FlowHub({ now: () => T0 + 1000 }, { keepMs: 0 });
+    const { flow, release } = hub.acquire('ES', 0.25, 2);
+    const sized = bigTrades(flow, size(5));
+    const words: unknown[] = [];
+    sized.feed.changed.on(() => words.push(sized.feed.statusFor(size(5)).loaded?.loaded));
+    await vi.waitFor(() => expect(asked).toBeGreaterThan(0));
+    expect(sized.view.between(T0 - DAY, T0)).toEqual([]);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(
+      sized.view.between(T0 - DAY, T0).map((t) => [t.size, t.tier]),
+      'drawn while the answer still says filling',
+    ).toEqual([[40, null]]);
+    expect(new Set(words.map((w) => JSON.stringify(w))), 'the older days’ counts never show').toEqual(
+      new Set([JSON.stringify({ sessions: 2, held: 0, refused: false })]),
+    );
+    sized.release();
+    release();
+  });
+
+  it('never shows a tier from a model still being read: a size shows events as they come, each takes its tier once, and Auto appears once, whole', async () => {
+    let todayDone = false;
+    let olderDone = false;
+    const event = (t: number, size: number, tier: BigTradeTier | null): BigTrade => ({
+      t: ns(t),
+      durationNs: 0,
+      side: 'buy',
+      size,
+      price: 5800,
+      firstPrice: 5800,
+      lastPrice: 5800,
+      levels: 1,
+      rangeTicks: 0,
+      prints: 1,
+      orders: 1,
+      tier,
+      outcome: null,
+      seq: null,
+    });
+    const ruled = (cuts: BigTradeCuts) => ({ ...bigTradesOutput().rule, cuts });
+    const partial = ruled({ low: 30, medium: 45, high: 70 });
+    const whole = ruled({ low: 20, medium: 35, high: 60 });
+    fakeRuntime({
+      answers: {
+        'market.get_trades': () => threshold(8),
+        'market.get_big_trades': (input) => {
+          const today = Number(input.to) > ns(T0 - 1000);
+          const done = today ? todayDone : olderDone;
+          const all = today
+            ? [event(T0 - 60_000, 40, done ? 'medium' : 'low')]
+            : [event(T0 - DAY - 3_600_000, 80, done ? 'high' : 'medium')];
+          const trades = within(all, input);
+          return bigTradesOutput({
+            rule: done ? whole : partial,
+            filling: !done,
+            trades,
+            count: trades.length,
+            orders: 900,
+          });
+        },
+      },
+    });
+    const hub = new FlowHub({ now: () => T0 + 1000 }, { keepMs: 0 });
+    const { flow, release } = hub.acquire('ES', 0.25, 2);
+    const auto = bigTrades(flow, AUTO);
+    const sized = bigTrades(flow, size(5));
+    const span = (b: typeof auto) => b.view.between(T0 - 3 * DAY, T0 + 1000).map((t) => [t.size, t.tier]);
+    const tiers = new Map<number, Set<BigTradeTier>>();
+    const autoSeen: string[] = [];
+    const watch = () => {
+      for (const t of sized.view.between(T0 - 3 * DAY, T0 + 1000))
+        if (t.tier) tiers.set(t.size, (tiers.get(t.size) ?? new Set()).add(t.tier));
+      const shown = JSON.stringify(span(auto));
+      if (autoSeen.at(-1) !== shown) autoSeen.push(shown);
+    };
+    sized.feed.changed.on(watch);
+
+    await vi.waitFor(() =>
+      expect(span(sized)).toEqual([
+        [80, null],
+        [40, null],
+      ]),
+    );
+    expect(span(auto), 'Auto waits for its whole model').toEqual([]);
+    expect(auto.feed.cutFor('low'), 'no cut from a model still being read').toBeNull();
+
+    todayDone = true;
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(span(sized), 'today takes its tier once its model is whole').toEqual([
+      [80, null],
+      [40, 'medium'],
+    ]);
+    expect(span(auto), 'Auto still waits for the older day').toEqual([]);
+
+    olderDone = true;
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(span(sized)).toEqual([
+      [80, 'high'],
+      [40, 'medium'],
+    ]);
+    expect(span(auto)).toEqual([
+      [80, 'high'],
+      [40, 'medium'],
+    ]);
+    expect(auto.feed.cutFor('low')).toBe(20);
+    expect(autoSeen, 'Auto goes from nothing to whole in one change').toEqual([
+      '[]',
+      JSON.stringify([
+        [80, 'high'],
+        [40, 'medium'],
+      ]),
+    ]);
+    expect(
+      [...tiers.values()].map((s) => [...s]),
+      'no event ever shows two tiers',
+    ).toEqual([['medium'], ['high']]);
+    for (const b of [auto, sized]) b.release();
+    release();
+  });
+
+  it('while Auto is being sized its words never go quiet: sessions while they load, then the size, then none once it shows', async () => {
+    let held = 0;
+    let sized = false;
+    fakeRuntime({
+      answers: {
+        'market.get_trades': () => threshold(8),
+        'market.get_big_trades': () => {
+          const rule = { ...bigTradesOutput().rule, ...(sized ? {} : { cuts: null }) };
+          return bigTradesOutput({ rule, filling: !sized, loaded: { sessions: 2, held, refused: false } });
+        },
+      },
+    });
+    const hub = new FlowHub({ now: () => T0 + 1000 }, { keepMs: 0 });
+    const { flow, release } = hub.acquire('ES', 0.25, 2);
+    const auto = bigTrades(flow, AUTO);
+    expect(auto.feed.statusFor(AUTO).notice ?? null, 'no words before the first answer').toBeNull();
+    const shown = () => {
+      const state = new FlowState();
+      noteFrom(state, [auto.feed.statusFor(AUTO)]);
+      return { words: state.notice?.text ?? null, reading: state.reading };
+    };
+    await vi.waitFor(() => expect(shown().words).toBe('Loading · 0 of 2 sessions'));
+    expect(shown().reading).toBe(true);
+    held = 2;
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(shown()).toEqual({ words: 'Loading · working out the Auto size', reading: true });
+    sized = true;
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(shown().words).toBeNull();
+    auto.release();
+    release();
+  });
+
+  it('asks Tessera’s size now again while its model is still coming, and keeps it for the day once it is in', async () => {
+    let coming = true;
+    const rt = fakeRuntime({
+      answers: {
+        'market.get_trades': () =>
+          tradesOutput({ threshold: { size: coming ? 8 : 30, floor: 8, orders: 900, sessions: 5, filling: coming } }),
+      },
+    });
+    const hub = new FlowHub({ now: () => T0 }, { keepMs: 0 });
+    const { flow, release } = hub.acquire('ES', 0.25, 2);
+    flow.loadThreshold();
+    await vi.waitFor(() => expect(flow.threshold?.size).toBe(8));
+    expect(flow.autoSize, 'the tape takes no size from part of the model').toBeNull();
+    coming = false;
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(flow.threshold?.size).toBe(30);
+    expect(flow.autoSize).toBe(30);
+    const asked = rt.toolCalls('market.get_trades').length;
+    flow.loadThreshold();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(rt.toolCalls('market.get_trades')).toHaveLength(asked);
     release();
   });
 });
@@ -1523,7 +1789,7 @@ describe('big trades as charts read them', () => {
     release();
   });
 
-  it('draws a span’s events the runtime is still filling at once, untiered, and takes Auto’s cuts and the tiers only from the settled answer, in one change', async () => {
+  it('draws a span the runtime is still filling as each answer lands, then replaces its events with the settled answer in one change', async () => {
     const big = (t: number, size: number, tier: 'high' | null) => ({
       t: ns(t),
       durationNs: 0,
@@ -1584,7 +1850,7 @@ describe('big trades as charts read them', () => {
     await readsAgain(1);
     await vi.waitFor(() => expect(newestReads()).toHaveLength(2));
     await quiet();
-    expect(shown(), 'an answer still filling is not applied').toEqual([[60, null]]);
+    expect(shown(), 'an answer still filling is drawn as it lands').toEqual([[61, null]]);
     changes.length = 0;
     await readsAgain(2);
     await vi.waitFor(() => expect(newestReads()).toHaveLength(3));
@@ -2068,6 +2334,26 @@ describe('where the order flow has no prints', () => {
     await readsAgain(1);
     await expect(gone).resolves.toBeNull();
     expect(asked, 'nothing is asked once the feed is gone').toHaveBeenCalledTimes(1);
+  });
+
+  it('says so when a refill fails, and stops asking', async () => {
+    const refill = new Refill(new Lifetime());
+    let asked = 0;
+    const failed = vi.fn();
+    const settled = vi.fn();
+    refill.ask(
+      'newest',
+      () => (++asked > 1 ? Promise.reject(new Error('gone')) : Promise.resolve({ filling: true })),
+      settled,
+      undefined,
+      failed,
+    );
+    await readsAgain(1);
+    await readsAgain(2);
+    await readsAgain(3);
+    expect(failed).toHaveBeenCalledTimes(1);
+    expect(settled).not.toHaveBeenCalled();
+    expect(asked).toBe(2);
   });
 });
 

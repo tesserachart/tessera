@@ -24,4 +24,9 @@ orders: number,
 /**
  * Sessions read (whole, or the recording's part of one).
  */
-sessions: number, };
+sessions: number, 
+/**
+ * The trailing sessions are still being read or pulled: the size rests on less until they
+ * are in, so ask again shortly.
+ */
+filling: boolean, };

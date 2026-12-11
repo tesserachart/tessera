@@ -6,6 +6,7 @@ import {
   TickGrid,
   TradeTape,
   type Grouping,
+  type LegendNotice,
   type TimeSpan,
 } from '@tessera/chart';
 import {
@@ -69,6 +70,7 @@ export interface FlowStatus {
   readonly reading: boolean;
   readonly error: string | null;
   readonly loaded?: Loaded | null;
+  readonly notice?: LegendNotice | null;
 }
 
 export interface Loaded {
@@ -180,6 +182,7 @@ export class Refill {
     question: () => Promise<A>,
     settled: (answer: A) => void,
     progress?: (answer: A) => void,
+    failed?: (e: unknown) => void,
   ): void {
     if (this.asking.get(key)?.() === true) return;
     const live = this.running.live();
@@ -203,7 +206,10 @@ export class Refill {
             end();
             settled(answer);
           },
-          end,
+          (e) => {
+            end();
+            failed?.(e);
+          },
         ),
       );
     again(1);
@@ -289,6 +295,8 @@ export class InstrumentFlow {
   private readonly groupedAggs = new Map<string, { agg: AggTape; users: number }>();
   private thresholdDay = '';
   private thresholdLoading = false;
+  private thresholdTries = 0;
+  private wholeSize: number | null = null;
   readonly bookUses: Uses;
   readonly tradeUses: Uses;
   private readonly keepMs: number;
@@ -396,6 +404,10 @@ export class InstrumentFlow {
     return true;
   }
 
+  get autoSize(): number | null {
+    return this.wholeSize;
+  }
+
   loadThreshold(): void {
     const day = new Date(this.clock.now()).toISOString().slice(0, 10);
     if (this.thresholdLoading || (this.threshold && this.thresholdDay === day)) return;
@@ -413,9 +425,18 @@ export class InstrumentFlow {
         }),
       (out) => {
         this.threshold = out.threshold;
-        this.thresholdDay = day;
+        if (!out.threshold?.filling) this.wholeSize = out.threshold?.size ?? null;
         if (out.aggressorSource) this.info.aggressorSource = out.aggressorSource;
         this.tradesChanged.emit();
+        if (out.threshold?.filling) {
+          this.reads.after(sessionAgainMs(++this.thresholdTries), () => {
+            loaded();
+            this.loadThreshold();
+          });
+          return;
+        }
+        this.thresholdDay = day;
+        this.thresholdTries = 0;
         loaded();
       },
       loaded,

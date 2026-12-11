@@ -24,7 +24,8 @@ export interface FlowView {
 
 export function noteFrom(state: FlowState, statuses: readonly (FlowStatus | null | undefined)[]): void {
   const error = statuses.find((s) => s?.error)?.error;
-  state.notice = error ? null : loadedWords(mostLoading(statuses.map((s) => s?.loaded)));
+  const notice = statuses.find((s) => s?.notice)?.notice ?? loadedWords(mostLoading(statuses.map((s) => s?.loaded)));
+  state.notice = error ? null : notice;
   if (error) {
     state.stop(`stopped: ${screenWords(error, FEED_FAILED)}`);
     return;

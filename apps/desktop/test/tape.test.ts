@@ -436,7 +436,7 @@ const history = (over: Partial<TradesOutput> = {}): TradesOutput => ({
   aggregated: true,
   prints: [1],
   last: [5810],
-  threshold: { size: 25, floor: 25, orders: 0, sessions: 0 },
+  threshold: { size: 25, floor: 25, orders: 0, sessions: 0, filling: false },
   aggressorSource: 'exchange',
   gaps: [],
   filling: false,
@@ -843,6 +843,39 @@ describe('the T&S live loop', () => {
         .toolCalls('market.get_trades')
         .filter((c) => (c.input as { limit: number }).limit === 5000);
       expect(historyReads, 'a settled answer is not asked again').toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('washes big prints on Auto only from Tessera’s whole size, never one still being worked out', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const r = await rig({ held: true });
+      let coming = true;
+      const answer = async () => {
+        const threshold = coming
+          ? { size: 4, floor: 4, orders: 0, sessions: 1, filling: true }
+          : { size: 25, floor: 4, orders: 900, sessions: 5, filling: false };
+        for (const c of r.rt.toolCalls('market.get_trades')) if (!c.settled) c.ok(history({ threshold }));
+        await vi.advanceTimersByTimeAsync(0);
+      };
+      r.ctrl.frame();
+      await answer();
+      await r.print(5812, 30, 1);
+      await r.judgeLast();
+      r.ctrl.frame();
+      const top = () => rows(r)[0]!;
+      expect(r.flow.threshold?.filling, 'the size is still being worked out').toBe(true);
+      expect(top().classList.contains('is-big'), 'no wash from part of the model').toBe(false);
+      expect(top().querySelector<HTMLElement>('.bar')!.style.transform).toBe('scaleX(0)');
+      coming = false;
+      await readsAgain(1);
+      await answer();
+      r.ctrl.frame();
+      expect(r.flow.autoSize).toBe(25);
+      expect(top().classList.contains('is-big')).toBe(true);
+      expect(top().querySelector<HTMLElement>('.bar')!.style.transform).toBe('scaleX(1)');
     } finally {
       vi.useRealTimers();
     }

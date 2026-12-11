@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use futures::StreamExt;
+use futures::future::{BoxFuture, Shared};
+use futures::{FutureExt, StreamExt};
 use parking_lot::Mutex;
 use rust_decimal::Decimal;
 use tessera_core::health::{HealthStatus, ProviderHealth};
@@ -26,6 +27,7 @@ use tessera_host::{EventBus, PumpGuard, Pumps, TopicKey};
 use tessera_protocol::compact::{CompactBar, CompactLevel, CompactTrade};
 use tessera_protocol::topics::names;
 use tessera_store::ticks::{Span, TickRow};
+use tessera_tools::ToolError;
 use tokio::sync::{Notify, broadcast, watch};
 use tokio::task::JoinHandle;
 
@@ -427,6 +429,7 @@ pub struct MarketHub {
     parked: Arc<Parked>,
     closed_bars: FootprintCache,
     models: Mutex<ModelMap>,
+    building: Mutex<HashMap<ModelKey, ModelBuild>>,
     me: Weak<MarketHub>,
     archive: Mutex<Option<Arc<dyn DepthArchive>>>,
     saved: Mutex<Option<Arc<SavedTrades>>>,
@@ -484,6 +487,8 @@ impl Drop for FillMark {
 }
 
 type ModelMap = HashMap<ModelKey, KeptModel>;
+
+pub type ModelBuild = Shared<BoxFuture<'static, Result<Arc<BigTradeModel>, ToolError>>>;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct ModelKey {
@@ -1432,6 +1437,7 @@ impl MarketHub {
             parked: Arc::default(),
             closed_bars: FootprintCache::default(),
             models: Mutex::new(HashMap::new()),
+            building: Mutex::new(HashMap::new()),
             me: me.clone(),
             archive: Mutex::new(None),
             saved: Mutex::new(None),
@@ -1646,6 +1652,62 @@ impl MarketHub {
         };
         let pulled = model.pulling && !self.flows.lock().get(id).is_some_and(|f| f.pulling());
         (!pulled).then_some(model)
+    }
+
+    pub fn last_big_trade_model(
+        &self,
+        provider: &str,
+        id: &InstrumentId,
+        date: chrono::NaiveDate,
+        grouping: Grouping,
+    ) -> Option<Arc<BigTradeModel>> {
+        let key = ModelKey {
+            provider: provider.to_owned(),
+            instrument: id.clone(),
+            date,
+            grouping,
+        };
+        self.models.lock().get(&key).map(|k| Arc::clone(&k.model))
+    }
+
+    pub fn building_big_trade_model(
+        &self,
+        provider: &str,
+        id: &InstrumentId,
+        date: chrono::NaiveDate,
+        grouping: Grouping,
+        build: impl FnOnce(Arc<MarketHub>) -> BoxFuture<'static, Result<Arc<BigTradeModel>, ToolError>>,
+    ) -> Option<ModelBuild> {
+        let key = ModelKey {
+            provider: provider.to_owned(),
+            instrument: id.clone(),
+            date,
+            grouping,
+        };
+        let mut building = self.building.lock();
+        if let Some(b) = building.get(&key) {
+            return Some(b.clone());
+        }
+        let hub = self.me.upgrade()?;
+        let me = self.me.clone();
+        let done = key.clone();
+        let task = tokio::spawn(build(hub));
+        let shared = async move {
+            let built = task.await.unwrap_or_else(|e| {
+                Err(ToolError::internal(format!(
+                    "the big-trade model was not built: {e}"
+                )))
+            });
+            if let Some(hub) = me.upgrade() {
+                hub.building.lock().remove(&done);
+            }
+            built
+        }
+        .boxed()
+        .shared();
+        tokio::spawn(shared.clone());
+        building.insert(key, shared.clone());
+        Some(shared)
     }
 
     pub fn keep_big_trade_model(

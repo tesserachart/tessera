@@ -184,7 +184,7 @@ export function TapeTile({ params, api }: IDockviewPanelProps<Partial<TapeParams
     ctrl.setFlow(flow);
     const sync = () =>
       setTileFacts(api.id, {
-        autoSize: flow.threshold?.size ?? null,
+        autoSize: flow.autoSize,
         note: aggressorNoteOf(flow.info.aggressorSource, flow.info.source?.provider ?? null),
       });
     const offT = flow.tradesChanged.on(sync);
