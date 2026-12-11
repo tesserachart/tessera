@@ -26,7 +26,7 @@ import { isOrderFlow, withOrderFlow } from '../src/chart/templates/builtin.ts';
 import { requirementWords, unavailableKinds } from '../src/chart/settings/availability.ts';
 import { BigTradeView, LOWER_AFTER_MS, type BigTradeFilter } from '../src/market/flow/bigTrades.ts';
 import { Lifetime, READ_AGAIN_MS } from '../src/app/lifetime.ts';
-import { FlowHub, Refill, type InstrumentFlow } from '../src/market/flow/hub.ts';
+import { FlowHub, Refill, wholeAnswer, type InstrumentFlow } from '../src/market/flow/hub.ts';
 import { addPrints, OPEN_SPAN_REFRESH_MS, profileData, sessionLabel, withoutRth } from '../src/market/flow/profiles.ts';
 import { fakeRuntime, type FakeRuntime } from './support/fakeRuntime.ts';
 import { readsAgain } from './support/readsAgain.ts';
@@ -976,22 +976,28 @@ describe('the order-flow hub', () => {
     );
     await vi.waitFor(() => expect(flow.tape.seq).toBe(4));
     const shown = (b: typeof auto) => b.view.between(T0 - 1000, T0 + 1000).map((t) => [t.size, t.tier]);
-    expect(shown(all), 'live events wait for the newest answer').toEqual([]);
+    expect(shown(all), 'a size shows its live events untiered until the whole answer').toEqual([
+      [3, null],
+      [5, null],
+      [9, null],
+      [20, null],
+      [30, null],
+    ]);
+    expect(shown(auto), 'Auto shows none until the whole answer').toEqual([]);
     const rule = { ...bigTradesOutput().rule, floor: 4, minNotional: 2_000_000 };
     const answer = () => {
       for (const c of rt.toolCalls('market.get_big_trades')) if (!c.settled) c.ok(bigTradesOutput({ rule }));
     };
     await vi.waitFor(() => {
       answer();
-      expect(shown(all)).toHaveLength(5);
+      expect(shown(all), 'under the floor, then under the notional, then the cuts').toEqual([
+        [3, null],
+        [5, null],
+        [9, 'low'],
+        [20, 'medium'],
+        [30, 'high'],
+      ]);
     });
-    expect(shown(all), 'under the floor, then under the notional, then the cuts').toEqual([
-      [3, null],
-      [5, null],
-      [9, 'low'],
-      [20, 'medium'],
-      [30, 'high'],
-    ]);
     expect(shown(auto)).toEqual([
       [9, 'low'],
       [20, 'medium'],
@@ -1038,14 +1044,12 @@ describe('the order-flow hub', () => {
       },
       0,
     );
-    await vi.waitFor(() =>
-      expect(sized.view.between(T0 - 1000, T0 + 1000).map((t) => [t.size, t.tier])).toEqual([
-        [7, null],
-        [400, null],
-      ]),
-    );
+    await vi.waitFor(() => expect(auto.feed.sizing).toBe(true));
+    expect(sized.view.between(T0 - 1000, T0 + 1000).map((t) => [t.size, t.tier])).toEqual([
+      [7, null],
+      [400, null],
+    ]);
     expect(auto.view.between(T0 - 1000, T0 + 1000)).toEqual([]);
-    expect(auto.feed.sizing).toBe(true);
     for (const b of [auto, sized]) b.release();
     release();
   });
@@ -1519,7 +1523,7 @@ describe('big trades as charts read them', () => {
     release();
   });
 
-  it('draws a span the runtime is still filling at once, then replaces its events with the settled answer in one change', async () => {
+  it('draws a span’s events the runtime is still filling at once, untiered, and takes Auto’s cuts and the tiers only from the settled answer, in one change', async () => {
     const big = (t: number, size: number, tier: 'high' | null) => ({
       t: ns(t),
       durationNs: 0,
@@ -1538,15 +1542,16 @@ describe('big trades as charts read them', () => {
     });
     const sizing = { ...bigTradesOutput().rule, cuts: null, modelOrders: 0, modelSessions: 0, modelMinutes: 0 };
     const hole = { from: ns(T0 - 600_000), to: ns(T0 - 300_000) };
+    const partly = { ...bigTradesOutput().rule, cuts: { low: 6, medium: 7, high: 9 } };
     const newest = [
       bigTradesOutput({
-        trades: [big(T0 - 120_000, 60, null)],
+        trades: [big(T0 - 120_000, 60, 'high')],
         count: 1,
         gaps: [hole],
         filling: true,
-        rule: sizing,
+        rule: partly,
       }),
-      bigTradesOutput({ trades: [big(T0 - 120_000, 61, null)], count: 1, gaps: [hole], filling: true, rule: sizing }),
+      bigTradesOutput({ trades: [big(T0 - 120_000, 61, 'high')], count: 1, gaps: [hole], filling: true, rule: sizing }),
       bigTradesOutput({
         trades: [big(T0 - 400_000, 9, null), big(T0 - 120_000, 60, 'high')],
         count: 2,
@@ -1562,11 +1567,15 @@ describe('big trades as charts read them', () => {
     const hub = new FlowHub({ now: () => T0 + 60_000 }, { keepMs: 0 });
     const { flow, release } = hub.acquire('ES', 0.25, 2);
     const use = bigTrades(flow, size(5));
+    const auto = bigTrades(flow, AUTO);
     const feed = use.feed;
     const shown = () => feed.between(T0 - 3_600_000, T0).map((t) => [t.size, t.tier]);
     await vi.waitFor(() => expect(shown()).toEqual([[60, null]]));
-    expect(feed.sizing, 'a filling answer’s rule is taken too').toBe(true);
+    expect(feed.cuts, 'a filling answer’s cuts are never taken').toBeNull();
+    expect(feed.sizing).toBe(false);
     expect(feed.status).toEqual({ reading: false, error: null });
+    expect(auto.view.between(T0 - 3_600_000, T0), 'Auto shows nothing from part of its model').toEqual([]);
+    expect(feed.statusFor(AUTO).reading, 'Auto reads until its whole answer').toBe(true);
     expect(feed.gaps, 'a gap the runtime is filling is not marked').toEqual([]);
     const changes: (readonly (number | BigTradeTier | null | undefined)[][])[] = [];
     feed.changed.on(() => changes.push(shown()));
@@ -1593,10 +1602,12 @@ describe('big trades as charts read them', () => {
     ]);
     expect(feed.cutFor('low')).toBe(8);
     expect(feed.cutFor('high')).toBe(30);
+    expect(auto.view.between(T0 - 3_600_000, T0).map((t) => [t.size, t.tier])).toEqual([[60, 'high']]);
     expect(feed.gaps).toEqual([]);
     expect(newestReads().map((c) => c.input)).toEqual([0, 1, 2].map(() => newestReads()[0]!.input));
     await readsAgain(3);
     expect(newestReads()).toHaveLength(3);
+    auto.release();
     use.release();
     release();
   });
@@ -1966,7 +1977,7 @@ describe('where the order flow has no prints', () => {
     release();
   });
 
-  it('draws a session profile the runtime is still filling at once, partial, then its settled answer', async () => {
+  it('draws a session profile once, from its settled answer, never the part still filling', async () => {
     const answers = [
       volumeProfile([session([hole], [[5800, 4, 2, 2]])], true),
       volumeProfile([session([hole], [[5800, 6, 3, 3]])], false),
@@ -1978,13 +1989,20 @@ describe('where the order flow has no prints', () => {
     const { flow, release } = hub.acquire('ES', 0.25, 2);
     const vp = flow.useProfiles();
     vp.feed.periods('session');
-    await vi.waitFor(() => expect(vp.feed.periods('session')).toHaveLength(1));
-    const early = vp.feed.periods('session')[0]!;
-    expect([...early.volume], 'what has arrived is drawn at once').toEqual([4]);
-    expect(early.partial).toBe(true);
+    await vi.waitFor(() => expect(rt.toolCalls('market.get_volume_profile')).toHaveLength(1));
+    await quiet();
+    expect(vp.feed.periods('session'), 'nothing is drawn from an answer still filling').toEqual([]);
+    expect(vp.feed.status.reading, 'its placeholder shows meanwhile').toBe(true);
     expect(vp.feed.gaps, 'a gap the runtime is filling is not marked').toEqual([]);
+    const drawn: number[][] = [];
+    vp.feed.changed.on(() => {
+      const s = vp.feed.periods('session')[0];
+      if (s) drawn.push([...s.volume]);
+    });
     await readsAgain(1);
     await vi.waitFor(() => expect([...vp.feed.periods('session')[0]!.volume]).toEqual([6]));
+    expect(drawn, 'the first profile drawn is the whole one').toEqual([[6]]);
+    expect(vp.feed.status.reading).toBe(false);
     expect(vp.feed.periods('session')[0]!.partial).toBe(true);
     expect(vp.feed.gaps).toEqual([{ from: T0 - 3_600_000, to: T0 - 600_000 }]);
     expect(rt.toolCalls('market.get_volume_profile').map((c) => c.input)).toEqual([
@@ -2025,6 +2043,31 @@ describe('where the order flow has no prints', () => {
     await readsAgain(3);
     expect(asked, 'nothing is asked once the feed is gone').toHaveLength(4);
     expect(settled).toHaveBeenCalledTimes(1);
+  });
+
+  it('hands back only a whole answer, saying how far loading is meanwhile, and nothing once the feed is gone', async () => {
+    const loaded = (held: number) => ({ sessions: 2, held, refused: false });
+    const answers = [
+      { filling: true, loaded: loaded(0) },
+      { filling: true, loaded: loaded(1) },
+      { filling: false, loaded: loaded(2) },
+    ];
+    const running = new Lifetime();
+    const loading = vi.fn();
+    const answer = wholeAnswer(() => Promise.resolve(answers.shift()!), running.live(), loading);
+    await quiet();
+    expect(loading.mock.lastCall?.[0]).toEqual({ loaded: loaded(0), filling: true });
+    await readsAgain(1);
+    expect(loading.mock.lastCall?.[0]).toEqual({ loaded: loaded(1), filling: true });
+    await readsAgain(2);
+    await expect(answer).resolves.toEqual({ filling: false, loaded: loaded(2) });
+    const asked = vi.fn(() => Promise.resolve({ filling: true, loaded: loaded(0) }));
+    const gone = wholeAnswer(asked, running.live());
+    await quiet();
+    running.end();
+    await readsAgain(1);
+    await expect(gone).resolves.toBeNull();
+    expect(asked, 'nothing is asked once the feed is gone').toHaveBeenCalledTimes(1);
   });
 });
 
@@ -2126,7 +2169,7 @@ describe('session profiles', () => {
     release();
   });
 
-  it('draws a session the runtime is still filling as each answer lands, partial, until the whole one replaces it', async () => {
+  it('draws each session once it is whole, however many answers the runtime fills through', async () => {
     const yesterday: ProfileOutput = {
       ...profile([[5799, 40, 20, 20]]),
       from: ns(T0 - DAY - 3_600_000),
@@ -2145,8 +2188,8 @@ describe('session profiles', () => {
     ];
     const answers = [
       volumeProfile([yesterday, today(rows.slice(2), T0 - 600_000)], true),
-      volumeProfile([today(rows.slice(1), T0 - 1_800_000)], true),
-      volumeProfile([today(rows, null)], false),
+      volumeProfile([yesterday, today(rows.slice(1), T0 - 1_800_000)], true),
+      volumeProfile([yesterday, today(rows, null)], false),
     ];
     const rt = fakeRuntime({
       answers: { 'market.get_volume_profile': () => answers.shift() ?? volumeProfile([yesterday]) },
@@ -2160,19 +2203,23 @@ describe('session profiles', () => {
       const s = vp.feed.periods('session').find((x) => x.from === T0 - 3_600_000);
       if (s && s !== seen.at(-1)) seen.push(s);
     });
-    await vi.waitFor(() => expect(vp.feed.periods('session')).toHaveLength(2));
-    expect(vp.feed.gaps, 'a gap the runtime is filling is not marked').toEqual([]);
+    const counts: number[] = [];
+    vp.feed.changed.on(() => counts.push(vp.feed.periods('session').length));
+    await vi.waitFor(() => expect(rt.toolCalls('market.get_volume_profile')).toHaveLength(1));
     await readsAgain(1);
+    await vi.waitFor(() => expect(rt.toolCalls('market.get_volume_profile')).toHaveLength(2));
+    expect(
+      vp.feed.periods('session').map((s) => s.from),
+      'a session already whole draws at once, the one still filling waits',
+    ).toEqual([T0 - DAY - 3_600_000]);
+    expect(vp.feed.status.reading).toBe(false);
     await readsAgain(2);
     await vi.waitFor(() => expect(seen.at(-1)?.partial).toBe(false));
     expect(
       seen.map((s) => [[...s.volume], s.partial]),
-      'each answer while filling is drawn partial, and the last is the whole session',
-    ).toEqual([
-      [[5], true],
-      [[30, 5], true],
-      [[10, 30, 5], false],
-    ]);
+      'the only session drawn is the whole one',
+    ).toEqual([[[10, 30, 5], false]]);
+    expect([...new Set(counts)], 'yesterday, then today beside it').toEqual([1, 2]);
     expect(vp.feed.gaps).toEqual([]);
     await readsAgain(3);
     expect(rt.toolCalls('market.get_volume_profile')).toHaveLength(3);
@@ -2339,7 +2386,7 @@ describe('session profiles', () => {
     release();
   });
 
-  it('draws a composite the runtime is still filling at once, then the settled one', async () => {
+  it('draws a composite once, from its settled answer', async () => {
     const answers = [
       { ...volumeProfile([profile([[5800, 10, 6, 4]])], true), mode: 'composite' as const },
       { ...volumeProfile([profile([[5800, 12, 6, 6]])], false), mode: 'composite' as const },
@@ -2356,7 +2403,14 @@ describe('session profiles', () => {
     vp.feed.periods('session');
     await vi.waitFor(() => expect(vp.feed.status.reading).toBe(false));
     expect(vp.feed.composite(5, 'session', 'all')).toBeNull();
-    await vi.waitFor(() => expect(vp.feed.composite(5, 'session', 'all')?.volume[0]).toBe(10));
+    await vi.waitFor(() =>
+      expect(
+        rt.toolCalls('market.get_volume_profile').filter((c) => (c.input as { mode: string }).mode === 'composite'),
+      ).toHaveLength(1),
+    );
+    await quiet();
+    expect(vp.feed.composite(5, 'session', 'all'), 'nothing is drawn from an answer still filling').toBeNull();
+    expect(vp.feed.status.reading).toBe(true);
     await readsAgain(1);
     await vi.waitFor(() => expect(vp.feed.composite(5, 'session', 'all')?.volume[0]).toBe(12));
     expect(vp.feed.status.reading).toBe(false);
@@ -2521,7 +2575,7 @@ describe('one profile engine', () => {
     release();
   });
 
-  it('reads a 13-week rolling composite in one call, and a range still filling again until it settles', async () => {
+  it('reads a 13-week rolling composite in one call, and draws a range still filling only once it settles', async () => {
     const answers = [ranged([[5800, 2, 1, 1]], true), ranged([[5800, 9, 5, 4]])];
     const rt = fakeRuntime({
       answers: {
@@ -2539,7 +2593,13 @@ describe('one profile engine', () => {
     ]);
     const from = T0 - 3 * 86_400_000;
     vp.feed.span(from, T0 - 86_400_000, 'all');
-    await vi.waitFor(() => expect(vp.feed.span(from, T0 - 86_400_000, 'all')?.volume[0]).toBe(2));
+    await vi.waitFor(() =>
+      expect(
+        rt.toolCalls('market.get_volume_profile').filter((c) => (c.input as { mode: string }).mode === 'range'),
+      ).toHaveLength(1),
+    );
+    await quiet();
+    expect(vp.feed.span(from, T0 - 86_400_000, 'all'), 'nothing is drawn from a range still filling').toBeNull();
     await readsAgain(1);
     await vi.waitFor(() => expect(vp.feed.span(from, T0 - 86_400_000, 'all')?.volume[0]).toBe(9));
     expect(vp.feed.gaps).toEqual([]);

@@ -687,7 +687,7 @@ describe('order flow read back as the chart scrolls', () => {
 });
 
 describe('the volume profile while the runtime reads its session back', () => {
-  it('draws the session from what has arrived while its backfill runs, growing with each answer, then whole with its POC', async () => {
+  it('paints a session already whole at once, and the one its backfill fills only once whole, with its POC', async () => {
     const T = Date.parse('2026-10-19T10:00:00-04:00');
     const HOUR = 60 * MIN;
     const ES = 'ESZ6.CME';
@@ -741,8 +741,8 @@ describe('the volume profile while the runtime reads its session back', () => {
       sessionOut(T - HOUR, T + HOUR, rows.slice(rows.length - n), knownFrom);
     const answers = [
       answer([older, today(1, T - 10 * MIN)], true),
-      answer([today(2, T - 30 * MIN)], true),
-      answer([today(3, null)], false),
+      answer([older, today(2, T - 30 * MIN)], true),
+      answer([older, today(3, null)], false),
     ];
     const rt = fakeRuntime({
       answers: { 'market.get_volume_profile': () => answers.shift() ?? answer([older], false) },
@@ -811,15 +811,22 @@ describe('the volume profile while the runtime reads its session back', () => {
     await vi.waitFor(() => expect(painted().today).toBeGreaterThan(blank.today));
 
     await vi.waitFor(() => expect(seen.some((x) => x.reads === 3)).toBe(true));
-    const drawn = [1, 2, 3].map((n) => seen.filter((x) => x.reads === n).at(-1)!.today);
     expect(
       seen.some((x) => x.reads === 1 && x.older > blank.older),
-      'the whole older session is drawn from the first answer',
+      'the whole older session is painted from the first answer',
     ).toBe(true);
-    expect(drawn[0], 'the first answer draws the part of the session already read').toBeGreaterThan(blank.today);
-    expect(drawn[1], 'each answer while filling draws more of it').toBeGreaterThan(drawn[0]!);
-    expect(drawn[2], 'and the settled answer draws all of it').toBeGreaterThan(drawn[1]!);
-    expect(painted().poc).toBe(`POC ${format.grouped(5800.25)}`);
+    expect(
+      seen.filter((x) => x.reads < 3).every((x) => x.today === blank.today),
+      'the session still filling is not painted',
+    ).toBe(true);
+    const first = seen.find((x) => x.today > blank.today)!;
+    expect(first.reads, 'its first paint is the settled answer').toBe(3);
+    expect(first.poc).toBe(`POC ${format.grouped(5800.25)}`);
+    expect(painted(), 'and it never repaints after').toEqual({
+      older: first.older,
+      today: first.today,
+      poc: first.poc,
+    });
 
     profiles.release();
     release();

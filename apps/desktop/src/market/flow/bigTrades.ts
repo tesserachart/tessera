@@ -88,6 +88,10 @@ function liveTier(answered: AnsweredRule, e: LiveEvent): BigTradeTier | null {
   return floors ? tierOf(answered.cuts, e.size) : null;
 }
 
+function untiered(t: BigTrade): BigTrade {
+  return { ...t, tier: null, outcome: null };
+}
+
 function tieringKey(answered: AnsweredRule, floor: number): string {
   return JSON.stringify([
     answered.cuts,
@@ -307,6 +311,7 @@ export class BigTradeFeed {
   private lowering: (() => void) | null = null;
   private lowestCut: number | null = null;
   private newest: { to: number; rule: AnsweredRule } | null = null;
+  private loadedTo = -Infinity;
   private readonly grouped: { agg: AggTape; release: () => void };
   private releaseTrades: (() => void) | null = null;
   private off: (() => void) | null = null;
@@ -398,7 +403,9 @@ export class BigTradeFeed {
   }
 
   statusFor(filter: BigTradeFilter): FlowStatus {
-    return this.statusDownTo(filter.kind === 'size' ? filter.min : (this.cutFor(filter.tier) ?? this.floor));
+    const status = this.statusDownTo(filter.kind === 'size' ? filter.min : (this.cutFor(filter.tier) ?? this.floor));
+    if (filter.kind === 'size' || this.newest !== null || status.error !== null || this.refused) return status;
+    return { ...status, reading: true };
   }
 
   private statusDownTo(size: number | null): FlowStatus {
@@ -486,9 +493,15 @@ export class BigTradeFeed {
     return out;
   }
 
-  private tierAt(agg: AggTape, i: number, answered: AnsweredRule, floor: number): BigTradeTier | null | 'hidden' {
+  private tierAt(
+    agg: AggTape,
+    i: number,
+    answered: AnsweredRule | null,
+    floor: number,
+  ): BigTradeTier | null | 'hidden' {
     const s = i & (agg.capacity - 1);
     if (agg.side[s] === 0 || agg.size[s]! < floor) return 'hidden';
+    if (answered === null) return null;
     return liveTier(answered, { size: agg.size[s]!, price: agg.tick[s]! * this.flow.grid.tick });
   }
 
@@ -519,9 +532,9 @@ export class BigTradeFeed {
   private syncLive(): void {
     const agg = this.grouped.agg;
     const epoch = this.flow.tape.epoch;
-    const answered = this.newest?.rule;
+    const answered = this.newest?.rule ?? null;
     const floor = this.floor;
-    const tiering = answered && floor !== null ? tieringKey(answered, floor) : '';
+    const tiering = floor === null ? '' : answered ? tieringKey(answered, floor) : String(floor);
     if (epoch !== this.liveEpoch || tiering !== this.liveTiering || agg.end < this.cursor) {
       this.live = [];
       this.liveIdx = [];
@@ -534,7 +547,7 @@ export class BigTradeFeed {
       this.openBig = null;
       this.version++;
     }
-    if (!answered || floor === null) return;
+    if (floor === null) return;
     const start = agg.start;
     if (this.cursor < start) this.cursor = start;
     let head = this.head;
@@ -557,7 +570,7 @@ export class BigTradeFeed {
         const t = this.eventOf(agg, i, tier);
         this.live.push(t);
         this.liveIdx.push(i);
-        const w = watchOutcome(agg, i, reachAt(answered, t.t));
+        const w = answered && watchOutcome(agg, i, reachAt(answered, t.t));
         if (w) this.watching.push({ i, w });
         this.version++;
       }
@@ -651,7 +664,7 @@ export class BigTradeFeed {
               this.changed.emit();
             },
             (filling) => {
-              if (span.kind === 'walk' || span.to >= (this.newest?.to ?? -Infinity)) this.loaded = loadedOf(filling);
+              if (span.kind === 'walk' || span.to >= this.loadedTo) this.loaded = loadedOf(filling);
               this.changed.emit();
             },
           );
@@ -689,13 +702,18 @@ export class BigTradeFeed {
     const settled = settledGapsOf(out);
     if (settled) this.gaps = spliceGaps(this.gaps, from, to, settled);
     if (out.aggressorSource) this.flow.info.aggressorSource = out.aggressorSource;
-    if (to >= (this.newest?.to ?? -Infinity)) {
-      this.newest = { to, rule: out.rule };
+    if (to >= this.loadedTo) {
+      this.loadedTo = to;
       this.loaded = loadedOf(out);
     }
+    if (!out.filling && to >= this.loadedTo) this.newest = { to, rule: out.rule };
     const cut = out.rule.cuts?.low;
     if (cut !== undefined && (this.lowestCut === null || cut < this.lowestCut)) this.lowestCut = cut;
-    const read = out.trades.flatMap((t) => bubbleOf(t, `h:${String(t.t)}`) ?? []);
+    const read = out.trades.flatMap((t) => {
+      const bubble = bubbleOf(t, `h:${String(t.t)}`);
+      if (!bubble) return [];
+      return [out.filling ? untiered(bubble) : bubble];
+    });
     const oldest = out.trades[0];
     const answered = out.count > out.trades.length && oldest ? normalizeEpochMs(oldest.t) : from;
     const inSpan = (t: BigTrade) =>

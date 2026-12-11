@@ -150,6 +150,26 @@ export function sessionAgainMs(attempt: number): number {
   return computeBackoffDelay(attempt, SESSION_AGAIN);
 }
 
+export interface Fillable {
+  readonly filling: boolean;
+  readonly loaded: PrintsLoaded;
+}
+
+export async function wholeAnswer<A extends Fillable>(
+  question: () => Promise<A>,
+  live: () => boolean,
+  loading: (loaded: Loaded | null, filling: A) => void = () => undefined,
+): Promise<A | null> {
+  for (let attempt = 1; ; attempt++) {
+    const answer = await question();
+    if (!live()) return null;
+    if (!answer.filling) return answer;
+    loading(loadedOf(answer), answer);
+    await new Promise((resolve) => setTimeout(resolve, sessionAgainMs(attempt)));
+    if (!live()) return null;
+  }
+}
+
 export class Refill {
   private readonly asking = new Map<string, () => boolean>();
 

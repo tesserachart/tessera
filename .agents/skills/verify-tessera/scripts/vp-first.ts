@@ -17,6 +17,7 @@ const LIVE_FEED = { TESSERA_TEST_HISTORY_MS: '1200', TESSERA_TEST_PRINTS_PER_SEC
 const LOGIN = { system: 'Tessera Test', gateway: 'Chicago Area', user: 'trader', password: 'demo' };
 const TILE = { layoutId: 'default', tileId: 'chart-1' };
 const SETTLE_LIMIT_MS = 300_000;
+const SPLASH_GONE_S = 3;
 
 interface Profile {
   id: string;
@@ -119,55 +120,59 @@ try {
     return (s.chart.viewport?.profiles ?? []).filter((p) => p.id === vpLayer?.id);
   };
   const vpLegend = async () =>
-    (await page.locator('[data-layer]').allInnerTexts()).filter((t) => /^VP\b/.test(t.trim())).join(' | ');
+    (await page.locator('[data-layer]:visible').allInnerTexts()).filter((t) => /^VP\b/.test(t.trim())).join(' | ');
   const newest = (ps: Profile[]) => ps.reduce<Profile | null>((a, p) => (a === null || p.from > a.from ? p : a), null);
 
   let first: Profile | null = null;
-  while (Date.now() - opened < SETTLE_LIMIT_MS && first === null) {
-    first = newest(await profiles());
-    if (first === null) await page.waitForTimeout(250);
-  }
-  report.firstDrawnS = (Date.now() - opened) / 1000;
-  report.first = first;
-  report.firstLegend = await vpLegend();
-  await page.screenshot({ path: join(dir, `${name}-first.png`) });
-  if (first === null) failures.push('no VP profile was drawn');
-  else if (!first.partial) failures.push('the first profile drawn was already whole: nothing to show partial');
-  else if (!/Loading/.test(String(report.firstLegend)))
-    failures.push(`a partial profile's legend does not say it is loading: ${String(report.firstLegend)}`);
-
-  let settled: Profile | null = null;
-  const seen: { atS: number; volume: number; partial: boolean }[] = [];
-  while (Date.now() - opened < SETTLE_LIMIT_MS) {
+  let whole: Profile | null = null;
+  let shotLoading = false;
+  const drawn: { atS: number; volume: number; partial: boolean }[] = [];
+  while (Date.now() - opened < SETTLE_LIMIT_MS && whole === null) {
     const p = newest(await profiles());
-    if (p && seen.at(-1)?.volume !== p.volume)
-      seen.push({ atS: (Date.now() - opened) / 1000, volume: p.volume, partial: p.partial });
-    if (p && !p.partial) {
-      settled = p;
-      break;
+    const atS = (Date.now() - opened) / 1000;
+    if (p === null) {
+      const legend = await vpLegend();
+      if (!shotLoading && atS >= SPLASH_GONE_S && /Loading/.test(legend)) {
+        shotLoading = true;
+        report.loadingLegend = legend;
+        report.loadingS = atS;
+        await page.screenshot({ path: join(dir, `${name}-loading.png`) });
+      }
+      await page.waitForTimeout(250);
+      continue;
     }
-    await page.waitForTimeout(1_000);
+    if (first === null) {
+      first = p;
+      report.firstDrawnS = atS;
+      report.first = p;
+      report.firstLegend = await vpLegend();
+      await page.screenshot({ path: join(dir, `${name}-first.png`) });
+    }
+    if (drawn.at(-1)?.volume !== p.volume) drawn.push({ atS, volume: p.volume, partial: p.partial });
+    if (p.partial) await page.waitForTimeout(250);
+    else whole = p;
   }
-  report.refines = seen;
-  report.settledS = settled ? (Date.now() - opened) / 1000 : null;
-  report.settled = settled;
-  report.settledLegend = await vpLegend();
-  await page.screenshot({ path: join(dir, `${name}-settled.png`) });
-  if (settled === null) failures.push(`the profile did not settle within ${String(SETTLE_LIMIT_MS / 1000)} s`);
+  report.drawn = drawn;
+  report.repaints = Math.max(0, drawn.length - 1);
+  report.wholeS = whole ? (Date.now() - opened) / 1000 : null;
+  report.whole = whole;
+  report.wholeLegend = await vpLegend();
+  if (first === null) failures.push('no VP profile was drawn');
+  else if (first.partial || drawn.length > 1)
+    failures.push(`the VP drew part of its history first and repainted ${String(drawn.length - 1)} times`);
+  if (whole === null) failures.push(`the profile was not whole within ${String(SETTLE_LIMIT_MS / 1000)} s`);
   else {
-    if (first && first.volume >= settled.volume)
-      failures.push(`the partial profile (${String(first.volume)}) was not less than the whole (${String(settled.volume)})`);
     const period = (vpLayer?.inputs?.period as string | undefined) ?? 'session';
-    const whole = await tool<{ profiles: { from: number; volume: number; delta: number }[] }>(
+    const pulled = await tool<{ profiles: { from: number; volume: number; delta: number }[] }>(
       'market.get_volume_profile',
       { instrument: 'NQ', mode: period, rowTicks: 1, maxRows: 500 },
     );
-    const asked = whole.profiles.at(-1);
+    const asked = pulled.profiles.at(-1);
     report.wholePull = asked && { from: asked.from, volume: asked.volume, delta: asked.delta };
     const same = (a: number, b: number) => Math.abs(a - b) <= 1e-9 * Math.max(1, Math.abs(a));
-    if (!asked || !same(asked.volume, settled.volume) || !same(asked.delta, settled.delta))
+    if (!asked || !same(asked.volume, whole.volume) || !same(asked.delta, whole.delta))
       failures.push(
-        `the drawn profile (volume ${String(settled.volume)}, delta ${String(settled.delta)}) is not the full pull's ` +
+        `the drawn profile (volume ${String(whole.volume)}, delta ${String(whole.delta)}) is not the full pull's ` +
           `(volume ${String(asked?.volume)}, delta ${String(asked?.delta)})`,
       );
   }

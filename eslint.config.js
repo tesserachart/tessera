@@ -35,6 +35,14 @@ const loadingSaysNothing = [
   },
 ];
 
+const piecesThatStayTrue = ['apps/desktop/src/market/flow/footprints.ts', 'apps/desktop/src/market/flow/bigTrades.ts'];
+const partialNeverRepaints = {
+  selector:
+    "CallExpression[callee.property.name='ask'][arguments.length>3]:matches([callee.object.name=/^refill$/i], [callee.object.property.name=/^refill$/i])",
+  message:
+    'Partial is fine where the info isn’t compromised by partiality. Where partiality makes a repainting effect, it is banned. Only a feed whose pieces stay true (footprint bars, big-trade events) draws an answer still filling; anything measured across sessions (a volume profile, Auto) draws once from its whole answer (wholeAnswer in apps/desktop/src/market/flow/hub.ts).',
+};
+
 export default tseslint.config(
   {
     ignores: [
@@ -118,6 +126,19 @@ export default tseslint.config(
   {
     files: ['apps/desktop/src/**/*.{ts,tsx}'],
     ignores: ['apps/desktop/src/app/tools.ts', 'apps/desktop/src/market/contracts.ts'],
+    rules: {
+      'no-restricted-syntax': [
+        'error',
+        noEnums,
+        approvalsAreTheUsers,
+        ...tradedIdIsTheAccounts,
+        ...loadingSaysNothing,
+        partialNeverRepaints,
+      ],
+    },
+  },
+  {
+    files: piecesThatStayTrue,
     rules: {
       'no-restricted-syntax': ['error', noEnums, approvalsAreTheUsers, ...tradedIdIsTheAccounts, ...loadingSaysNothing],
     },

@@ -11,6 +11,7 @@ import {
   normalizeEpochMs,
   Runtime,
   type Level,
+  type PrintsLoaded,
   type ProfileOutput,
   type ProfilePeriod,
   type TpoOutput,
@@ -28,11 +29,11 @@ import {
   loadedOf,
   mostLoading,
   NO_GAPS,
-  Refill,
   sameGaps,
   type FlowStatus,
   type InstrumentFlow,
   type Loaded,
+  wholeAnswer,
   withLoaded,
 } from './hub.ts';
 
@@ -193,6 +194,14 @@ export function withoutRth(all: SessionProfileData, rth: SessionProfileData): Se
   return { ...all, to: rth.from, volume, buy, sell, levels: null, label: `${all.label} ETH` };
 }
 
+function wholeProfilesOf(out: VolumeProfileOutput): VolumeProfileOutput {
+  return out.filling ? { ...out, profiles: out.profiles.filter((p) => p.gaps.length === 0) } : out;
+}
+
+function wholeSessionsOf(answer: SessionsAnswer): SessionsAnswer {
+  return { ...answer, all: wholeProfilesOf(answer.all), rth: answer.rth && wholeProfilesOf(answer.rth) };
+}
+
 interface SessionsQuestion {
   readonly sessions: number;
   readonly to?: number;
@@ -202,6 +211,7 @@ interface SessionsAnswer {
   readonly all: VolumeProfileOutput;
   readonly rth: VolumeProfileOutput | null;
   readonly filling: boolean;
+  readonly loaded: PrintsLoaded;
 }
 
 class PeriodList {
@@ -238,11 +248,11 @@ class PeriodList {
   private releaseTrades: (() => void) | null = null;
   private offTrades: (() => void) | null = null;
   private readonly running = new Lifetime();
-  private readonly refill = new Refill(this.running);
   private cursor = 0;
   private tapeEpoch = -1;
   private lastPrintNs = Infinity;
   private loading = false;
+  private settling = false;
   private loaded: Loaded | null = null;
 
   constructor(
@@ -343,42 +353,46 @@ class PeriodList {
   }
 
   private load(sessions = PAGE_PERIODS): void {
-    if (this.loading) return;
+    if (this.loading || this.settling) return;
     this.loading = true;
+    this.settling = true;
     void this.read(sessions);
   }
 
   private async read(sessions: number): Promise<void> {
     const live = this.running.live();
-    const loaded = this.running.hold(() => {
+    const asked = this.running.hold(() => {
       this.loading = false;
     });
+    const whole = this.running.hold(() => {
+      this.settling = false;
+    });
     try {
-      const answer = await this.question(live, { sessions }, (err) => retryFeedError(err) && live());
-      if (!live()) return;
-      this.answered = true;
-      this.error = null;
+      const answer = await wholeAnswer(
+        () => this.question(live, { sessions }, (err) => retryFeedError(err) && live()),
+        live,
+        (_, filling) => {
+          asked();
+          this.takeNewest(filling, wholeSessionsOf(filling));
+        },
+      );
+      if (!answer) return;
       this.takeNewest(answer);
-      if (answer.filling)
-        this.refill.ask(
-          `sessions:${String(sessions)}`,
-          () => this.question(this.running.live(), { sessions }),
-          (settled) => this.takeNewest(settled),
-          (filling) => this.takeNewest(filling),
-        );
     } catch (e) {
       if (!live()) return;
       this.error = feedErrorWords(e);
       this.changed.emit();
     } finally {
-      loaded();
+      asked();
+      whole();
     }
     if (live()) this.page();
   }
 
-  private takeNewest(answer: SessionsAnswer): void {
+  private takeNewest(answer: SessionsAnswer, whole = answer): void {
     this.loaded = loadedOf(answer.all);
-    const drawn = this.take(answer);
+    this.error = null;
+    const drawn = this.take(whole);
     const newest = answer.all.profiles[answer.all.profiles.length - 1];
     const newestFrom = newest ? normalizeEpochMs(newest.from) : null;
     if (newestFrom !== null) this.newestRead = Math.max(this.newestRead ?? -Infinity, newestFrom);
@@ -389,6 +403,7 @@ class PeriodList {
     }
     this.applyLevels();
     this.addLive();
+    if (this.list.length > 0 || !answer.filling) this.answered = true;
     this.changed.emit();
   }
 
@@ -399,7 +414,7 @@ class PeriodList {
   ): Promise<SessionsAnswer> {
     const all = await this.ask(live, q, again);
     const rth = this.wantRth && live() ? await this.ask(live, { ...q, session: 'rth' }) : null;
-    return { all, rth, filling: all.filling || (rth?.filling ?? false) };
+    return { all, rth, filling: all.filling || (rth?.filling ?? false), loaded: all.loaded };
   }
 
   private ask(
@@ -435,7 +450,7 @@ class PeriodList {
     const drawn: SessionProfileData[] = [];
     for (const p of answer.all.profiles) {
       const s = profileData(p, tick, this.period);
-      this.gapsBy.set(s.from, answer.filling ? NO_GAPS : gapsOf(p.gaps));
+      this.gapsBy.set(s.from, gapsOf(p.gaps));
       drawn.push(s);
     }
     if (drawn.length > 0) this.list = mergeSessions(this.list, drawn);
@@ -473,17 +488,14 @@ class PeriodList {
         const left = this.wantCount - this.list.length;
         const q = { sessions: Math.min(PAGE_PERIODS, left, Math.max(1, periods)), to };
         const before = this.oldestRead;
-        const answer = await this.question(live, q);
-        if (!live()) return;
+        const answer = await wholeAnswer(
+          () => this.question(live, q),
+          live,
+          (_, filling) => this.takeOlder(wholeSessionsOf(filling)),
+        );
+        if (!answer) return;
         this.olderError = null;
         this.takeOlder(answer);
-        if (answer.filling)
-          this.refill.ask(
-            `older:${String(to)}`,
-            () => this.question(this.running.live(), q),
-            (settled) => this.takeOlder(settled),
-            (filling) => this.takeOlder(filling),
-          );
         if (this.oldestRead === before) this.exhausted = true;
       }
     } catch (e) {
@@ -579,7 +591,6 @@ export class ProfileFeed implements ProfileSource {
   private readonly composites = new Map<string, Held>();
   private readonly spans = new Map<string, Held>();
   private readonly running = new Lifetime();
-  private readonly refill = new Refill(this.running);
   private levels: readonly Level[] = [];
   private started = false;
   private shownGaps: readonly TimeSpan[] = NO_GAPS;
@@ -717,23 +728,23 @@ export class ProfileFeed implements ProfileSource {
   private read(map: Map<string, Held>, key: string, held: Held): void {
     const q = held.q;
     held.reading = true;
-    const ask = () => this.question(q);
-    const take = (out: VolumeProfileOutput) => {
-      const p = out.profiles[out.profiles.length - 1];
-      held.data = p ? profileData(p, this.flow.grid.tick, q.period ?? 'session') : null;
-      held.gaps = p && !out.filling ? gapsOf(p.gaps) : NO_GAPS;
-      held.loaded = loadedOf(out);
-      held.at = this.flow.clock.now();
-      held.answered = true;
-      held.error = null;
+    const loading = (loaded: Loaded | null) => {
+      held.loaded = loaded;
       this.changed.emit();
     };
     this.running.run(
-      ask,
+      () => wholeAnswer(() => this.question(q), this.running.live(), loading),
       (out) => {
         held.reading = false;
-        take(out);
-        if (out.filling) this.refill.ask(`${q.mode}:${key}`, ask, take, take);
+        if (!out) return;
+        const p = out.profiles[out.profiles.length - 1];
+        held.data = p ? profileData(p, this.flow.grid.tick, q.period ?? 'session') : null;
+        held.gaps = p ? gapsOf(p.gaps) : NO_GAPS;
+        held.loaded = loadedOf(out);
+        held.at = this.flow.clock.now();
+        held.answered = true;
+        held.error = null;
+        this.changed.emit();
       },
       (e) => {
         held.reading = false;
