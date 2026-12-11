@@ -94,6 +94,7 @@ export class FootprintFeed {
     this.reloadAgain = false;
     this.streamError = null;
     this.follow();
+    this.running.hold(onMarketServed(() => this.reload()));
     this.load();
   }
 
@@ -132,7 +133,10 @@ export class FootprintFeed {
   }
 
   private apply(u: FootprintUpdate): void {
+    const rebuiltBehind =
+      u.closed && normalizeEpochMs(u.bar.t) < (this.store.at(this.store.length - 1)?.t ?? -Infinity);
     if (this.put(u)) this.changed.emit();
+    if (rebuiltBehind) this.reload();
   }
 
   private put(u: FootprintUpdate): boolean {

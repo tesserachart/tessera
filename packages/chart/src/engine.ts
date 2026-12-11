@@ -210,6 +210,7 @@ export class ChartEngine {
   private crosshair: CrosshairState | null = null;
   private gapRuns: DrawnRun[] = [];
   private gapHovered: DrawnRun | null = null;
+  private gapTipBelow = 0;
   private drag: DragMode | null = null;
   private destroyed = false;
   private suspended = false;
@@ -1392,9 +1393,23 @@ export class ChartEngine {
     });
     this.gapRuns =
       gaps.length === 0 ? [] : drawMissingPrints(ctx, layout, time, this.theme, barsMissingPrints(bars, gaps));
+    this.gapTipBelow = this.labelsOverTimeAxis(frame);
   }
 
-  private hoverGap(x: number, y: number, over: boolean): void {
+  private labelsOverTimeAxis(frame: PreparedFrame): number {
+    const { layout, time } = frame;
+    const rectOf = (pane: PaneId) => (pane === 'main' ? layout.main : layout.panes.find((p) => p.id === pane)?.rect);
+    const lowest = Math.max(...[layout.main, ...layout.panes.map((p) => p.rect)].map((r) => r.y + r.h));
+    let top = layout.timeAxis.y;
+    for (const layer of SURFACES.flatMap((s) => this.registry.drawList(s))) {
+      const rect = layer.bottomLabels ? rectOf(layer.pane ?? 'main') : undefined;
+      if (!rect || rect.y + rect.h < lowest) continue;
+      top = Math.min(top, rect.y + rect.h - (layer.bottomLabels?.(time.barSpacing, rect.h) ?? 0));
+    }
+    return top;
+  }
+
+  private hoverGap(x: number, over: boolean): void {
     const run = over ? runAt(this.gapRuns, x) : null;
     if (run === this.gapHovered) return;
     this.gapHovered = run;
@@ -1402,7 +1417,16 @@ export class ChartEngine {
     const last = run ? this.store.time[run.to] : undefined;
     this.emit(
       'gap',
-      run && from !== undefined && last !== undefined ? { x, y, from, to: last + this.timeframeMs } : null,
+      run && from !== undefined && last !== undefined
+        ? {
+            x,
+            y: this.gapTipBelow,
+            from,
+            to: last + this.timeframeMs,
+            timeframeMs: this.timeframeMs,
+            partial: !run.whole,
+          }
+        : null,
     );
   }
 
@@ -1764,7 +1788,7 @@ export class ChartEngine {
     }
     const pane = this.paneAt(x, y);
     if (!d) this.offerPointer(pane === 'main' ? 'hover' : 'leave', x, y, mods);
-    this.hoverGap(x, y, pane === 'timeAxis');
+    this.hoverGap(x, pane === 'timeAxis');
     if (pane === null || pane === 'priceAxis' || pane === 'paneAxis' || pane === 'timeAxis') {
       if (this.crosshair) {
         this.crosshair = null;
@@ -1788,7 +1812,7 @@ export class ChartEngine {
   pointerLeave(): void {
     if (this.drag) return;
     this.offerPointer('leave', -1, -1, {});
-    this.hoverGap(-1, -1, false);
+    this.hoverGap(-1, false);
     if (this.crosshair) {
       this.crosshair = null;
       this.invalidate('overlay');

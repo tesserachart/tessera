@@ -351,7 +351,7 @@ export function ChartView(props: ChartViewProps) {
       }
       const show = () => {
         el.dataset.kind = 'gap';
-        el.textContent = gapTipWords(g.from, g.to);
+        el.textContent = gapTipWords(g.from, g.to, g.timeframeMs, g.partial);
         const box = el.parentElement;
         const w = el.offsetWidth;
         const x = Math.max(TIP_GAP, Math.min(g.x - w / 2, (box?.clientWidth ?? Infinity) - w - TIP_GAP));

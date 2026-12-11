@@ -20,8 +20,11 @@ use tessera_core::time::{NANOS_PER_MINUTE, NANOS_PER_SEC, local_to_timestamp};
 use tessera_core::{InstrumentId, Price, Qty, Timeframe, Timestamp};
 use tessera_host::{EventBus, TopicSizing};
 use tessera_market::history::BarCache;
+use tessera_market::hub::minutes::FlowPiece;
 use tessera_market::hub::{FILL_WAIT, MarketHub, PumpKey, REFUSED_AGAIN, Read};
-use tessera_market::io::{BigTradeTier, BigTradesOutput, GetBigTradesInput};
+use tessera_market::io::{
+    BigTradeTier, BigTradesOutput, CompactFootprint, FootprintUpdate, GetBigTradesInput,
+};
 use tessera_market::line::{self, Priority};
 use tessera_market::orderflow::tools::GetBigTrades;
 use tessera_market::saved::{Contract, Rewritten, SavedTrades};
@@ -111,7 +114,9 @@ fn seen(trades: &[Trade]) -> Vec<(i64, String, String, Aggressor)> {
 struct Replays {
     mock: MockMarket,
     now: Mutex<Timestamp>,
-    live: broadcast::Sender<Trade>,
+    live: Mutex<broadcast::Sender<Trade>>,
+    minutes: std::sync::atomic::AtomicBool,
+    asked_minutes: Mutex<Vec<Span>>,
     open: watch::Sender<bool>,
     held_before: watch::Sender<Option<i64>>,
     asked: Mutex<Vec<Span>>,
@@ -132,7 +137,9 @@ impl Replays {
         Arc::new(Self {
             mock: MockMarket::new(cfg),
             now: Mutex::new(Timestamp(now)),
-            live: broadcast::channel(4096).0,
+            live: Mutex::new(broadcast::channel(4096).0),
+            minutes: std::sync::atomic::AtomicBool::new(false),
+            asked_minutes: Mutex::new(Vec::new()),
             open: watch::channel(true).0,
             held_before: watch::channel(None).0,
             asked: Mutex::new(Vec::new()),
@@ -147,6 +154,18 @@ impl Replays {
 
     fn asked(&self) -> Vec<Span> {
         self.asked.lock().clone()
+    }
+
+    fn send(&self, t: Trade) {
+        self.live.lock().send(t).unwrap();
+    }
+
+    fn drop_live(&self) {
+        *self.live.lock() = broadcast::channel(4096).0;
+    }
+
+    fn serve_minutes(&self) {
+        self.minutes.store(true, Ordering::SeqCst);
     }
 }
 
@@ -211,6 +230,31 @@ impl MarketDataProvider for Replays {
         }
         Ok(truth(span))
     }
+    fn serves_profile_minutes(&self) -> bool {
+        self.minutes.load(Ordering::SeqCst)
+    }
+    async fn replay_profile_minutes(
+        &self,
+        req: TradesRequest,
+    ) -> Result<Vec<tessera_core::profile_minute::ProfileMinute>, MarketError> {
+        let now = self.now.lock().0;
+        let end = req
+            .to
+            .unwrap()
+            .0
+            .min(now - now.rem_euclid(NANOS_PER_MINUTE));
+        let span = Span::new(req.from.unwrap().0, end.max(req.from.unwrap().0));
+        self.asked_minutes.lock().push(span);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        if self.refuse_before.lock().is_some_and(|r| span.start < r) {
+            return Err(MarketError::InvalidRequest(
+                "reference data not available".into(),
+            ));
+        }
+        Ok(tessera_core::profile_minute::ProfileMinute::of_trades(
+            &truth(span),
+        ))
+    }
     async fn quote(&self, i: &InstrumentId) -> Result<Quote, MarketError> {
         let mut q = self.mock.quote(i).await?;
         q.ts = *self.now.lock();
@@ -220,7 +264,7 @@ impl MarketDataProvider for Replays {
         self.mock.subscribe_quotes(i)
     }
     fn subscribe_trades(&self, _: &[InstrumentId]) -> Result<MarketStream<Trade>, MarketError> {
-        let rx = self.live.subscribe();
+        let rx = self.live.lock().subscribe();
         Ok(futures::stream::unfold(rx, |mut rx| async move {
             loop {
                 match rx.recv().await {
@@ -364,7 +408,7 @@ async fn a_recordings_live_prints_are_saved_per_trade_date_and_read_back_identic
     ];
     for b in &batches {
         for t in b {
-            fake.live.send(t.clone()).unwrap();
+            fake.send(t.clone());
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
@@ -422,7 +466,7 @@ async fn a_watched_market_records_and_saves_its_prints_with_no_chart_open() {
         })
         .collect();
     for t in &live {
-        fake.live.send(t.clone()).unwrap();
+        fake.send(t.clone());
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(hub.pump_count() > 0, "it records while watched");
@@ -874,6 +918,337 @@ async fn a_span_the_connection_refused_is_asked_again_after_a_wait_and_fills() {
     assert_eq!(fake.asked().len(), refused + 1);
 }
 
+struct Footprints {
+    rx: broadcast::Receiver<Arc<tessera_host::BusEvent>>,
+    closed: std::collections::BTreeMap<(Timeframe, i64), CompactFootprint>,
+}
+
+impl Footprints {
+    fn of(hub: &MarketHub) -> Self {
+        let (rx, _) = hub.bus().subscribe(names::MARKET_FOOTPRINT).unwrap();
+        Self {
+            rx,
+            closed: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn take(&mut self) {
+        while let Ok(e) = self.rx.try_recv() {
+            let u: FootprintUpdate = serde_json::from_str(e.data.get()).unwrap();
+            if u.closed {
+                self.closed.insert((u.tf, u.bar.t.0), u.bar);
+            }
+        }
+    }
+
+    fn volume(&self, tf: Timeframe, open: i64) -> Option<(Qty, Qty)> {
+        self.closed.get(&(tf, open)).map(|b| (b.volume, b.delta))
+    }
+}
+
+fn volume_of(span: Span) -> Option<(Qty, Qty)> {
+    let prints = truth(span);
+    (!prints.is_empty()).then(|| {
+        prints.iter().fold((Qty::ZERO, Qty::ZERO), |(v, d), t| {
+            let signed = match t.aggressor {
+                Aggressor::Buy => t.size,
+                _ => Qty::ZERO - t.size,
+            };
+            (v + t.size, d + signed)
+        })
+    })
+}
+
+async fn live_from(fake: &Replays, from: i64, to: i64) {
+    for t in (from..=to).step_by(EVERY as usize) {
+        *fake.now.lock() = Timestamp(t);
+        fake.send(print(t, AggressorSource::Exchange));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+const CASH_OPEN: (u32, u32) = (9, 30);
+const DROPPED_AFTER: (u32, u32) = (9, 31);
+const BACK_AT: (u32, u32) = (9, 48);
+const NOW: (u32, u32) = (9, 50);
+
+struct Dropped {
+    hub: Arc<MarketHub>,
+    fake: Arc<Replays>,
+    footprints: Footprints,
+    held_through: i64,
+    asked_before: usize,
+    minutes_before: usize,
+    _saved: Arc<SavedTrades>,
+    _dir: tempfile::TempDir,
+    _feeds: Vec<tessera_market::hub::MarketPumpGuard>,
+}
+
+async fn flow_read(hub: &MarketHub, from: i64, to: i64) -> (Vec<Span>, bool) {
+    let read = || async {
+        let r = hub
+            .each_flow(&nq(), Timestamp(from), Timestamp(to), Timestamp(to), |_| {})
+            .await
+            .unwrap();
+        (r.gaps.spans().to_vec(), r.filling)
+    };
+    settle_async("the order-flow read", read, |(_, filling)| !filling).await
+}
+
+async fn dropped_at_the_cash_open(before_back: impl FnOnce(&Replays, &SavedTrades)) -> Dropped {
+    let dir = tempfile::tempdir().unwrap();
+    let saved = saved_in(&dir);
+    let cash_open = at(10, 2, CASH_OPEN.0, CASH_OPEN.1);
+    let fake = Replays::new(cash_open);
+    fake.serve_minutes();
+    let hub = hub(&fake, &saved);
+    let footprints = Footprints::of(&hub);
+    let feeds = vec![
+        hub.acquire(PumpKey::Trades(nq())).unwrap(),
+        hub.acquire(PumpKey::Footprint(nq(), Timeframe::M1, 1))
+            .unwrap(),
+        hub.acquire(PumpKey::Footprint(nq(), Timeframe::M5, 1))
+            .unwrap(),
+    ];
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    let held_through = at(10, 2, DROPPED_AFTER.0, DROPPED_AFTER.1) + 30 * NANOS_PER_SEC;
+    live_from(&fake, cash_open, held_through).await;
+    settled(&hub, &fake).await;
+    flow_read(&hub, session(10, 2).start, held_through).await;
+    let asked_before = fake.asked().len();
+    let minutes_before = fake.asked_minutes.lock().len();
+
+    fake.drop_live();
+    before_back(&fake, &saved);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    live_from(
+        &fake,
+        at(10, 2, BACK_AT.0, BACK_AT.1),
+        at(10, 2, NOW.0, NOW.1),
+    )
+    .await;
+    Dropped {
+        hub,
+        fake,
+        footprints,
+        held_through,
+        asked_before,
+        minutes_before,
+        _saved: saved,
+        _dir: dir,
+        _feeds: feeds,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reconnect_fills_the_footprints_of_its_gap_and_asks_only_what_was_missed() {
+    let Dropped {
+        hub,
+        fake,
+        mut footprints,
+        held_through,
+        asked_before,
+        minutes_before,
+        _feeds: _recording,
+        ..
+    } = dropped_at_the_cash_open(|_, _| {}).await;
+    settled(&hub, &fake).await;
+    let cash_open = at(10, 2, CASH_OPEN.0, CASH_OPEN.1);
+    let back = at(10, 2, BACK_AT.0, BACK_AT.1);
+    let now = at(10, 2, NOW.0, NOW.1);
+
+    let minute = NANOS_PER_MINUTE;
+    let hole: Vec<i64> = (at(10, 2, DROPPED_AFTER.0, DROPPED_AFTER.1)..back)
+        .step_by(minute as usize)
+        .collect();
+    let fives: Vec<i64> = (cash_open..back).step_by(5 * minute as usize).collect();
+    let missing = settle(
+        "the gap's footprints",
+        || {
+            footprints.take();
+            let wrong = |tf: Timeframe, opens: &[i64], width: i64| -> Vec<i64> {
+                opens
+                    .iter()
+                    .copied()
+                    .filter(|t| footprints.volume(tf, *t) != volume_of(Span::new(*t, t + width)))
+                    .collect()
+            };
+            (
+                wrong(Timeframe::M1, &hole, minute),
+                wrong(Timeframe::M5, &fives, 5 * minute),
+            )
+        },
+        |(one, five)| one.is_empty() && five.is_empty(),
+    )
+    .await;
+    assert_eq!(
+        missing,
+        (Vec::new(), Vec::new()),
+        "every 1m and 5m bar of the gap carries its prints"
+    );
+    assert_eq!(
+        flow_read(&hub, cash_open, now).await,
+        (Vec::new(), false),
+        "footprint, CVD and VP history read the gap whole"
+    );
+
+    assert_eq!(
+        fake.asked()[asked_before..],
+        [Span::new(held_through + 1, back)],
+        "the hole is replayed once, from the last print held to the first after the reconnect"
+    );
+    assert_eq!(
+        fake.asked_minutes.lock().len(),
+        minutes_before,
+        "its prints serve every study, so no minutes are asked for the same span"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_read_while_a_reconnect_hole_replays_asks_no_minutes_for_it() {
+    let back = at(10, 2, BACK_AT.0, BACK_AT.1);
+    let Dropped {
+        hub,
+        fake,
+        minutes_before,
+        _feeds: _recording,
+        ..
+    } = dropped_at_the_cash_open(|fake, _| {
+        fake.held_before.send_replace(Some(back));
+    })
+    .await;
+    let (cash_open, now) = (at(10, 2, CASH_OPEN.0, CASH_OPEN.1), at(10, 2, NOW.0, NOW.1));
+    let read = hub
+        .each_flow(
+            &nq(),
+            Timestamp(cash_open),
+            Timestamp(now),
+            Timestamp(now),
+            |_| {},
+        )
+        .await
+        .unwrap();
+    assert!(read.filling, "the hole is still being replayed");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        fake.asked_minutes.lock().len(),
+        minutes_before,
+        "the replay owes the hole its prints, so no minutes are asked for it"
+    );
+    fake.held_before.send_replace(None);
+    assert_eq!(flow_read(&hub, cash_open, now).await, (Vec::new(), false));
+    assert_eq!(fake.asked_minutes.lock().len(), minutes_before);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_gap_the_replay_refuses_after_a_reconnect_reads_as_a_gap_and_is_not_asked_again() {
+    let back = at(10, 2, BACK_AT.0, BACK_AT.1);
+    let Dropped {
+        hub,
+        fake,
+        held_through,
+        asked_before,
+        _feeds: _recording,
+        ..
+    } = dropped_at_the_cash_open(|fake, _| *fake.refuse_before.lock() = Some(back)).await;
+    let (cash_open, now) = (at(10, 2, CASH_OPEN.0, CASH_OPEN.1), at(10, 2, NOW.0, NOW.1));
+    let refused = (vec![Span::new(held_through + 1, back)], false);
+    assert_eq!(
+        flow_read(&hub, cash_open, now).await,
+        refused,
+        "the hole stays a gap, so the chart can say so"
+    );
+    let asked = fake.asked().len();
+    assert!(
+        asked > asked_before,
+        "the hole was asked for before it was called a gap"
+    );
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(flow_read(&hub, cash_open, now).await, refused);
+    }
+    assert_eq!(
+        fake.asked().len(),
+        asked,
+        "a refused hole is not asked again at once"
+    );
+}
+
+fn save_minutes_of(saved: &SavedTrades, span: Span) {
+    let minutes = tessera_core::profile_minute::ProfileMinute::of_trades(&truth(span));
+    saved
+        .store()
+        .write_minutes(contract().key(), date(10, 2), &minutes, span)
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn minutes_saved_over_a_reconnect_hole_give_way_to_the_prints_replayed_for_it() {
+    let hole = Span::new(
+        at(10, 2, DROPPED_AFTER.0, DROPPED_AFTER.1 + 1),
+        at(10, 2, BACK_AT.0, BACK_AT.1),
+    );
+    let Dropped {
+        hub,
+        fake,
+        _feeds: _recording,
+        ..
+    } = dropped_at_the_cash_open(|_, saved| save_minutes_of(saved, hole)).await;
+    settled(&hub, &fake).await;
+    let now = Timestamp(at(10, 2, NOW.0, NOW.1));
+
+    let minute = NANOS_PER_MINUTE;
+    let opens: Vec<Timestamp> = (hole.start..hole.end)
+        .step_by(minute as usize)
+        .map(Timestamp)
+        .collect();
+    let (hub_ref, opens_ref) = (&hub, &opens);
+    let read = settle_async(
+        "the hole's bar flows",
+        || async move {
+            hub_ref
+                .bar_flows(&nq(), Timeframe::M1, opens_ref, true, u64::MAX, now)
+                .await
+        },
+        |r| r.as_ref().is_ok_and(|r| !r.filling),
+    )
+    .await
+    .unwrap();
+    assert_eq!(read.bars.len(), 16, "9:32 to 9:47");
+    for (open, bar) in opens.iter().zip(&read.bars) {
+        let bar = bar.as_ref().expect("the bar's flow is known");
+        let (volume, delta) = volume_of(Span::new(open.0, open.0 + minute)).unwrap();
+        assert_eq!(
+            (bar.sides.volume, bar.sides.delta),
+            (volume.to_f64(), delta.to_f64()),
+            "the bar at {open:?} carries its prints"
+        );
+        assert!(
+            bar.sides.delta_high.is_finite() && bar.sides.delta_low.is_finite(),
+            "the bar at {open:?} is built from its prints, so its CVD candle has a body and wicks"
+        );
+    }
+
+    let mut minutes_read = 0;
+    hub.each_flow(
+        &nq(),
+        Timestamp(hole.start),
+        Timestamp(hole.end),
+        now,
+        |p| {
+            minutes_read += usize::from(matches!(p, FlowPiece::Minute(_)));
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        minutes_read,
+        opens.len(),
+        "volume profiles still read the saved minutes"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_pull_that_meets_a_dropped_connection_waits_for_it_and_fills_every_gap() {
     let dir = tempfile::tempdir().unwrap();
@@ -957,7 +1332,7 @@ async fn the_live_tape_never_waits_for_the_disk() {
     for second in 0..40 {
         for k in 0..25 {
             let t = first + second * NANOS_PER_SEC + k * 1_000_000;
-            fake.live.send(print(t, AggressorSource::Exchange)).unwrap();
+            fake.send(print(t, AggressorSource::Exchange));
             pushed += 1;
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1027,14 +1402,12 @@ async fn on_a_fresh_install_the_first_chart_scores_big_trades_against_five_pulle
     settled(&hub, &fake).await;
 
     let big = now + NANOS_PER_SEC;
-    fake.live
-        .send(Trade {
-            size: Qty::from(60),
-            aggressor: Aggressor::Buy,
-            aggressor_source: AggressorSource::Exchange,
-            ..print(big, AggressorSource::Exchange)
-        })
-        .unwrap();
+    fake.send(Trade {
+        size: Qty::from(60),
+        aggressor: Aggressor::Buy,
+        aggressor_source: AggressorSource::Exchange,
+        ..print(big, AggressorSource::Exchange)
+    });
     tokio::time::sleep(Duration::from_secs(1)).await;
     let later = now + 2 * NANOS_PER_SEC;
     let pulling = ask(later).await;
@@ -1138,14 +1511,12 @@ async fn auto_cuts_never_take_todays_prints_while_the_trailing_sessions_are_miss
     );
 
     let burst = now + NANOS_PER_SEC;
-    fake.live
-        .send(Trade {
-            size: Qty::from(60),
-            aggressor: Aggressor::Buy,
-            aggressor_source: AggressorSource::Exchange,
-            ..print(burst, AggressorSource::Exchange)
-        })
-        .unwrap();
+    fake.send(Trade {
+        size: Qty::from(60),
+        aggressor: Aggressor::Buy,
+        aggressor_source: AggressorSource::Exchange,
+        ..print(burst, AggressorSource::Exchange)
+    });
     tokio::time::sleep(Duration::from_secs(1)).await;
     let out = big_trades(&tool, now - 30 * NANOS_PER_MINUTE, now + 2 * NANOS_PER_SEC).await;
     assert_eq!(

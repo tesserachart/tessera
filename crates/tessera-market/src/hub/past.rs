@@ -6,6 +6,7 @@ use tessera_core::market::{AggressorSource, DataSource, Trade};
 use tessera_core::{InstrumentId, Timestamp};
 
 use super::tape::{Cut, Print};
+use tessera_store::ticks::Span;
 
 const CHUNK: usize = 4096;
 pub const PAST_MAX: usize = 2_500_000;
@@ -344,6 +345,19 @@ impl Past {
             from: from.max(lost).map(Timestamp),
             loading,
         }
+    }
+
+    pub(crate) fn owed_hole(&self, cut: &Cut) -> Option<Span> {
+        let (generation, _) = cut.recording?;
+        if self.filling != Some(generation) || self.joins == Some(generation) {
+            return None;
+        }
+        let from = self.kept.as_ref()?.to;
+        let to = match &self.fill {
+            Some((g, fill)) if *g == generation => fill.from,
+            _ => cut.first.unwrap_or(i64::MAX),
+        };
+        Some(Span::new(from, to)).filter(|s| !s.is_empty())
     }
 
     pub(crate) fn slices(&self, cut: &Cut) -> Vec<Slice> {

@@ -141,6 +141,12 @@ impl Flow {
         t.is_recording().then(|| self.past.lock().known(&t.cut()))
     }
 
+    fn owed_hole(&self) -> Option<Span> {
+        let t = self.tape.lock();
+        let cut = t.cut();
+        self.past.lock().owed_hole(&cut)
+    }
+
     fn pulling(&self) -> bool {
         self.pulls_waiting.load(Ordering::Relaxed) > 0 || self.reach.lock().is_pulling()
     }
@@ -2578,10 +2584,13 @@ impl MarketHub {
                     closed.extend(b.push(t));
                 })
                 .await;
-                let partial = read.as_ref().map_or(true, |r| !r.gaps.is_empty());
-                (b, read.map_or(0, |r| r.seq), closed, partial)
+                let unsettled = read
+                    .as_ref()
+                    .map_or(true, |r| !r.gaps.is_empty())
+                    .then_some(key);
+                (b, read.map_or(0, |r| r.seq), closed, unsettled)
             };
-            let (b, mut seen, _, mut partial) = rebuild(None).await;
+            let (b, mut seen, _, mut unsettled) = rebuild(None).await;
             *forming.builder.lock() = b;
             forming.seq.store(seen, Ordering::Relaxed);
             latest.lock().insert(
@@ -2625,7 +2634,7 @@ impl MarketHub {
                         }
                         Err(broadcast::error::RecvError::Closed) => break,
                     },
-                    Ok(()) = filled.changed() => again = partial,
+                    Ok(()) = filled.changed() => again = unsettled.is_some(),
                     () = tokio::time::sleep_until(next), if dirty => {
                         let update = {
                             let mut b = forming.builder.lock();
@@ -2646,11 +2655,15 @@ impl MarketHub {
                     }
                 }
                 if again {
-                    let from = forming.builder.lock().current_t();
-                    let (b, s, closed, p) = rebuild(from).await;
+                    let forming_at = forming.builder.lock().current_t();
+                    let from = match (unsettled, forming_at) {
+                        (Some(u), Some(f)) => Some(u.min(f)),
+                        (u, f) => u.or(f),
+                    };
+                    let (b, s, closed, u) = rebuild(from).await;
                     *forming.builder.lock() = b;
                     seen = s;
-                    partial = p;
+                    unsettled = u;
                     forming.seq.store(seen, Ordering::Relaxed);
                     for c in &closed {
                         publish(&forming.update(c, true));

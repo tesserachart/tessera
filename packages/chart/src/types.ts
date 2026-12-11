@@ -201,6 +201,8 @@ export interface GapHover {
   y: number;
   from: number;
   to: number;
+  timeframeMs: number;
+  partial: boolean;
 }
 
 export interface ChartEventMap {

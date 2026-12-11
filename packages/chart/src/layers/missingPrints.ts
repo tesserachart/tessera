@@ -12,9 +12,10 @@ export interface BarsInView {
 export interface BarRun {
   readonly from: number;
   readonly to: number;
+  readonly whole: boolean;
 }
 
-const MISSING_PRINTS_MARK = { height: 2, alpha: 0.5, minWidth: 2 } as const;
+const MISSING_PRINTS_MARK = { height: 2, alpha: 0.5, partAlpha: 0.22, minWidth: 2 } as const;
 
 function joinTimeSpans(gaps: readonly TimeSpan[]): TimeSpan[] {
   const joined: TimeSpan[] = [];
@@ -38,9 +39,10 @@ export function barsMissingPrints(bars: BarsInView, gaps: readonly TimeSpan[]): 
     while (g < spans.length && spans[g]!.to <= start) g++;
     if (g === spans.length) break;
     if (spans[g]!.from >= end) continue;
+    const whole = spans[g]!.from <= start && spans[g]!.to >= end;
     const run = runs.at(-1);
-    if (run?.to === i - 1) runs[runs.length - 1] = { from: run.from, to: i };
-    else runs.push({ from: i, to: i });
+    if (run?.to === i - 1 && run.whole === whole) runs[runs.length - 1] = { ...run, to: i };
+    else runs.push({ from: i, to: i, whole });
   }
   return runs;
 }
@@ -87,9 +89,9 @@ export function drawMissingPrints(
   const { timeAxis } = layout;
   const half = time.barSpacing / 2;
   ctx.save();
-  ctx.globalAlpha = MISSING_PRINTS_MARK.alpha;
   ctx.fillStyle = theme.mutedText;
   for (const r of runs) {
+    ctx.globalAlpha = r.whole ? MISSING_PRINTS_MARK.alpha : MISSING_PRINTS_MARK.partAlpha;
     const left = Math.max(timeAxis.x, time.xOfIndex(r.from) - half);
     const right = Math.min(timeAxis.x + timeAxis.w, time.xOfIndex(r.to) + half);
     if (right <= left) continue;

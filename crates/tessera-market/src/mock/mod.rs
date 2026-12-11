@@ -30,7 +30,7 @@ use tessera_core::profile_minute::{ProfileMinute, minute_after, minute_of};
 use tessera_core::session::SessionCalendar;
 use tessera_core::time::{NANOS_PER_HOUR, NANOS_PER_MICRO, NANOS_PER_MINUTE, NANOS_PER_SEC};
 use tessera_core::{InstrumentId, Price, Qty, SharedClock, Timeframe, Timestamp};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tokio_stream::wrappers::BroadcastStream;
 
 use crate::aggregate::{TradeBarBuilder, aggregate};
@@ -495,7 +495,7 @@ struct Inner {
     events: broadcast::Sender<MarketEvent>,
     live: Mutex<LiveState>,
     last_event: AtomicI64,
-    outage: AtomicBool,
+    outage: watch::Sender<bool>,
     logging_in: AtomicBool,
     prints_served: AtomicUsize,
 }
@@ -691,7 +691,7 @@ impl MockMarket {
                 order,
                 events,
                 last_event: AtomicI64::new(now.0),
-                outage: AtomicBool::new(false),
+                outage: watch::Sender::new(false),
                 logging_in: AtomicBool::new(false),
                 prints_served: AtomicUsize::new(0),
             }),
@@ -841,11 +841,18 @@ impl MockMarket {
     }
 
     pub fn set_outage(&self, down: bool) {
-        self.inner.outage.store(down, Ordering::Relaxed);
+        self.inner.outage.send_replace(down);
     }
 
     fn in_outage(&self) -> bool {
-        self.inner.outage.load(Ordering::Relaxed)
+        *self.inner.outage.borrow()
+    }
+
+    fn until_outage(&self) -> impl Future<Output = ()> + Send + 'static {
+        let mut outage = self.inner.outage.subscribe();
+        async move {
+            let _ = outage.wait_for(|down| *down).await;
+        }
     }
 
     pub fn set_logging_in(&self, logging_in: bool) {
@@ -1271,6 +1278,7 @@ fn resolve_profile(catalog: &Catalog, key: &str) -> Option<InstrumentId> {
 pub const MOCK_PROVIDER_ID: &str = "mock";
 
 const LOGGING_IN: &str = "connecting to the mock market";
+const OUTAGE: &str = "Connection lost (simulated outage). Reconnecting.";
 
 fn mock_source() -> DataSource {
     DataSource {
@@ -1331,10 +1339,7 @@ impl MarketDataProvider for MockMarket {
         let (status, message) = if self.logging_in() {
             (HealthStatus::Unknown, LOGGING_IN.to_owned())
         } else if self.in_outage() {
-            (
-                HealthStatus::Degraded,
-                "Connection lost (simulated outage). Reconnecting.".to_owned(),
-            )
+            (HealthStatus::Degraded, OUTAGE.to_owned())
         } else {
             (
                 HealthStatus::Ok,
@@ -1538,6 +1543,9 @@ impl MarketDataProvider for MockMarket {
         for i in instruments {
             self.series(i)?;
         }
+        if self.in_outage() {
+            return Err(MarketError::Unavailable(OUTAGE.into()));
+        }
         let set: HashSet<InstrumentId> = instruments.iter().cloned().collect();
         Ok(self
             .broadcast_stream()
@@ -1548,6 +1556,7 @@ impl MarketDataProvider for MockMarket {
                 };
                 async move { out }
             })
+            .take_until(self.until_outage())
             .boxed())
     }
 

@@ -91,6 +91,7 @@ export function footprintRowTicks(root: string | null | undefined): number {
 const STATS_ROWS = ['Vol', 'Δ', 'Δ %', 'Δ high', 'Δ low', 'CVD'] as const;
 const STATS_ROW_PX = 14;
 const STATS_MIN_SPACING = 40;
+const STATS_H = STATS_ROWS.length * STATS_ROW_PX + 4;
 
 export const FOOTPRINT_LOD = { cells: 14, volumeBars: 96, hysteresis: 4 } as const;
 export const FOOTPRINT_MAX_SPACING = 480;
@@ -473,14 +474,22 @@ export class FootprintLayer implements Layer, FlowReadout, AskSource {
     if (this.state.stopped) ctx.globalAlpha = STOPPED_ALPHA;
     if (this.lod === 0) this.drawPocDashes(rc);
     else this.drawCells(rc);
-    if (this.options.stats && rc.time.barSpacing >= STATS_MIN_SPACING) this.drawStats(rc);
+    if (this.statsShown(rc.time.barSpacing)) this.drawStats(rc);
     ctx.restore();
+  }
+
+  bottomLabels(barSpacing: number): number {
+    return this.statsShown(barSpacing) ? STATS_H : 0;
+  }
+
+  private statsShown(barSpacing: number): boolean {
+    return this.options.stats && barSpacing >= STATS_MIN_SPACING;
   }
 
   private drawStats(rc: RenderContext): void {
     const { ctx, time, pane, theme } = rc;
     const h = STATS_ROW_PX;
-    const top = pane.y + pane.h - STATS_ROWS.length * h - 2;
+    const top = pane.y + pane.h - STATS_H + 2;
     ctx.fillStyle = theme.background;
     ctx.globalAlpha *= 0.92;
     ctx.fillRect(pane.x, top - 2, pane.w, pane.y + pane.h - top + 2);

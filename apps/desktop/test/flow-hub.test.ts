@@ -32,6 +32,7 @@ import { addPrints, OPEN_SPAN_REFRESH_MS, profileData, sessionLabel, withoutRth 
 import { fakeRuntime, type FakeRuntime } from './support/fakeRuntime.ts';
 import { readsAgain } from './support/readsAgain.ts';
 import { ns } from './support/time.ts';
+import { providerHealth } from './support/providers.ts';
 import { putRuntimeSettings } from '../src/state/runtimeSettings.ts';
 import { AUTO_NEEDS_HISTORY, AUTO_SIZING, OLDER_HISTORY_REFUSED } from '../src/shell/deskWords.ts';
 
@@ -2215,6 +2216,71 @@ describe('where the order flow has no prints', () => {
     expect(footprints.feed.gaps).toEqual([]);
     await readsAgain(1);
     await vi.waitFor(() => expect(footprints.feed.gaps).toEqual([{ from: T0 - 120_000, to: T0 - 60_000 }]));
+    footprints.release();
+    release();
+  });
+
+  it('reads its newest footprints again once the connection is back, marking the hole the runtime could not fill', async () => {
+    const hole = { from: ns(T0 - 240_000), to: ns(T0 - 60_000) };
+    const before = [fpBar(T0 - 300_000, [[5800, 1, 2]])];
+    const after = [...before, fpBar(T0 - 60_000, [[5800, 2, 1]]), fpBar(T0, [[5800, 1, 1]])];
+    const answers = {
+      down: footprintOutput(before, { lastBarOpen: true, truncated: false }),
+      replaying: footprintOutput(after, { lastBarOpen: true, truncated: false, gaps: [hole], filling: true }),
+      refused: footprintOutput(after, { lastBarOpen: true, truncated: false, gaps: [hole] }),
+    };
+    let now: keyof typeof answers = 'down';
+    const rt = fakeRuntime({ answers: { 'market.get_footprint': () => answers[now] } });
+    const hub = new FlowHub({ now: () => T0 });
+    const { flow, release } = hub.acquire('ES', 0.25, 2);
+    const footprints = flow.useFootprints('1m');
+    await vi.waitFor(() => expect(footprints.feed.store.length).toBe(1));
+    const health = await vi.waitFor(() => rt.sub('health'));
+    const asked = rt.toolCalls('market.get_footprint').length;
+    health.event({ providers: [providerHealth({ status: 'degraded' })], pricesDown: ['rithmic-apex'] });
+    await quiet();
+    expect(rt.toolCalls('market.get_footprint'), 'nothing is read while the connection is down').toHaveLength(asked);
+
+    now = 'replaying';
+    health.event({ providers: [providerHealth()], pricesDown: [] });
+    await vi.waitFor(() => expect(footprints.feed.store.length).toBe(3));
+    expect(footprints.feed.gaps, 'no mark while the runtime replays the hole').toEqual([]);
+    now = 'refused';
+    await readsAgain(1);
+    await vi.waitFor(() => expect(footprints.feed.gaps).toEqual([{ from: T0 - 240_000, to: T0 - 60_000 }]));
+    footprints.release();
+    release();
+  });
+
+  it('reads its newest footprints again when the runtime closes a bar behind the newest, filling the hole it marked', async () => {
+    const hole = { from: ns(T0 - 240_000), to: ns(T0 - 60_000) };
+    const marked = [fpBar(T0 - 300_000, [[5800, 1, 2]]), fpBar(T0, [[5800, 1, 1]])];
+    const filled = [
+      fpBar(T0 - 300_000, [[5800, 1, 2]]),
+      ...[4, 3, 2].map((m) => fpBar(T0 - m * 60_000, [[5800, 1, 1]])),
+      fpBar(T0 - 60_000, [[5800, 2, 1]]),
+      fpBar(T0, [[5800, 1, 1]]),
+    ];
+    const answers = [
+      footprintOutput(marked, { lastBarOpen: true, truncated: false, gaps: [hole] }),
+      footprintOutput(filled, { lastBarOpen: true, truncated: false }),
+    ];
+    const rt = fakeRuntime({ answers: { 'market.get_footprint': () => answers.shift() ?? answers.at(-1)! } });
+    const hub = new FlowHub({ now: () => T0 });
+    const { flow, release } = hub.acquire('ES', 0.25, 2);
+    const footprints = flow.useFootprints('1m');
+    await vi.waitFor(() => expect(footprints.feed.gaps).toEqual([{ from: T0 - 240_000, to: T0 - 60_000 }]));
+    const sub = await vi.waitFor(() => rt.sub('market.footprint'));
+
+    sub.event(footprintUpdate(fpBar(T0, [[5800, 1, 2]]), { tf: '1m' }));
+    sub.event(footprintUpdate(fpBar(T0 - 60_000, [[5800, 2, 1]]), { tf: '1m', closed: true }));
+    await vi.waitFor(() => expect(rt.toolCalls('market.get_footprint')).toHaveLength(2));
+    await vi.waitFor(() => expect(footprints.feed.store.length).toBe(6));
+    expect(footprints.feed.gaps, 'the settled answer has no hole left').toEqual([]);
+
+    sub.event(footprintUpdate(fpBar(T0, [[5800, 2, 2]]), { tf: '1m' }));
+    await quiet();
+    expect(rt.toolCalls('market.get_footprint'), 'the forming bar reads nothing').toHaveLength(2);
     footprints.release();
     release();
   });

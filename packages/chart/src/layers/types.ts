@@ -132,6 +132,7 @@ export interface Layer {
   autoscaleRange?(from: number, to: number): [number, number] | null;
   readonly autoscaleMargins?: { top: number; bottom: number };
   autoscaleReserve?(barSpacing: number, paneH: number): number;
+  bottomLabels?(barSpacing: number, paneH: number): number;
   readonly paneHeight?: number | undefined;
   readonly paneOrder?: number | undefined;
   axisMarks?(): readonly number[];

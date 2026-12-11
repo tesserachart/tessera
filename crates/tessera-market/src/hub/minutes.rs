@@ -130,10 +130,29 @@ impl Fill {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Detail {
+    Minutes,
+    HeldTicks,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Source {
     Minutes,
     Prints,
     Held,
+}
+
+fn whole_minutes_of(spans: &[Span]) -> Vec<Span> {
+    spans
+        .iter()
+        .map(|s| {
+            Span::new(
+                minute_after(Timestamp(s.start)).0,
+                minute_of(Timestamp(s.end)).0,
+            )
+        })
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 fn plan(
@@ -143,6 +162,7 @@ fn plan(
     covered: &[Span],
     calendar: tessera_core::session::SessionCalendar,
     ticks_only: &[Span],
+    ticks_held: &[Span],
 ) -> Vec<(Span, Source)> {
     let lo = minute_after(from).min(to);
     let hi = minute_of(to.min(now)).max(lo);
@@ -151,16 +171,20 @@ fn plan(
         (Span::new(hi.0, to.0), Source::Prints),
     ];
     let middle = Span::new(lo.0, hi.0);
-    out.extend(
-        within(covered, middle)
-            .into_iter()
-            .map(|s| (s, Source::Minutes)),
-    );
-    for hole in holes(covered, middle) {
-        for part in session_parts(calendar, hole) {
-            let ticks = within(ticks_only, part);
-            out.extend(ticks.iter().map(|s| (*s, Source::Prints)));
-            out.extend(holes(&ticks, part).into_iter().map(|s| (s, Source::Held)));
+    let held = whole_minutes_of(&within(ticks_held, middle));
+    out.extend(held.iter().map(|s| (*s, Source::Prints)));
+    for rest in holes(&held, middle) {
+        out.extend(
+            within(covered, rest)
+                .into_iter()
+                .map(|s| (s, Source::Minutes)),
+        );
+        for hole in holes(covered, rest) {
+            for part in session_parts(calendar, hole) {
+                let ticks = within(ticks_only, part);
+                out.extend(ticks.iter().map(|s| (*s, Source::Prints)));
+                out.extend(holes(&ticks, part).into_iter().map(|s| (s, Source::Held)));
+            }
         }
     }
     out.retain(|(s, _)| !s.is_empty());
@@ -172,10 +196,10 @@ impl MarketHub {
     pub(crate) async fn read_flow(
         &self,
         id: &InstrumentId,
-        from: Timestamp,
-        to: Timestamp,
+        (from, to): (Timestamp, Timestamp),
         now: Timestamp,
         pulls: Pulls,
+        detail: Detail,
         mut f: impl FnMut(FlowPiece<'_>),
     ) -> Result<Read, MarketError> {
         let Some(disk) = self.minute_disk(id).await else {
@@ -184,20 +208,34 @@ impl MarketHub {
                 .await;
         };
         let fill = self.minute_fill_of(&disk);
-        let covered = {
+        let (covered, ticks_held) = {
             let (d, span) = (disk.clone(), Span::new(from.0, to.0));
             tokio::task::spawn_blocking(move || {
-                d.saved
-                    .store()
-                    .minutes_covered(d.contract.key(), span.start, span.end)
+                let store = d.saved.store();
+                let key = d.contract.key();
+                let minutes = store.minutes_covered(key, span.start, span.end)?;
+                let ticks = match detail {
+                    Detail::Minutes => Vec::new(),
+                    Detail::HeldTicks => store.covered(key, span.start, span.end)?,
+                };
+                Ok::<_, tessera_store::StoreError>((minutes, ticks))
             })
             .await
             .ok()
             .and_then(Result::ok)
             .unwrap_or_default()
         };
-        let ticks_only = fill.lock().ticks_only();
-        let pieces = plan(from, to, now, &covered, disk.calendar, &ticks_only);
+        let owed = self.recorded(id).and_then(|f| f.owed_hole());
+        let ticks_only = sorted_union(fill.lock().ticks_only().into_iter().chain(owed));
+        let pieces = plan(
+            from,
+            to,
+            now,
+            &covered,
+            disk.calendar,
+            &ticks_only,
+            &ticks_held,
+        );
         let mut read = Read::default();
         let mut pending = Vec::new();
         for (span, source) in pieces {
@@ -265,7 +303,8 @@ impl MarketHub {
         now: Timestamp,
         f: impl FnMut(FlowPiece<'_>),
     ) -> Result<Read, MarketError> {
-        self.read_flow(id, from, to, now, Pulls::ALWAYS, f).await
+        self.read_flow(id, (from, to), now, Pulls::ALWAYS, Detail::Minutes, f)
+            .await
     }
 
     async fn minute_disk(&self, id: &InstrumentId) -> Option<Disk> {
@@ -370,7 +409,7 @@ mod tests {
         let to = at("2026-10-07T10:30:00-04:00");
         let now = at("2026-10-07T10:20:40-04:00");
         let covered = [Span::new(from.0 - 10 * M, from.0 + 10 * M)];
-        let p = plan(from, to, now, &covered, CAL, &[]);
+        let p = plan(from, to, now, &covered, CAL, &[], &[]);
         let lo = from.0 + 30 * 1_000_000_000;
         let hi = at("2026-10-07T10:20:00-04:00").0;
         assert_eq!(
@@ -384,16 +423,42 @@ mod tests {
             "the forming minute and everything after it are prints"
         );
         let after = [Span::new(hi - 5 * M, i64::MAX)];
-        let p = plan(from, to, now, &covered, CAL, &after);
+        let p = plan(from, to, now, &covered, CAL, &after, &[]);
         assert_eq!(p[2], (Span::new(from.0 + 10 * M, hi - 5 * M), Source::Held));
         assert_eq!(p[3], (Span::new(hi - 5 * M, hi), Source::Prints));
+    }
+
+    #[test]
+    fn whole_minutes_of_held_ticks_are_read_from_the_ticks_over_saved_minutes() {
+        let from = at("2026-10-07T10:00:30-04:00");
+        let to = at("2026-10-07T10:30:00-04:00");
+        let now = at("2026-10-07T10:20:40-04:00");
+        let covered = [Span::new(from.0 - 10 * M, from.0 + 10 * M)];
+        let held = [Span::new(
+            at("2026-10-07T10:03:30-04:00").0,
+            at("2026-10-07T10:08:00-04:00").0,
+        )];
+        let p = plan(from, to, now, &covered, CAL, &[], &held);
+        let minute = |m: u32| at(&format!("2026-10-07T10:{m:02}:00-04:00")).0;
+        assert_eq!(
+            p,
+            vec![
+                (Span::new(from.0, minute(1)), Source::Prints),
+                (Span::new(minute(1), minute(4)), Source::Minutes),
+                (Span::new(minute(4), minute(8)), Source::Prints),
+                (Span::new(minute(8), from.0 + 10 * M), Source::Minutes),
+                (Span::new(from.0 + 10 * M, minute(20)), Source::Held),
+                (Span::new(minute(20), to.0), Source::Prints),
+            ],
+            "a minute the ticks hold only in part stays with the saved minute"
+        );
     }
 
     #[test]
     fn closed_hours_are_never_asked() {
         let from = at("2026-10-07T16:00:00-04:00");
         let to = at("2026-10-07T19:00:00-04:00");
-        let p = plan(from, to, to, &[], CAL, &[]);
+        let p = plan(from, to, to, &[], CAL, &[], &[]);
         assert_eq!(
             p,
             vec![

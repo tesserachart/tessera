@@ -17,6 +17,7 @@ use tessera_market::mock::model::DriverId;
 use tessera_market::mock::{MarketEvent, Scenario};
 use tessera_market::{
     BarsRequest, MarketDataProvider, MarketError, MarketRouter, MockConfig, MockMarket,
+    TradesRequest,
 };
 
 fn now() -> Timestamp {
@@ -471,6 +472,64 @@ async fn an_outage_stops_the_prices_and_says_it_is_reconnecting_until_it_ends() 
 }
 
 #[tokio::test]
+async fn an_outage_ends_the_trade_stream_and_its_minutes_replay_once_it_is_over() {
+    let (m, clock) = market_at(now(), 3);
+    let nq = id("NQZ6.CME");
+    let run = |quarters: usize| {
+        for _ in 0..quarters {
+            clock.advance(NANOS_PER_SEC / 4);
+            m.advance(clock.now());
+        }
+    };
+    let mut trades = m.subscribe_trades(std::slice::from_ref(&nq)).unwrap();
+    run(8);
+    assert!(trades.next().await.is_some(), "prints come in");
+
+    m.set_outage(true);
+    let dropped_at = clock.now();
+    let ended = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        trades.by_ref().collect::<Vec<_>>(),
+    )
+    .await;
+    assert!(
+        ended.is_ok(),
+        "the trade stream ends when the outage starts"
+    );
+    assert!(matches!(
+        m.subscribe_trades(std::slice::from_ref(&nq)),
+        Err(MarketError::Unavailable(_))
+    ));
+
+    clock.advance(4 * NANOS_PER_MINUTE);
+    m.advance(clock.now());
+    m.set_outage(false);
+    let back_at = clock.now();
+    run(8);
+    let mut again = m.subscribe_trades(std::slice::from_ref(&nq)).unwrap();
+    run(8);
+    assert!(again.next().await.is_some(), "prints come in again");
+
+    let hole = m
+        .replay_trades(TradesRequest {
+            instrument: nq,
+            from: Some(dropped_at),
+            to: Some(back_at),
+            limit: None,
+        })
+        .await
+        .unwrap();
+    let minutes: std::collections::BTreeSet<i64> =
+        hole.iter().map(|t| t.ts.0 / NANOS_PER_MINUTE).collect();
+    let first = dropped_at.0 / NANOS_PER_MINUTE + 1;
+    let last = back_at.0 / NANOS_PER_MINUTE - 1;
+    assert!(
+        (first..=last).all(|minute| minutes.contains(&minute)),
+        "every whole minute of the outage replays: {minutes:?}"
+    );
+}
+
+#[tokio::test]
 async fn late_start_catches_up_whole_minutes() {
     let (m, clock) = market_at(now(), 4);
     let before = bars(&m, "NQZ6.CME", Timeframe::M1).await.len();
@@ -788,7 +847,6 @@ async fn generated_tapes_add_up_to_history() {
 
 #[tokio::test]
 async fn trade_history_reads_the_tapes_newest_first() {
-    use tessera_market::TradesRequest;
     let (m, clock) = market_at(now(), 61);
     let nq = id("NQZ6.CME");
     for _ in 0..4 * 40 {

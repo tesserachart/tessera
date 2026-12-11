@@ -720,7 +720,8 @@ describe('missing prints', () => {
     vah: style('#6f7c82', { line: 'dot' as const }),
     val: style('#6f7c82', { line: 'dot' as const }),
   };
-  type Engine = { layout(): { timeAxis: { x: number; y: number; w: number; h: number } } };
+  type Rect = { x: number; y: number; w: number; h: number };
+  type Engine = { layout(): { timeAxis: Rect; panes: { id: string; rect: Rect }[] } };
 
   function drawn(layers: (FootprintLayer | BigTradesLayer | VolumeProfileLayer | DeltaLayer)[], bars: Bar[]) {
     const chart = chartWith(bars);
@@ -830,9 +831,11 @@ describe('missing prints', () => {
     const { bars } = market(40);
     const store = { time: Float64Array.from(bars, (b) => b.t), length: bars.length };
     const view = { from: 20, to: 39, store, timeframeMs: MIN };
-    expect(barsMissingPrints(view, [{ from: bars[30]!.t + 1, to: bars[30]!.t + 2 }])).toEqual([{ from: 30, to: 30 }]);
+    expect(barsMissingPrints(view, [{ from: bars[30]!.t + 1, to: bars[30]!.t + 2 }])).toEqual([
+      { from: 30, to: 30, whole: false },
+    ]);
     expect(barsMissingPrints(view, [{ from: bars[30]!.t + MIN, to: bars[31]!.t + MIN }])).toEqual([
-      { from: 31, to: 31 },
+      { from: 31, to: 31, whole: true },
     ]);
     expect(barsMissingPrints(view, [{ from: bars[39]!.t + MIN, to: bars[39]!.t + 2 * MIN }])).toEqual([]);
     expect(
@@ -842,9 +845,69 @@ describe('missing prints', () => {
         { from: bars[10]!.t, to: bars[21]!.t },
       ]),
     ).toEqual([
-      { from: 20, to: 20 },
-      { from: 24, to: 26 },
+      { from: 20, to: 20, whole: true },
+      { from: 24, to: 26, whole: true },
     ]);
+  });
+
+  it('tell the bars a gap empties from the bars it only cuts into, at their edges', () => {
+    const { bars } = market(40);
+    const store = { time: Float64Array.from(bars, (b) => b.t), length: bars.length };
+    const view = { from: 20, to: 39, store, timeframeMs: MIN };
+    expect(barsMissingPrints(view, [{ from: bars[30]!.t + 10_000, to: bars[33]!.t + 5_000 }])).toEqual([
+      { from: 30, to: 30, whole: false },
+      { from: 31, to: 32, whole: true },
+      { from: 33, to: 33, whole: false },
+    ]);
+  });
+
+  it('name only the bars a gap empties when the pointer is on them, and a cut bar as incomplete', () => {
+    const { bars } = market(40);
+    const fp = new FootprintLayer({ id: 'fp' });
+    const chart = drawn([fp], bars);
+    fp.setGaps([{ from: bars[30]!.t + 10_000, to: bars[33]!.t + 5_000 }]);
+    chart.render(true);
+    const axis = (chart.engine as unknown as Engine).layout().timeAxis;
+    const seen: unknown[] = [];
+    chart.on('gap', (g) => seen.push(g && { from: g.from, to: g.to, partial: g.partial }));
+    const y = axis.y + axis.h / 2;
+    for (const i of [31, 32, 30, 33]) chart.engine.pointerMove(chart.coords().xOfIndex(i), y);
+    expect(seen).toEqual([
+      { from: bars[31]!.t, to: bars[32]!.t + MIN, partial: false },
+      { from: bars[30]!.t, to: bars[30]!.t + MIN, partial: true },
+      { from: bars[33]!.t, to: bars[33]!.t + MIN, partial: true },
+    ]);
+    chart.destroy();
+  });
+
+  it('hold the tip above the figures a study writes along the bottom of the chart', () => {
+    const { bars, footprints } = market(40);
+    const fp = new FootprintLayer({ id: 'fp' });
+    const cvd = new DeltaLayer({ id: 'cvd', style: DELTA_STYLE });
+    const chart = chartWith(bars, { volumePane: 0 });
+    for (const l of [fp, cvd]) chart.addLayer(l);
+    cvd.setValues(cvdOf(bars, footprints));
+    fp.setGaps([{ from: bars[36]!.t, to: bars[38]!.t }]);
+    const tipAt = (asked: number) => {
+      chart.setViewport({ barSpacing: asked });
+      chart.render(true);
+      const barSpacing = chart.coords().xOfIndex(37) - chart.coords().xOfIndex(36);
+      const engine = chart.engine as unknown as Engine;
+      const { timeAxis, panes } = engine.layout();
+      const seen: number[] = [];
+      const off = chart.on('gap', (g) => g && seen.push(g.y));
+      chart.engine.pointerMove(chart.coords().xOfIndex(37), timeAxis.y + timeAxis.h / 2);
+      chart.engine.pointerMove(-1, -1);
+      off();
+      const pane = panes.find((p) => p.id === cvd.pane)!.rect;
+      return { y: seen[0]!, labelsTop: pane.y + pane.h - cvd.bottomLabels(barSpacing, pane.h), axis: timeAxis.y };
+    };
+    const wide = tipAt(90);
+    expect(wide.labelsTop).toBeLessThan(wide.axis);
+    expect(wide.y).toBe(wide.labelsTop);
+    const narrow = tipAt(24);
+    expect(narrow.y).toBe(narrow.axis);
+    chart.destroy();
   });
 
   it('read a CVD’s missing prints from the bars with no value between bars with one', () => {

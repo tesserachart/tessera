@@ -209,6 +209,10 @@ export class DeltaLayer implements Layer, FlowReadout {
     return this.statsShown(barSpacing, paneH) ? STATS_H + 2 : 0;
   }
 
+  bottomLabels(barSpacing: number, paneH: number): number {
+    return this.statsShown(barSpacing, paneH) ? STATS_H : 0;
+  }
+
   private statsShown(barSpacing: number, paneH: number): boolean {
     return this.options.barStats && barSpacing >= BAR_STATS_SPACING && paneH >= STATS_H + 20;
   }

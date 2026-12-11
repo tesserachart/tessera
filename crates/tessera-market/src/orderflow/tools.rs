@@ -31,7 +31,7 @@ use super::print_bars::{FlowBar, PRINT_BAR_SIZE_MAX, PrintBarBuilder, PrintBars}
 use super::profile::{DEFAULT_VALUE_AREA, ProfileBuilder, VolumeProfile, auto_row_ticks};
 use super::tpo::{MAX_TPO_MINUTES, TpoClock, TpoProfile, tpo_clock, tpo_profile};
 use crate::aggregate::{FootprintBuilder, bar_range, regroup};
-use crate::hub::minutes::FlowPiece;
+use crate::hub::minutes::{Detail, FlowPiece};
 use crate::hub::{CHUNK, Gaps, MarketHub, Pulls, PumpKey, Read};
 use crate::io::{
     BigTrade, BigTradeMode, BigTradeOutcome, BigTradeRule, BigTradeThreshold, BigTradeTier,
@@ -111,6 +111,10 @@ async fn each_held_print(
     hub.each_held_print(id, from, to, f)
         .await
         .map_err(market_error)
+}
+
+fn built_from_prints(bar: &FootprintBar) -> bool {
+    bar.delta_high.is_some()
 }
 
 fn whole_minutes(tf: Timeframe) -> bool {
@@ -193,12 +197,19 @@ pub(crate) async fn footprint_bars(
         let mut b = FootprintBuilder::new(ask.tf, ask.calendar, row(ask.base_ticks));
         let mut bars = Vec::new();
         let r = if whole_minutes(ask.tf) {
-            hub.read_flow(ask.id, start, end, ask.now, ask.pulls, |p| {
-                bars.extend(match p {
-                    FlowPiece::Print(t) => b.push(t),
-                    FlowPiece::Minute(m) => b.push_minute(m),
-                });
-            })
+            hub.read_flow(
+                ask.id,
+                (start, end),
+                ask.now,
+                ask.pulls,
+                Detail::HeldTicks,
+                |p| {
+                    bars.extend(match p {
+                        FlowPiece::Print(t) => b.push(t),
+                        FlowPiece::Minute(m) => b.push_minute(m),
+                    });
+                },
+            )
             .await
         } else {
             hub.read_prints(ask.id, start, end, ask.pulls, |t| bars.extend(b.push(t)))
@@ -217,7 +228,8 @@ pub(crate) async fn footprint_bars(
         out.gaps = std::mem::take(&mut out.gaps).merged(r.gaps);
         for bar in bars.into_iter().rev() {
             let bar = Arc::new(bar);
-            if range(bar.t).1.0.saturating_add(CLOSE_GRACE) <= ask.now.0 {
+            if built_from_prints(&bar) && range(bar.t).1.0.saturating_add(CLOSE_GRACE) <= ask.now.0
+            {
                 cache.put(
                     ask.provider,
                     ask.id,
@@ -636,10 +648,17 @@ impl GetVolumeProfile {
         }
         let read = self
             .hub
-            .read_flow(&s.id, from, to, now, pulls, |p| match p {
-                FlowPiece::Print(t) => b.push_trade(t),
-                FlowPiece::Minute(m) => b.push_minute(m),
-            })
+            .read_flow(
+                &s.id,
+                (from, to),
+                now,
+                pulls,
+                Detail::Minutes,
+                |p| match p {
+                    FlowPiece::Print(t) => b.push_trade(t),
+                    FlowPiece::Minute(m) => b.push_minute(m),
+                },
+            )
             .await
             .map_err(market_error)?;
         *source = read.aggressor_source.or(*source);
