@@ -337,7 +337,6 @@ import type { SettingsSetOutput } from "./SettingsSetOutput";
 import type { Setup } from "./Setup";
 import type { ShareAddInput } from "./ShareAddInput";
 import type { ShareAddOutput } from "./ShareAddOutput";
-import type { ShareChartInput } from "./ShareChartInput";
 import type { ShareConversationInput } from "./ShareConversationInput";
 import type { ShareDeleteInput } from "./ShareDeleteInput";
 import type { ShareDeleteOutput } from "./ShareDeleteOutput";
@@ -893,8 +892,6 @@ export interface ToolMap {
   "settings.set": { input: SettingsSetInput; output: SettingsSetOutput };
   /** tessera-runtime (share) */
   "share.add": { input: ShareAddInput; output: ShareAddOutput };
-  /** tessera-runtime (share) */
-  "share.chart": { input: ShareChartInput; output: ShareLink };
   /** tessera-runtime (share) */
   "share.conversation": { input: ShareConversationInput; output: ShareLink };
   /** tessera-runtime (share) */

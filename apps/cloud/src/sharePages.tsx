@@ -4,9 +4,10 @@ import type { z } from 'zod';
 
 import type { Variables } from './app.ts';
 import { Layout, Notice } from './pages.tsx';
-import { SharedChart, SharedConversationPage, SharedSetupPage } from './sharedPages.tsx';
+import { SharedConversationPage, SharedSetupPage } from './sharedPages.tsx';
 import {
   ConversationDocument,
+  type DocumentShare,
   documentOf,
   isSetupKind,
   isShareId,
@@ -53,12 +54,26 @@ function gone(c: Context<ShareEnv>) {
   );
 }
 
-async function pageOf(c: Context<ShareEnv>, share: Share) {
+function retired(c: Context<ShareEnv>) {
+  const siteUrl = c.var.services.site.url;
+  return c.html(
+    html`<!doctype html>${(
+        <Layout title="Chart no longer available" siteUrl={siteUrl}>
+          <Notice
+            title="This chart is no longer available"
+            text="Charts can’t be shared from Tessera anymore."
+            action={{ href: siteUrl, label: 'About Tessera' }}
+          />
+        </Layout>
+      )}`,
+    410,
+    UNLISTED_HEADERS,
+  );
+}
+
+async function pageOf(c: Context<ShareEnv>, share: DocumentShare) {
   const pageUrl = shareUrl(new URL(c.req.url).origin, share.id);
   const siteUrl = c.var.services.site.url;
-  if (share.kind === 'chart') {
-    return <SharedChart share={share} pageUrl={pageUrl} imageUrl={`${pageUrl}/image`} siteUrl={siteUrl} />;
-  }
   if (share.kind === 'conversation') {
     const document = await storedDocument(c, share, ConversationDocument);
     if (document === null) return null;
@@ -76,16 +91,10 @@ export function sharePages() {
 
   app.get('/s/:id', async (c) => {
     const share = await liveShare(c);
+    if (share?.kind === 'chart') return retired(c);
     const page = share === null ? null : await pageOf(c, share);
     if (page === null) return gone(c);
     return c.html(html`<!doctype html>${page}`, 200, UNLISTED_HEADERS);
-  });
-
-  app.get('/s/:id/image', async (c) => {
-    const share = await liveShare(c);
-    const image = share?.kind === 'chart' ? await c.var.services.shares?.get(share.id) : null;
-    if (image === null || image === undefined) return c.body(null, 404, UNLISTED_HEADERS);
-    return c.body(image.body, 200, { ...UNLISTED_HEADERS, 'content-type': image.type });
   });
 
   app.get('/s/:id/setup', async (c) => {

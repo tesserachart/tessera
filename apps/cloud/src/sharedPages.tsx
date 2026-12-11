@@ -5,7 +5,6 @@ import { GLYPHS, type IconName } from '@tessera/ui/glyphs';
 import { Markdown } from './markdown.tsx';
 import { CSS } from './pages.tsx';
 import type {
-  ChartShare,
   ConversationShare,
   SetupDocument,
   SetupKind,
@@ -24,12 +23,6 @@ const SHARE_CSS = `
 .gl{display:block;flex:none;width:16px;height:16px}
 .gl .cut{display:none}
 @media (max-resolution:1dppx){.gl .vec{display:none}.gl .cut{display:inline}}
-main.chart{max-width:none;padding:clamp(8px,2vh,24px) clamp(20px,4vw,48px) 64px;display:grid;justify-items:center}
-.frame{width:min(100%,var(--w),max(36rem,calc((100svh - 248px) * var(--ratio))));display:grid;gap:16px}
-.frame h1{font-size:clamp(2rem,1.6rem + 1.6vw,3rem);margin:0;overflow-wrap:anywhere}
-.frame img{display:block;width:100%;height:auto;border:1px solid var(--line);background:var(--ink)}
-.when{color:var(--t2);font-size:14px}
-.frame .when{justify-self:end;text-align:right}
 main.read{max-width:44rem;padding:clamp(16px,5vh,56px) 20px 96px}
 .read h1{font-size:clamp(2.25rem,1.7rem + 2.2vw,3.25rem);line-height:1.04;margin-bottom:14px;overflow-wrap:anywhere}
 .read .about{color:var(--t2);font-size:17px;overflow-wrap:anywhere}
@@ -116,11 +109,10 @@ interface Page {
   description: string;
   pageUrl: string;
   siteUrl: string;
-  image?: { url: string; width: number; height: number };
 }
 
 function SharePage(props: PropsWithChildren<Page & { main: string }>) {
-  const { title, description, pageUrl, siteUrl, image, main, children } = props;
+  const { title, description, pageUrl, siteUrl, main, children } = props;
   const full = `${title} · Tessera`;
   return (
     <html lang="en">
@@ -136,14 +128,7 @@ function SharePage(props: PropsWithChildren<Page & { main: string }>) {
         <meta property="og:title" content={full} />
         <meta property="og:description" content={description} />
         <meta property="og:url" content={pageUrl} />
-        {image === undefined ? null : (
-          <>
-            <meta property="og:image" content={image.url} />
-            <meta property="og:image:width" content={String(image.width)} />
-            <meta property="og:image:height" content={String(image.height)} />
-          </>
-        )}
-        <meta name="twitter:card" content={image === undefined ? 'summary' : 'summary_large_image'} />
+        <meta name="twitter:card" content="summary" />
         <title>{full}</title>
         <link rel="icon" href={`${siteUrl}/favicon.svg`} type="image/svg+xml" />
         <link rel="preload" href="/assets/instrument-sans.woff2" as="font" type="font/woff2" crossorigin="anonymous" />
@@ -161,27 +146,6 @@ function SharePage(props: PropsWithChildren<Page & { main: string }>) {
         <main class={main}>{children}</main>
       </body>
     </html>
-  );
-}
-
-export function SharedChart(props: { share: ChartShare; imageUrl: string; pageUrl: string; siteUrl: string }) {
-  const { share, imageUrl, pageUrl, siteUrl } = props;
-  const frame = `--w:${String(share.width)}px;--ratio:${(share.width / share.height).toFixed(4)}`;
-  return (
-    <SharePage
-      title={share.title}
-      description="A chart shared from Tessera."
-      pageUrl={pageUrl}
-      siteUrl={siteUrl}
-      image={{ url: imageUrl, width: share.width, height: share.height }}
-      main="chart"
-    >
-      <div class="frame" style={frame}>
-        <h1>{share.title}</h1>
-        <img src={imageUrl} alt={share.title} width={share.width} height={share.height} />
-        <p class="when">Shared from Tessera on {sharedOn(share)}</p>
-      </div>
-    </SharePage>
   );
 }
 

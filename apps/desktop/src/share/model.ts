@@ -1,6 +1,8 @@
 import type { AccountState, ShareLink } from '@tessera/protocol';
 
 const SHARE_ENTITLEMENT = 'share';
+const RETIRED_KIND = 'chart';
+const NO_LONGER_OPENS = 'No longer opens';
 
 export const CHART_CANVAS_ATTR = 'data-chart-canvas';
 
@@ -12,7 +14,7 @@ const KIND_WORDS: Readonly<Record<string, string>> = {
   layout: 'Workspace',
 };
 
-export const NOTHING_SHARED = 'Share a chart, a conversation or an indicator from its menu.';
+export const NOTHING_SHARED = 'Share a conversation or an indicator from its menu.';
 
 export function canShare(account: AccountState | null): boolean {
   return (
@@ -41,7 +43,12 @@ function shareKindWord(kind: string): string | null {
   return KIND_WORDS[kind] ?? null;
 }
 
+export function stillOpens(share: ShareLink): boolean {
+  return share.kind !== RETIRED_KIND;
+}
+
 export function shareRowWords(share: ShareLink, zone: string, now: number): string {
   const when = sharedOnWords(share.createdAt, zone, now);
-  return [shareKindWord(share.kind), when ? `Shared ${when}` : null].filter((w) => w !== null).join(' · ');
+  const status = stillOpens(share) ? (when ? `Shared ${when}` : null) : NO_LONGER_OPENS;
+  return [shareKindWord(share.kind), status].filter((w) => w !== null).join(' · ');
 }

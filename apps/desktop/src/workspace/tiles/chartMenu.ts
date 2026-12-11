@@ -11,7 +11,7 @@ import type { ChartTileParams } from '../layouts.ts';
 import { isTradeShownFor, tradeChart } from './trade.ts';
 import { openReplayPicker } from '../../chart/replay/actions.ts';
 import { read } from '../../app/store.ts';
-import { shareChart } from '../../share/store.ts';
+import { copyChartPicture } from '../../share/store.ts';
 
 export function chartMenu(panel: IDockviewPanel): TabEntry[] {
   const p = tileParams<ChartTileParams>(panel.api);
@@ -78,8 +78,14 @@ export function chartMenu(panel: IDockviewPanel): TabEntry[] {
       shortcut: TRADE_KEY,
       run: () => tradeChart(target, 'pointer', shown),
     },
-    { type: 'sep', id: 'chart-share-sep' },
-    { type: 'item', id: 'chart-share', label: 'Share chart…', shortcut: SHARE_KEY, run: () => void shareChart(target) },
+    { type: 'sep', id: 'chart-picture-sep' },
+    {
+      type: 'item',
+      id: 'chart-picture',
+      label: 'Copy chart picture…',
+      shortcut: SHARE_KEY,
+      run: () => void copyChartPicture(target),
+    },
     ...(panels.length > 0 ? [{ type: 'sep' as const, id: 'chart-panels' }, ...panels] : []),
   ];
 }

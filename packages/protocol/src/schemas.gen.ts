@@ -877,8 +877,6 @@ export const SetupDisplay: z.ZodType<T.SetupDisplay> = z.object({ name: z.string
 export const SetupKind: z.ZodType<T.SetupKind> = z.enum(["indicator", "template", "layout"]);
 export const ShareAddInput: z.ZodType<T.ShareAddInput> = z.object({ url: z.string(), layoutId: z.string().nullable().default(null), tileId: z.string().nullable().default(null) });
 export const ShareAddOutput: z.ZodType<T.ShareAddOutput> = z.union([z.object({ kind: z.literal("indicator"), chart: ChartChangeOutput }), z.object({ kind: z.literal("template"), templates: ChartTemplates, templateId: z.string(), applied: ChartChangeOutput.nullable().default(null) }), z.object({ kind: z.literal("layout"), layout: Layout })]);
-export const ShareImageInput: z.ZodType<T.ShareImageInput> = z.object({ type: z.string(), data: z.string(), width: z.number(), height: z.number() });
-export const ShareChartInput: z.ZodType<T.ShareChartInput> = z.object({ image: ShareImageInput, instrument: z.string().nullable().default(null), timeframe: z.string().nullable().default(null) });
 export const ShareConversationInput: z.ZodType<T.ShareConversationInput> = z.object({ sessionId: z.string(), showPnl: z.boolean() });
 export const ShareDeleteInput: z.ZodType<T.ShareDeleteInput> = z.object({ id: z.string() });
 export const ShareDeleteOutput: z.ZodType<T.ShareDeleteOutput> = z.object({ id: z.string() });
@@ -1234,7 +1232,6 @@ export const ToolOutputs = {
   "settings.get": SettingsGetOutput,
   "settings.set": SettingsSetOutput,
   "share.add": ShareAddOutput,
-  "share.chart": ShareLink,
   "share.conversation": ShareLink,
   "share.delete": ShareDeleteOutput,
   "share.list": ShareListOutput,

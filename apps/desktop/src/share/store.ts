@@ -1,4 +1,4 @@
-import type { SharedConversation, ShareChartInput, ShareLink, ShareSetupInput } from '@tessera/protocol';
+import type { SharedConversation, ShareLink, ShareSetupInput } from '@tessera/protocol';
 import { accountListStore } from '../app/portfolio.ts';
 import { makeStore, patch, read, useStore } from '../app/store.ts';
 import { attempt, failureText, type Attempt } from '../app/tools.ts';
@@ -8,6 +8,7 @@ import { layoutsStore } from '../state/layouts.ts';
 import { layoutSaved } from '../workspace/controller.ts';
 import { stampMark } from './mark.ts';
 import { CHART_CANVAS_ATTR } from './model.ts';
+import type { PictureData } from './picture.ts';
 import { quietChart, TRADING_STATE_ATTR } from './quiet.ts';
 import { failedWords, NOT_ON_SCREEN } from './words.ts';
 
@@ -18,7 +19,7 @@ export interface ChartTarget {
 
 interface Picture {
   preview: string;
-  input: ShareChartInput;
+  image: PictureData;
 }
 
 export type Share =
@@ -26,12 +27,14 @@ export type Share =
   | { subject: 'conversation'; sessionId: string; showPnl: boolean; page: SharedConversation | null }
   | { subject: 'setup'; setup: ShareSetupInput; name: string; code: boolean };
 
+export type LinkShare = Exclude<Share, { subject: 'chart' }>;
+
 export type ShareFlow =
   | { step: 'closed' }
   | { step: 'preparing'; share: Share }
   | { step: 'ready'; share: Share }
-  | { step: 'sending'; share: Share }
-  | { step: 'shared'; share: Share; link: ShareLink }
+  | { step: 'sending'; share: LinkShare }
+  | { step: 'shared'; share: LinkShare; link: ShareLink }
   | { step: 'failed'; share: Share; why: string };
 
 interface ShareState {
@@ -54,6 +57,10 @@ export function useShareFlow(): ShareFlow {
   return useStore(shareStore, (s) => s.flow);
 }
 
+export function linkable(share: Share): share is LinkShare {
+  return share.subject !== 'chart';
+}
+
 export function closeShare(): void {
   patch(shareStore, (s): ShareState => ({ flow: { step: 'closed' }, run: s.run + 1 }));
 }
@@ -69,14 +76,7 @@ async function pictureOf(target: ChartTarget): Promise<Picture> {
   const words = privateWordsOf(read(accountListStore) ?? [], { paper: true });
   const unquiet = quietChart(target.tileId);
   const shot = await captureWindow(words, root, LEFT_OUT, stampMark).finally(unquiet);
-  return {
-    preview: shot.preview,
-    input: {
-      image: { type: shot.type, data: shot.data, width: shot.width, height: shot.height },
-      instrument: chart.instrument,
-      timeframe: chart.printBars ? null : chart.timeframe,
-    },
-  };
+  return { preview: shot.preview, image: { type: shot.type, data: shot.data } };
 }
 
 async function prepare(share: Share): Promise<Attempt<Share>> {
@@ -95,12 +95,9 @@ async function prepare(share: Share): Promise<Attempt<Share>> {
   }
 }
 
-async function create(share: Share): Promise<Attempt<ShareLink>> {
+async function create(share: LinkShare): Promise<Attempt<ShareLink>> {
   const refresh = { refresh: [SHARE_LIST] };
   switch (share.subject) {
-    case 'chart':
-      if (!share.picture) return { ok: false, drafted: false, why: NOT_ON_SCREEN };
-      return attempt('share.chart', share.picture.input, refresh);
     case 'conversation':
       return attempt('share.conversation', { sessionId: share.sessionId, showPnl: share.showPnl }, refresh);
     case 'setup':
@@ -133,7 +130,7 @@ function openShare(share: Share): Promise<void> {
   return prepareNow(share);
 }
 
-export function shareChart(target: ChartTarget): Promise<void> {
+export function copyChartPicture(target: ChartTarget): Promise<void> {
   return openShare({ subject: 'chart', target, picture: null });
 }
 
@@ -154,7 +151,7 @@ export function showPnl(on: boolean): Promise<void> {
 
 export async function createLink(): Promise<void> {
   const flow = read(shareStore).flow;
-  if (flow.step !== 'ready') return;
+  if (flow.step !== 'ready' || !linkable(flow.share)) return;
   const { share } = flow;
   patch(shareStore, { flow: { step: 'sending', share } });
   const settle = runner();

@@ -4,7 +4,6 @@ import type {
   ConnectionState,
   HelloResult,
   Layout,
-  ShareChartInput,
   ShareConversationInput,
   SharedConversation,
   ShareLink,
@@ -31,7 +30,7 @@ import { canShare, CHART_CANVAS_ATTR, NOTHING_SHARED, sharedOnWords, shareRowWor
 import { ShareDialog } from '../src/share/ShareDialog.tsx';
 import { quietWhileSharing, TRADING_STATE_ATTR } from '../src/share/quiet.ts';
 import { shareCustomIndicator, shareIndicator, shareTemplate, shareWorkspace } from '../src/share/setup.ts';
-import { closeShare, shareChart, shareConversation } from '../src/share/store.ts';
+import { closeShare, copyChartPicture, shareConversation } from '../src/share/store.ts';
 import {
   IN_THE_PICTURE,
   ITS_CODE,
@@ -63,8 +62,8 @@ vi.mock('../src/feedback/capture.ts', async (importOriginal) => {
 const LINK: ShareLink = {
   id: 'Ab3dE6gH9jK2',
   url: 'https://account.example.test/s/Ab3dE6gH9jK2',
-  kind: 'chart',
-  title: 'NQZ6.CME · 5m',
+  kind: 'indicator',
+  title: 'RSI 14',
   createdAt: '2026-11-23T10:00:00.000Z',
 };
 
@@ -151,15 +150,8 @@ function signedClient(answers: Answers, account: AccountState) {
 }
 
 function mount(answers: Answers = {}, account: AccountState = SIGNED_IN) {
-  const { client, calls } = signedClient({ 'share.chart': () => LINK, ...answers }, account);
-  seedTools([
-    'share.chart',
-    'share.list',
-    'share.delete',
-    'share.preview_conversation',
-    'share.conversation',
-    'share.setup',
-  ]);
+  const { client, calls } = signedClient(answers, account);
+  seedTools(['share.list', 'share.delete', 'share.preview_conversation', 'share.conversation', 'share.setup']);
   render(
     <TestRuntime client={client}>
       <TooltipProvider>
@@ -169,7 +161,7 @@ function mount(answers: Answers = {}, account: AccountState = SIGNED_IN) {
   );
   const inputs = <T,>(name: ToolName) => calls.filter((c) => c.name === name).map((c) => c.input as T);
   return {
-    shared: () => inputs<ShareChartInput>('share.chart'),
+    sent: () => calls.filter((c) => c.name.startsWith('share.')),
     previews: () => inputs<ShareConversationInput>('share.preview_conversation'),
     conversations: () => inputs<ShareConversationInput>('share.conversation'),
     setups: () => inputs<ShareSetupInput>('share.setup'),
@@ -196,38 +188,29 @@ afterEach(() => {
   document.querySelectorAll(`[${CHART_CANVAS_ATTR}]`).forEach((el) => el.remove());
 });
 
-describe('sharing a chart', () => {
-  it('shows the picture with its mark first and makes a link only on Create link, then Done closes it', async () => {
+describe('copying a picture of a chart', () => {
+  it('shows the picture with its mark and only copies it, never making a link, even with sharing on', async () => {
     const el = canvas();
     const w = mount();
-    await act(() => shareChart(TARGET));
-    expect(await screen.findByText(NOTHING_SHARED_YET)).toBeTruthy();
-    expect(screen.getByText(IN_THE_PICTURE)).toBeTruthy();
-    expect(screen.getByRole('heading', { name: 'Share chart' })).toBeTruthy();
-    expect(screen.getByRole('img', { name: 'The picture of the chart that is shared' })).toBeTruthy();
+    await act(() => copyChartPicture(TARGET));
+    expect(await screen.findByText(IN_THE_PICTURE)).toBeTruthy();
+    expect(screen.getByRole('heading', { name: 'Copy chart picture' })).toBeTruthy();
+    expect(screen.getByRole('img', { name: 'The picture of the chart' })).toBeTruthy();
+    expect(screen.queryByText(NOTHING_SHARED_YET)).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Create link' })).toBeNull();
     expect(screen.queryByRole('textbox', { name: 'Link' })).toBeNull();
-    expect(w.shared()).toEqual([]);
+    expect(screen.getByRole('button', { name: 'Copy picture' })).toBeTruthy();
     const call = vi.mocked(captureWindow).mock.lastCall;
     expect(call?.[1]).toBe(el);
     expect(call?.[2]).toEqual(expect.arrayContaining([`[${TRADING_STATE_ATTR}]`, '[role="toolbar"]']));
     expect(call?.[3]).toBe(stampMark);
 
-    fireEvent.click(screen.getByRole('button', { name: 'Create link' }));
-    expect(await screen.findByDisplayValue(LINK.url)).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Copy link' })).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Open' })).toBeTruthy();
-    expect(w.shared()).toEqual([
-      {
-        image: { type: 'image/png', data: 'iVBORw0KGgo=', width: 1600, height: 900 },
-        instrument: 'NQZ6.CME',
-        timeframe: '5m',
-      },
-    ]);
-    fireEvent.click(screen.getByRole('button', { name: 'Done' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
     expect(dialog()).toBeNull();
+    expect(w.sent()).toEqual([]);
   });
 
-  it('copies the picture as a PNG signed out, and offers no link', async () => {
+  it('copies the picture as a PNG, signed out too', async () => {
     canvas();
     const w = mount({}, SIGNED_OUT);
     const written: ClipboardItem[][] = [];
@@ -235,10 +218,8 @@ describe('sharing a chart', () => {
       written.push([...items]);
       return Promise.resolve();
     });
-    await act(() => shareChart(TARGET));
+    await act(() => copyChartPicture(TARGET));
     expect(await screen.findByText(IN_THE_PICTURE)).toBeTruthy();
-    expect(screen.queryByText(NOTHING_SHARED_YET)).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Create link' })).toBeNull();
 
     fireEvent.click(screen.getByRole('button', { name: 'Copy picture' }));
     expect(await screen.findByRole('button', { name: 'Copied' })).toBeTruthy();
@@ -246,7 +227,7 @@ describe('sharing a chart', () => {
     const [item] = written[0]!;
     expect(item?.types).toEqual(['image/png']);
     expect((await item!.getType('image/png')).type).toBe('image/png');
-    expect(w.shared()).toEqual([]);
+    expect(w.sent()).toEqual([]);
   });
 
   it('hides the chart’s orders, positions and countdown only while it is pictured', async () => {
@@ -261,28 +242,19 @@ describe('sharing a chart', () => {
       events.push('pictured');
       return Promise.resolve({ type: 'image/png', data: 'iVBORw0KGgo=', preview: '', width: 10, height: 10, bytes: 9 });
     });
-    await act(() => shareChart(TARGET));
+    await act(() => copyChartPicture(TARGET));
     off();
     expect(events).toEqual(['quiet', 'pictured', 'restored']);
   });
 
-  it('cancels before a link exists and sends nothing', async () => {
-    canvas();
+  it('says so in plain words when the chart is not on screen', async () => {
     const w = mount();
-    await act(() => shareChart(TARGET));
-    fireEvent.click(await screen.findByRole('button', { name: 'Cancel' }));
-    expect(dialog()).toBeNull();
-    expect(w.shared()).toEqual([]);
+    await act(() => copyChartPicture(TARGET));
+    expect(await screen.findByText('This chart isn’t on screen. Show it, then try again.')).toBeTruthy();
+    expect(w.sent()).toEqual([]);
   });
 
-  it('says so in plain words when the chart is not on screen, and sends nothing', async () => {
-    const w = mount();
-    await act(() => shareChart(TARGET));
-    expect(await screen.findByText('This chart isn’t on screen. Show it, then share again.')).toBeTruthy();
-    expect(w.shared()).toEqual([]);
-  });
-
-  it('drops a share closed before its picture is taken', async () => {
+  it('drops a picture closed before it is taken', async () => {
     canvas();
     const w = mount();
     let taken: () => void = () => undefined;
@@ -293,11 +265,11 @@ describe('sharing a chart', () => {
             resolve({ type: 'image/png', data: 'iVBORw0KGgo=', preview: '', width: 10, height: 10, bytes: 9 });
         }),
     );
-    const running = shareChart(TARGET);
+    const running = copyChartPicture(TARGET);
     act(() => closeShare());
     taken();
     await act(() => running);
-    expect(w.shared()).toEqual([]);
+    expect(w.sent()).toEqual([]);
     expect(dialog()).toBeNull();
   });
 });
@@ -459,15 +431,16 @@ describe('Share conversation… in a session’s menu', () => {
   });
 });
 
-describe('the share command', () => {
-  it('is Share chart… on ⌘⇧S in the main window and in pop-outs', () => {
+describe('the chart picture command', () => {
+  it('is Copy chart picture… on ⌘⇧S in the main window and in pop-outs, and no command shares a chart', () => {
     const main = new CommandRegistry();
     const offMain = registerBuiltinCommands(main, { runtime: true, focusComposer: () => undefined });
     const popout = new CommandRegistry();
     const offPopout = registerBuiltinWindowCommands(popout);
     for (const registry of [main, popout]) {
-      expect(registry.get('chart.share')?.title).toBe('Share chart…');
-      expect(registry.get('chart.share')?.shortcut).toBe('mod+shift+s');
+      expect(registry.get('chart.copyPicture')?.title).toBe('Copy chart picture…');
+      expect(registry.get('chart.copyPicture')?.shortcut).toBe('mod+shift+s');
+      expect(registry.get('chart.share')).toBeNull();
     }
     const shortcuts = main.all().flatMap((c) => (c.shortcut ? [c.shortcut] : []));
     expect(shortcuts.filter((s) => s === 'mod+shift+s')).toHaveLength(1);
@@ -500,6 +473,7 @@ describe('when a link was shared', () => {
     expect(shareRowWords({ ...LINK, kind: 'conversation' }, 'UTC', now)).toBe('Conversation · Shared Nov 23, 10:00');
     expect(shareRowWords({ ...LINK, kind: 'layout' }, 'UTC', now)).toBe('Workspace · Shared Nov 23, 10:00');
     expect(shareRowWords({ ...LINK, kind: 'something new' }, 'UTC', now)).toBe('Shared Nov 23, 10:00');
+    expect(shareRowWords({ ...LINK, kind: 'chart' }, 'UTC', now)).toBe('Chart · No longer opens');
   });
 });
 
@@ -520,7 +494,7 @@ describe('Settings › App › Shares', () => {
     shares({
       available: true,
       shares: [
-        { ...LINK, id: 'a', title: 'NQ · 5m' },
+        { ...LINK, id: 'a', kind: 'chart', title: 'NQ · 5m' },
         { ...LINK, id: 'b', kind: 'conversation', title: 'Where NQ found buyers' },
         { ...LINK, id: 'c', kind: 'indicator', title: 'RSI 14' },
         { ...LINK, id: 'd', kind: 'template', title: 'Scalp' },
@@ -529,11 +503,28 @@ describe('Settings › App › Shares', () => {
     });
     await screen.findByText('Where NQ found buyers');
     const help = (id: string) => document.querySelector(`[data-share-id="${id}"]`)?.textContent ?? '';
-    expect(help('a')).toContain('Chart · Shared');
+    expect(help('a')).toContain('Chart · No longer opens');
     expect(help('b')).toContain('Conversation · Shared');
     expect(help('c')).toContain('Indicator · Shared');
     expect(help('d')).toContain('Template · Shared');
     expect(help('e')).toContain('Workspace · Shared');
+  });
+
+  it('offers only Delete for a chart picture shared before, which no longer opens', async () => {
+    shares({
+      available: true,
+      shares: [
+        { ...LINK, id: 'a', kind: 'chart', title: 'NQ · 5m' },
+        { ...LINK, id: 'c', title: 'RSI 14' },
+      ],
+    });
+    await screen.findByText('NQ · 5m');
+    const buttons = (id: string) =>
+      [...(document.querySelector(`[data-share-id="${id}"]`)?.querySelectorAll('button') ?? [])].map(
+        (b) => b.textContent,
+      );
+    expect(buttons('a')).toEqual(['Delete']);
+    expect(buttons('c')).toEqual(['Copy link', 'Open', 'Delete']);
   });
 
   it('says where to share from when nothing is shared yet', async () => {

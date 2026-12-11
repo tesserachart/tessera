@@ -2,7 +2,7 @@ import type { Platform } from '@tessera/ui/downloads';
 
 import type { Profile } from './identity.ts';
 import { randomToken } from './session.ts';
-import type { DocumentShare, ImageType, Share } from './shares.ts';
+import type { DocumentShare, Share } from './shares.ts';
 
 export interface User {
   id: string;
@@ -293,14 +293,13 @@ export function store(db: D1Database) {
       return row?.n ?? 0;
     },
 
-    async addShare(share: Share): Promise<void> {
-      const size = share.kind === 'chart' ? share : { width: null, height: null };
+    async addShare(share: DocumentShare): Promise<void> {
       await db
         .prepare(
-          `INSERT INTO shares (id, user_id, kind, title, body_type, width, height, created_at)
-           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)`,
+          `INSERT INTO shares (id, user_id, kind, title, body_type, created_at)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6)`,
         )
-        .bind(share.id, share.userId, share.kind, share.title, share.bodyType, size.width, size.height, share.createdAt)
+        .bind(share.id, share.userId, share.kind, share.title, share.bodyType, share.createdAt)
         .run();
     },
 
@@ -329,18 +328,13 @@ type ShareRow = {
   user_id: string;
   title: string;
   created_at: string;
-} & (
-  | { kind: 'chart'; body_type: ImageType; width: number; height: number }
-  | { kind: DocumentShare['kind']; body_type: DocumentShare['bodyType']; width: null; height: null }
-);
+} & ({ kind: 'chart' } | { kind: DocumentShare['kind']; body_type: DocumentShare['bodyType'] });
 
-const SHARE_COLUMNS = 'id, user_id, kind, title, body_type, width, height, created_at';
+const SHARE_COLUMNS = 'id, user_id, kind, title, body_type, created_at';
 
 function shareOf(row: ShareRow): Share {
   const shared = { id: row.id, userId: row.user_id, title: row.title, createdAt: row.created_at };
-  if (row.kind === 'chart') {
-    return { ...shared, kind: 'chart', bodyType: row.body_type, width: row.width, height: row.height };
-  }
+  if (row.kind === 'chart') return { ...shared, kind: 'chart' };
   return { ...shared, kind: row.kind, bodyType: row.body_type };
 }
 

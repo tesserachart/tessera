@@ -94,7 +94,7 @@ describe('Trade, the right sidebar’s trading panel', () => {
       'Chart type',
       'Trade this chart',
       '—',
-      'Share chart…',
+      'Copy chart picture…',
     ]);
     expect(chartMenu({ ...panel, api: fakePanel('x', {}).api } as never)).toEqual([]);
   });

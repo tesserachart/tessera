@@ -1,19 +1,18 @@
-import type { ShareImageInput } from '@tessera/protocol';
 import { Button, Dialog, DialogContent, Switch, TextInput, Tooltip } from '@tessera/ui';
 import { useState, type ReactNode } from 'react';
 import { useAccount } from '../account/account.ts';
 import { openExternal } from '../app/host.ts';
 import { ConversationPreview } from './ConversationPreview.tsx';
 import { canShare } from './model.ts';
-import { copyPicture } from './picture.ts';
-import { closeShare, createLink, showPnl, useShareFlow, type Share, type ShareFlow } from './store.ts';
+import { copyPicture, type PictureData } from './picture.ts';
+import { closeShare, createLink, linkable, showPnl, useShareFlow, type Share, type ShareFlow } from './store.ts';
 import { flowLines, shareTitle, waitWords } from './words.ts';
 
 type OpenFlow = Exclude<ShareFlow, { step: 'closed' }>;
 
 function Preview({ src }: { src: string | null }) {
   return src ? (
-    <img className="sh-preview" src={src} alt="The picture of the chart that is shared" />
+    <img className="sh-preview" src={src} alt="The picture of the chart" />
   ) : (
     <div className="sh-preview is-taking" aria-hidden="true" />
   );
@@ -42,7 +41,7 @@ function LinkRow({ url }: { url: string }) {
   );
 }
 
-function CopyPicture({ image, primary, why }: { image: ShareImageInput | null; primary: boolean; why: string | null }) {
+function CopyPicture({ image, primary, why }: { image: PictureData | null; primary: boolean; why: string | null }) {
   const [said, setSaid] = useState<'Copy picture' | 'Copied' | 'Couldn’t copy'>('Copy picture');
   return (
     <Waits why={image ? null : why}>
@@ -95,8 +94,9 @@ function Subject({ share, step }: { share: Share; step: OpenFlow['step'] }) {
 
 function Actions({ flow, canLink }: { flow: OpenFlow; canLink: boolean }) {
   const why = waitWords(flow);
-  const picture = flow.share.subject === 'chart' ? (flow.share.picture?.input.image ?? null) : null;
+  const picture = flow.share.subject === 'chart' ? (flow.share.picture?.image ?? null) : null;
   const copy = flow.share.subject === 'chart';
+  const link = canLink && linkable(flow.share);
   if (flow.step === 'failed')
     return (
       <Button variant="primary" onClick={closeShare}>
@@ -105,22 +105,19 @@ function Actions({ flow, canLink }: { flow: OpenFlow; canLink: boolean }) {
     );
   if (flow.step === 'shared')
     return (
-      <>
-        {copy ? <CopyPicture image={picture} primary={false} why={null} /> : null}
-        <Button variant="primary" onClick={closeShare}>
-          Done
-        </Button>
-      </>
+      <Button variant="primary" onClick={closeShare}>
+        Done
+      </Button>
     );
   return (
     <>
       {flow.step === 'sending' ? null : (
         <Button variant="quiet" onClick={closeShare}>
-          {canLink || !copy ? 'Cancel' : 'Close'}
+          {link || !copy ? 'Cancel' : 'Close'}
         </Button>
       )}
-      {copy ? <CopyPicture image={picture} primary={!canLink} why={why} /> : null}
-      {canLink ? (
+      {copy ? <CopyPicture image={picture} primary={!link} why={why} /> : null}
+      {link ? (
         <Waits why={why}>
           <Button
             variant="primary"

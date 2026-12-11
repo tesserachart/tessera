@@ -92,13 +92,6 @@ pub struct FiledIssue {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ShareImage {
-    #[serde(rename = "type")]
-    pub mime_type: String,
-    pub data: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewShare {
     pub title: String,
     #[serde(flatten)]
@@ -114,14 +107,7 @@ impl NewShare {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ShareBody {
-    Chart {
-        image: ShareImage,
-        width: u32,
-        height: u32,
-    },
-    Conversation {
-        conversation: serde_json::Value,
-    },
+    Conversation { conversation: serde_json::Value },
     Indicator(SetupBody),
     Template(SetupBody),
     Layout(SetupBody),
@@ -130,7 +116,6 @@ pub enum ShareBody {
 impl ShareBody {
     pub fn kind(&self) -> &'static str {
         match self {
-            ShareBody::Chart { .. } => "chart",
             ShareBody::Conversation { .. } => "conversation",
             ShareBody::Indicator(_) => "indicator",
             ShareBody::Template(_) => "template",
@@ -684,7 +669,6 @@ mod tests {
     fn well_formed(v: &Value) -> bool {
         let kind = v["kind"].as_str().unwrap_or_default();
         match kind {
-            "chart" => v["image"]["type"] == "image/png" && v["width"].is_u64(),
             "conversation" => v["conversation"].is_object() && v.get("image").is_none(),
             "indicator" | "template" | "layout" => {
                 v["display"].is_object() && v["setup"]["kind"] == kind && v.get("image").is_none()
@@ -963,16 +947,11 @@ mod tests {
         assert!(e.is_unreachable() && !e.is_final(), "{e}");
     }
 
-    fn chart_share(title: &str) -> NewShare {
+    fn conversation_share(title: &str) -> NewShare {
         NewShare {
             title: title.into(),
-            body: ShareBody::Chart {
-                image: ShareImage {
-                    mime_type: "image/png".into(),
-                    data: "iVBORw0KGgo=".into(),
-                },
-                width: 1600,
-                height: 900,
+            body: ShareBody::Conversation {
+                conversation: json!({"v": 1, "turns": []}),
             },
         }
     }
@@ -989,16 +968,7 @@ mod tests {
 
     #[test]
     fn each_kind_goes_in_the_shape_the_cloud_takes() {
-        assert_eq!(
-            serde_json::to_value(chart_share("NQZ6 · 5m")).unwrap(),
-            json!({"kind": "chart", "title": "NQZ6 · 5m", "image": {"type": "image/png", "data": "iVBORw0KGgo="}, "width": 1600, "height": 900})
-        );
-        let conversation = NewShare {
-            title: "Morning read".into(),
-            body: ShareBody::Conversation {
-                conversation: json!({"v": 1, "turns": []}),
-            },
-        };
+        let conversation = conversation_share("Morning read");
         assert_eq!(
             serde_json::to_value(&conversation).unwrap(),
             json!({"kind": "conversation", "title": "Morning read", "conversation": {"v": 1, "turns": []}})
@@ -1009,7 +979,6 @@ mod tests {
             json!({"kind": "indicator", "title": "RSI", "display": {"name": "RSI", "about": "Indicator", "lines": [], "parts": [], "code": []}, "setup": {"kind": "indicator", "v": 1}})
         );
         for (share, kind) in [
-            (chart_share("x"), "chart"),
             (conversation, "conversation"),
             (setup_share("x"), "indicator"),
         ] {
@@ -1026,7 +995,10 @@ mod tests {
         let (c, _kept) = client(&fake).await;
         c.exchange("good", VERIFIER).await.unwrap();
         let link = c.create_share(&setup_share("RSI")).await.unwrap();
-        let chart = c.create_share(&chart_share("NQZ6 · 5m")).await.unwrap();
+        let conversation = c
+            .create_share(&conversation_share("Morning read"))
+            .await
+            .unwrap();
         let reader = CloudClient::new(c.base(), "Tessera/test", Arc::new(Kept::default())).unwrap();
         let got = reader.shared_setup(&link.id).await.unwrap();
         assert_eq!(
@@ -1035,7 +1007,7 @@ mod tests {
         );
         assert_eq!(got.setup, json!({"kind": "indicator", "v": 1}));
         assert_eq!(got.display["name"], "RSI");
-        let not_a_setup = reader.shared_setup(&chart.id).await.unwrap_err();
+        let not_a_setup = reader.shared_setup(&conversation.id).await.unwrap_err();
         assert_eq!(
             not_a_setup,
             CloudError::Server {
@@ -1084,16 +1056,19 @@ mod tests {
         let fake = Fake::new();
         let (c, _kept) = client(&fake).await;
         assert_eq!(
-            c.create_share(&chart_share("NQZ6 · 5m")).await,
+            c.create_share(&setup_share("RSI")).await,
             Err(CloudError::SignedOut)
         );
         c.exchange("good", VERIFIER).await.unwrap();
-        let first = c.create_share(&chart_share("NQZ6 · 5m")).await.unwrap();
+        let first = c.create_share(&setup_share("RSI")).await.unwrap();
         assert_eq!(
             first.url,
             format!("https://account.example.test/s/{}", first.id)
         );
-        let second = c.create_share(&chart_share("ESZ6 · 1m")).await.unwrap();
+        let second = c
+            .create_share(&conversation_share("Morning read"))
+            .await
+            .unwrap();
         fake.expire();
         let listed = c.shares().await.unwrap();
         assert_eq!(listed, vec![second.clone(), first.clone()]);

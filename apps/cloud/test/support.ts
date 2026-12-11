@@ -148,7 +148,7 @@ export function testApp(db: D1Database, identity: Identity, options: TestOptions
 }
 
 export class MemoryBodies implements ShareBodies {
-  readonly kept = new Map<string, { bytes: Uint8Array; type: BodyType }>();
+  readonly kept = new Map<string, { bytes: Uint8Array; type: string }>();
 
   put(id: string, bytes: Uint8Array, type: BodyType): Promise<void> {
     this.kept.set(id, { bytes, type });

@@ -13,11 +13,11 @@ id: string,
  */
 url: string, 
 /**
- * What was shared (`chart`).
+ * What was shared: `indicator`, `template`, `layout`, `conversation`, or `chart` for a chart picture that no longer opens.
  */
 kind: string, 
 /**
- * What the page calls it (`NQZ6 · 5m`).
+ * What the page calls it (`RSI`).
  */
 title: string, 
 /**

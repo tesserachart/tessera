@@ -1,17 +1,15 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use base64::Engine as _;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use tessera_cloud::{CloudError, NewShare, ShareBody, ShareImage, SharedLink, SharedSetup};
+use tessera_cloud::{CloudError, NewShare, SharedLink, SharedSetup};
 use tessera_host::{RuntimeModule, TsExports};
 use tessera_protocol::tools::RiskTier;
 use tessera_tools::{RateLimit, RegistryError, Tool, ToolCtx, ToolError, ToolMeta, ToolRegistry};
 use ts_rs::TS;
 
 use crate::modules::account::AccountService;
-use crate::modules::feedback::Scrubber;
 
 mod contract;
 mod conversation;
@@ -25,50 +23,13 @@ pub use desk::{DeskParts, ShareDesk};
 
 const SHARE_ENTITLEMENT: &str = "share";
 
-const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
-
 pub(crate) const MAX_TITLE: usize = 120;
-
-const MAX_SIDE: u32 = 16_384;
-
-const PNG_SIGNATURE: &[u8] = &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
-
-const JPEG_SIGNATURE: &[u8] = &[0xff, 0xd8, 0xff];
 
 const CREATE_RATE: RateLimit = RateLimit::new(0.2, 5);
 
 const UNREACHABLE: &str = "Tessera Cloud can’t be reached. Try again in a moment.";
 
 const KEPT_ALL_LINKS: &str = "You have as many shared links as an account keeps. Delete one in Settings › App › Shares, then share again.";
-
-/// A picture of a chart, already redacted by the window that took it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ShareImageInput {
-    /// `image/png` or `image/jpeg`.
-    #[serde(rename = "type")]
-    pub mime_type: String,
-    /// The image, base64.
-    pub data: String,
-    /// Its width in pixels.
-    pub width: u32,
-    /// Its height in pixels.
-    pub height: u32,
-}
-
-/// `share.chart` input: the chart's picture and what it shows.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ShareChartInput {
-    /// The chart's picture.
-    pub image: ShareImageInput,
-    /// The chart's instrument (`NQZ6.CME`), or null.
-    #[serde(default)]
-    pub instrument: Option<String>,
-    /// The chart's timeframe (`5m`), or null.
-    #[serde(default)]
-    pub timeframe: Option<String>,
-}
 
 /// A link the user shared.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
@@ -78,9 +39,9 @@ pub struct ShareLink {
     pub id: String,
     /// The unlisted link anyone holding it can open, signed out.
     pub url: String,
-    /// What was shared (`chart`).
+    /// What was shared: `indicator`, `template`, `layout`, `conversation`, or `chart` for a chart picture that no longer opens.
     pub kind: String,
-    /// What the page calls it (`NQZ6 · 5m`).
+    /// What the page calls it (`RSI`).
     pub title: String,
     /// When it was shared (RFC 3339).
     pub created_at: String,
@@ -204,49 +165,6 @@ pub(crate) fn clip(s: &str, max: usize) -> String {
     out
 }
 
-pub fn chart_title(instrument: Option<&str>, timeframe: Option<&str>) -> String {
-    let scrubber = Scrubber::default();
-    let parts: Vec<String> = [instrument, timeframe]
-        .into_iter()
-        .flatten()
-        .map(|p| scrubber.scrub(p.trim()))
-        .filter(|p| !p.is_empty())
-        .collect();
-    if parts.is_empty() {
-        "Chart".to_owned()
-    } else {
-        clip(&parts.join(" · "), MAX_TITLE)
-    }
-}
-
-pub fn checked_image(image: &ShareImageInput) -> Result<ShareImage, ToolError> {
-    let signature = match image.mime_type.as_str() {
-        "image/png" => PNG_SIGNATURE,
-        "image/jpeg" => JPEG_SIGNATURE,
-        _ => return Err(ToolError::invalid_input("the picture is not a PNG or JPEG")),
-    };
-    if !(1..=MAX_SIDE).contains(&image.width) || !(1..=MAX_SIDE).contains(&image.height) {
-        return Err(ToolError::invalid_input(
-            "the picture's size is out of range",
-        ));
-    }
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(image.data.as_bytes())
-        .map_err(|_| ToolError::invalid_input("the picture is not base64"))?;
-    if bytes.len() > MAX_IMAGE_BYTES {
-        return Err(ToolError::invalid_input("the picture is larger than 8 MB"));
-    }
-    if !bytes.starts_with(signature) {
-        return Err(ToolError::invalid_input(
-            "the picture is not the type it says",
-        ));
-    }
-    Ok(ShareImage {
-        mime_type: image.mime_type.clone(),
-        data: image.data.clone(),
-    })
-}
-
 fn cloud_error(e: CloudError) -> ToolError {
     if e.needs_sign_in() {
         ToolError::permission_denied("Sign in to Tessera to share.")
@@ -317,22 +235,6 @@ impl ShareService {
         self.cloud.setup(id).await.map_err(link_error)
     }
 
-    pub async fn chart(&self, input: &ShareChartInput) -> Result<ShareLink, ToolError> {
-        self.ready()?;
-        let image = checked_image(&input.image)?;
-        let share = NewShare {
-            title: chart_title(input.instrument.as_deref(), input.timeframe.as_deref()),
-            body: ShareBody::Chart {
-                image,
-                width: input.image.width,
-                height: input.image.height,
-            },
-        };
-        let link = self.create(&share).await?;
-        tracing::info!(share = %link.id, "chart shared");
-        Ok(link)
-    }
-
     pub async fn list(&self) -> Result<ShareListOutput, ToolError> {
         if !self.cloud.available() {
             return Ok(ShareListOutput {
@@ -376,7 +278,6 @@ impl RuntimeModule for ShareModule {
     }
 
     fn register_tools(&self, r: &mut ToolRegistry) -> Result<(), RegistryError> {
-        r.register(ChartTool(Arc::clone(&self.shares)))?;
         r.register(ListTool(Arc::clone(&self.shares)))?;
         r.register(DeleteTool(Arc::clone(&self.shares)))?;
         r.register(PreviewConversationTool(Arc::clone(&self.desk)))?;
@@ -390,7 +291,6 @@ impl RuntimeModule for ShareModule {
 
 pub fn ts_exports() -> TsExports {
     TsExports::new("tessera-runtime (share)")
-        .tool::<ShareChartInput, ShareLink>("share.chart")
         .tool::<ShareListInput, ShareListOutput>("share.list")
         .tool::<ShareDeleteInput, ShareDeleteOutput>("share.delete")
         .tool::<ShareConversationInput, SharedConversation>("share.preview_conversation")
@@ -398,27 +298,6 @@ pub fn ts_exports() -> TsExports {
         .tool::<ShareSetupInput, ShareLink>("share.setup")
         .tool::<ShareOpenInput, SharedItem>("share.open")
         .tool::<ShareAddInput, ShareAddOutput>("share.add")
-}
-
-struct ChartTool(Arc<ShareService>);
-
-#[async_trait]
-impl Tool for ChartTool {
-    type Input = ShareChartInput;
-    type Output = ShareLink;
-
-    fn meta(&self) -> ToolMeta {
-        ToolMeta::new("share.chart", "Share a chart", RiskTier::Modify)
-            .description("Uploads the user's redacted picture of a chart to Tessera Cloud and answers an unlisted link that opens signed out: the picture, its instrument and timeframe, and the Tessera mark, never the account. Only the signed-in owner can list or delete it (share.list, share.delete).")
-            .user_only()
-            .rate_limit(CREATE_RATE)
-            .redact(&["image"])
-            .timeout_ms(100_000)
-    }
-
-    async fn call(&self, _ctx: &ToolCtx, input: ShareChartInput) -> Result<ShareLink, ToolError> {
-        self.0.chart(&input).await
-    }
 }
 
 struct ListTool(Arc<ShareService>);
@@ -453,7 +332,9 @@ impl Tool for DeleteTool {
 
     fn meta(&self) -> ToolMeta {
         ToolMeta::new("share.delete", "Delete a shared link", RiskTier::Modify)
-            .description("Takes down one of the user's shared links: its page and picture stop opening for anyone.")
+            .description(
+                "Takes down one of the user's shared links: its page stops opening for anyone.",
+            )
             .user_only()
     }
 

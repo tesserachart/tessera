@@ -1,7 +1,7 @@
 import type { ShareSetupInput } from '@tessera/protocol';
-import type { Share, ShareFlow } from './store.ts';
+import type { LinkShare, Share, ShareFlow } from './store.ts';
 
-export const NOT_ON_SCREEN = 'This chart isn’t on screen. Show it, then share again.';
+export const NOT_ON_SCREEN = 'This chart isn’t on screen. Show it, then try again.';
 export const IN_THE_PICTURE =
   'Orders, positions and P/L are left out. Drawings, notes and indicators on the chart are in the picture.';
 export const NOTHING_SHARED_YET = 'Nothing is shared until you create a link.';
@@ -31,7 +31,7 @@ function setupWord(setup: ShareSetupInput): SetupWord {
 export function shareTitle(share: Share): string {
   switch (share.subject) {
     case 'chart':
-      return 'Share chart';
+      return 'Copy chart picture';
     case 'conversation':
       return 'Share conversation';
     case 'setup':
@@ -40,6 +40,7 @@ export function shareTitle(share: Share): string {
 }
 
 export function failedWords(share: Share): string {
+  if (share.subject === 'chart') return 'The chart couldn’t be pictured. Try again in a moment.';
   const what = share.subject === 'setup' ? setupWord(share.setup) : share.subject;
   return `The ${what} couldn’t be shared. Try again in a moment.`;
 }
@@ -48,7 +49,7 @@ function readyLines(share: Share, canLink: boolean): string[] {
   const after = canLink ? [NOTHING_SHARED_YET] : [];
   switch (share.subject) {
     case 'chart':
-      return [IN_THE_PICTURE, ...after];
+      return [IN_THE_PICTURE];
     case 'conversation':
       return [LEFT_OUT_OF_CONVERSATION, ...after];
     case 'setup': {
@@ -58,10 +59,8 @@ function readyLines(share: Share, canLink: boolean): string[] {
   }
 }
 
-function sharedLine(share: Share): string {
+function sharedLine(share: LinkShare): string {
   switch (share.subject) {
-    case 'chart':
-      return `Anyone with the link can see this picture. ${NOT_LISTED}`;
     case 'conversation':
       return `Anyone with the link can read this conversation. ${NOT_LISTED}`;
     case 'setup':

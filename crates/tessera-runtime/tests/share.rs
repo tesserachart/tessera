@@ -12,7 +12,7 @@ use tessera_core::{Origin, Timestamp};
 use tessera_protocol::agent::{
     AgentEvent, AgentEventEnvelope, AgentSessionStatus, AgentSessionSummary, TurnEnd,
 };
-use tessera_protocol::tools::{RiskTier, SessionMode, ToolOutcome};
+use tessera_protocol::tools::{RiskTier, SessionMode, ToolErrorCode, ToolOutcome};
 use tessera_runtime::modules::share::ShareCloud;
 use tessera_runtime::{Runtime, RuntimeConfig};
 use tessera_testkit::Fakes;
@@ -20,7 +20,7 @@ use tessera_tools::{Invoker, SessionPolicy};
 
 mod common;
 
-use common::{call, call_user, try_call};
+use common::{call, call_user, try_call, try_call_code};
 
 const BASE: &str = "https://account.example.test";
 
@@ -487,6 +487,19 @@ async fn an_indicator_template_and_workspace_travel_by_their_settings_into_anoth
         .collect();
     let unique: std::collections::HashSet<&String> = names.iter().collect();
     assert_eq!(unique.len(), names.len(), "{names:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_tool_publishes_a_picture_of_a_chart() {
+    let cloud = Arc::new(Cloud::default());
+    let (_a, inv) = tessera(Arc::clone(&cloud) as Arc<dyn ShareCloud>).await;
+    let picture =
+        json!({"image": {"type": "image/png", "data": "iVBORw0KGgo=", "width": 16, "height": 9}});
+    assert_eq!(
+        try_call_code(&inv, &Origin::User, "share.chart", picture).await,
+        Err(ToolErrorCode::UnknownTool)
+    );
+    assert!(cloud.made.lock().unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

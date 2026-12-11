@@ -1,7 +1,11 @@
-import type { ShareImageInput } from '@tessera/protocol';
 import { blobOf } from '../feedback/capture.ts';
 
 const PNG = 'image/png';
+
+export interface PictureData {
+  type: string;
+  data: string;
+}
 
 function bytesOf(base64: string): Uint8Array<ArrayBuffer> {
   const raw = atob(base64);
@@ -25,11 +29,11 @@ async function asPng(picture: Blob): Promise<Blob> {
   }
 }
 
-function pngOf(image: Pick<ShareImageInput, 'type' | 'data'>): Promise<Blob> {
+function pngOf(image: PictureData): Promise<Blob> {
   const picture = new Blob([bytesOf(image.data)], { type: image.type });
   return image.type === PNG ? Promise.resolve(picture) : asPng(picture);
 }
 
-export function copyPicture(image: Pick<ShareImageInput, 'type' | 'data'>): Promise<void> {
+export function copyPicture(image: PictureData): Promise<void> {
   return navigator.clipboard.write([new ClipboardItem({ [PNG]: pngOf(image) })]);
 }

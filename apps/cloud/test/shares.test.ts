@@ -8,7 +8,6 @@ const ADA = { subject: 'idp_ada', email: 'ada@example.com', emailVerified: true,
 const BEA = { subject: 'idp_bea', email: 'bea@example.com', emailVerified: true, name: 'Bea' };
 
 const PNG = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]);
-const PNG_BASE64 = btoa(String.fromCharCode(...PNG));
 
 let db: D1Database;
 let dispose: () => Promise<void>;
@@ -45,14 +44,6 @@ async function signIn(code: string): Promise<{ token: string; userId: string; en
   const account = await me.json<{ entitlements: string[] }>();
   return { token: session.access_token, userId: session.account.user.id, entitlements: account.entitlements };
 }
-
-const chart = {
-  kind: 'chart',
-  title: 'NQZ6 · 5m',
-  image: { type: 'image/png', data: PNG_BASE64 },
-  width: 1600,
-  height: 900,
-};
 
 const conversation = {
   kind: 'conversation',
@@ -155,7 +146,7 @@ interface Shared {
   created_at: string;
 }
 
-async function share(token: string, body: unknown = chart): Promise<Shared> {
+async function share(token: string, body: unknown = indicator): Promise<Shared> {
   const response = await call('/v1/shares', 'POST', token, body);
   expect(response.status).toBe(201);
   return response.json();
@@ -177,31 +168,87 @@ function analystSays(answer: string, extra: Partial<Record<string, unknown>> = {
   };
 }
 
-describe('sharing a chart', () => {
-  it('gives a short link whose page shows the chart signed out, with the Tessera mark and no account', async () => {
+async function oldChart(userId: string): Promise<string> {
+  const id = shareId();
+  await db
+    .prepare(
+      `INSERT INTO shares (id, user_id, kind, title, body_type, width, height, created_at)
+       VALUES (?1, ?2, 'chart', 'NQZ6 · 5m', 'image/png', 1600, 900, ?3)`,
+    )
+    .bind(id, userId, NOW.toISOString())
+    .run();
+  bodies.kept.set(id, { bytes: PNG, type: 'image/png' });
+  return id;
+}
+
+describe('a picture of a chart', () => {
+  it('is never taken: the Cloud refuses it and keeps nothing', async () => {
+    const chart = {
+      kind: 'chart',
+      title: 'NQZ6 · 5m',
+      image: { type: 'image/png', data: btoa(String.fromCharCode(...PNG)) },
+      width: 1600,
+      height: 900,
+    };
+    expect((await call('/v1/shares', 'POST', undefined, chart)).status).toBe(401);
+    const { token } = await signIn('code-ada');
+    const refused = await call('/v1/shares', 'POST', token, chart);
+    expect(refused.status).toBe(400);
+    expect(await refused.json()).toEqual({ error: 'bad_request' });
+    expect(bodies.kept.size).toBe(0);
+    expect(await (await call('/v1/shares', 'GET', token)).json()).toEqual({ shares: [] });
+  });
+
+  it('shared before opens as a plain page saying it is no longer available, and its picture never opens', async () => {
+    const { userId } = await signIn('code-ada');
+    const url = `https://account.test/s/${await oldChart(userId)}`;
+
+    const response = await app.request(url);
+    expect(response.status).toBe(410);
+    expect(response.headers.get('x-robots-tag')).toBe('noindex, nofollow, noarchive');
+    expect(response.headers.get('cache-control')).toBe('no-store');
+    const text = await response.text();
+    expect(text).toContain('This chart is no longer available');
+    expect(text).not.toContain('/image');
+    expect(text).not.toContain('og:image');
+    expect(text).not.toContain('NQZ6');
+
+    for (const path of [`${url}/image`, `${url}/setup`]) {
+      const other = await app.request(path);
+      expect(other.status, path).toBe(404);
+      expect(other.headers.get('content-type'), path).not.toMatch(/^image\//);
+    }
+  });
+
+  it('shared before stays the owner’s to see and delete, and deleting it drops the picture', async () => {
+    const ada = await signIn('code-ada');
+    const id = await oldChart(ada.userId);
+    const listed = await (await call('/v1/shares', 'GET', ada.token)).json<{ shares: Shared[] }>();
+    expect(listed.shares).toMatchObject([{ id, kind: 'chart' }]);
+
+    expect((await call(`/v1/shares/${id}`, 'DELETE', ada.token)).status).toBe(204);
+    expect(bodies.kept.size).toBe(0);
+    expect((await app.request(`https://account.test/s/${id}`)).status).toBe(404);
+  });
+});
+
+describe('shared links', () => {
+  it('give a short link that opens signed out with the Tessera mark and no account', async () => {
     const { token } = await signIn('code-ada');
     const shared = await share(token);
     expect(shared.url).toBe(`https://account.test/s/${shared.id}`);
     expect(isShareId(shared.id)).toBe(true);
-    expect(shared).toMatchObject({ kind: 'chart', title: 'NQZ6 · 5m', created_at: NOW.toISOString() });
+    expect(shared).toMatchObject({ kind: 'indicator', title: 'RSI', created_at: NOW.toISOString() });
 
     const text = await page(shared.url);
     expect(text).toContain('/assets/wordmark.svg');
-    expect(text).toContain(`${shared.url}/image`);
-    expect(text).toContain('<div class="frame" style="--w:1600px;--ratio:1.7778"><h1>NQZ6 · 5m</h1>');
     for (const secret of ['ada@example.com', 'Ada Lovelace', 'idp_ada', 'Sign out']) expect(text).not.toContain(secret);
-
-    const image = await app.request(`${shared.url}/image`);
-    expect(image.status).toBe(200);
-    expect(image.headers.get('content-type')).toBe('image/png');
-    expect(new Uint8Array(await image.arrayBuffer())).toEqual(PNG);
-    expect((await app.request(`${shared.url}/setup`)).status).toBe(404);
   });
 
-  it('keeps the page and the image out of search and caches', async () => {
+  it('keep the page and the settings out of search and caches', async () => {
     const { token } = await signIn('code-ada');
     const shared = await share(token);
-    for (const path of [shared.url, `${shared.url}/image`]) {
+    for (const path of [shared.url, `${shared.url}/setup`]) {
       const response = await app.request(path);
       expect(response.headers.get('x-robots-tag')).toBe('noindex, nofollow, noarchive');
       expect(response.headers.get('cache-control')).toBe('no-store');
@@ -210,12 +257,12 @@ describe('sharing a chart', () => {
     expect(await page(shared.url)).toContain('content="noindex, nofollow, noarchive"');
   });
 
-  it('lists only the owner’s own links, newest first', async () => {
+  it('list only the owner’s own links, newest first', async () => {
     const ada = await signIn('code-ada');
     const bea = await signIn('code-bea');
     const first = await share(ada.token);
     const theirs = await share(bea.token);
-    const second = await share(ada.token, { ...chart, title: 'ESZ6 · 1m' });
+    const second = await share(ada.token, template);
     const listed = await (await call('/v1/shares', 'GET', ada.token)).json<{ shares: Shared[] }>();
     const ids = listed.shares.map((s) => s.id);
     expect(ids).toHaveLength(2);
@@ -223,7 +270,7 @@ describe('sharing a chart', () => {
     expect(ids).not.toContain(theirs.id);
   });
 
-  it('kills the link and the image when the owner deletes it, and only the owner can', async () => {
+  it('die when the owner deletes them, and only the owner can', async () => {
     const ada = await signIn('code-ada');
     const bea = await signIn('code-bea');
     const shared = await share(ada.token);
@@ -235,12 +282,12 @@ describe('sharing a chart', () => {
     const gone = await app.request(shared.url);
     expect(gone.status).toBe(404);
     expect(gone.headers.get('x-robots-tag')).toBe('noindex, nofollow, noarchive');
-    expect((await app.request(`${shared.url}/image`)).status).toBe(404);
+    expect((await app.request(`${shared.url}/setup`)).status).toBe(404);
     expect(bodies.kept.size).toBe(0);
     expect((await call(`/v1/shares/${shared.id}`, 'DELETE', ada.token)).status).toBe(404);
   });
 
-  it('has no listing anywhere: unknown and malformed links are not found', async () => {
+  it('have no listing anywhere: unknown and malformed links are not found', async () => {
     const { token } = await signIn('code-ada');
     await share(token);
     for (const path of ['/s', '/s/', `/s/${shareId()}`, `/s/${shareId()}/setup`, '/s/..%2Fadmin', '/s/short']) {
@@ -249,29 +296,27 @@ describe('sharing a chart', () => {
     expect((await call('/v1/shares', 'GET')).status).toBe(401);
   });
 
-  it('takes a share only signed in and with a real picture', async () => {
-    expect((await call('/v1/shares', 'POST', undefined, chart)).status).toBe(401);
+  it('are taken only signed in and well formed', async () => {
+    expect((await call('/v1/shares', 'POST', undefined, indicator)).status).toBe(401);
     const { token } = await signIn('code-ada');
-    const notPng = { ...chart, image: { type: 'image/png', data: btoa('<svg onload=alert(1)>') } };
-    expect((await call('/v1/shares', 'POST', token, notPng)).status).toBe(400);
-    expect((await call('/v1/shares', 'POST', token, { ...chart, kind: 'conversation' })).status).toBe(400);
-    expect((await call('/v1/shares', 'POST', token, { ...chart, title: '' })).status).toBe(400);
+    expect((await call('/v1/shares', 'POST', token, { ...indicator, kind: 'conversation' })).status).toBe(400);
+    expect((await call('/v1/shares', 'POST', token, { ...indicator, title: '' })).status).toBe(400);
     expect(bodies.kept.size).toBe(0);
   });
 
-  it('offers sharing to every account on a Cloud with somewhere to keep the pictures', async () => {
+  it('are offered to every account on a Cloud with somewhere to keep them', async () => {
     expect((await signIn('code-ada')).entitlements).toContain('share');
     expect((await signIn('code-bea')).entitlements).toContain('share');
 
     app = testApp(db, new FakeIdentity({ 'code-ada': ADA }), { shares: null });
     const off = await signIn('code-ada');
     expect(off.entitlements).not.toContain('share');
-    expect((await call('/v1/shares', 'POST', off.token, chart)).status).toBe(503);
+    expect((await call('/v1/shares', 'POST', off.token, conversation)).status).toBe(503);
     expect((await call('/v1/shares', 'POST', off.token, indicator)).status).toBe(503);
     expect(await (await call('/v1/shares', 'GET', off.token)).json()).toEqual({ shares: [] });
   });
 
-  it('keeps a bounded number of links per account, and takes another once one is deleted', async () => {
+  it('are kept to a bounded number per account, and another is taken once one is deleted', async () => {
     const ada = await signIn('code-ada');
     const bea = await signIn('code-bea');
     const kept = Array.from({ length: MAX_SHARES_KEPT - 1 }, () => shareId());
@@ -287,17 +332,17 @@ describe('sharing a chart', () => {
     );
     const last = await share(ada.token);
 
-    const over = await call('/v1/shares', 'POST', ada.token, chart);
+    const over = await call('/v1/shares', 'POST', ada.token, indicator);
     expect(over.status).toBe(429);
     expect(await over.json()).toEqual({ error: 'share_limit' });
     expect(bodies.kept.size).toBe(1);
-    expect((await call('/v1/shares', 'POST', bea.token, chart)).status).toBe(201);
+    expect((await call('/v1/shares', 'POST', bea.token, indicator)).status).toBe(201);
 
     expect((await call(`/v1/shares/${last.id}`, 'DELETE', ada.token)).status).toBe(204);
-    expect((await call('/v1/shares', 'POST', ada.token, chart)).status).toBe(201);
+    expect((await call('/v1/shares', 'POST', ada.token, indicator)).status).toBe(201);
   });
 
-  it('makes ids that are short, unguessable and url-safe', () => {
+  it('have ids that are short, unguessable and url-safe', () => {
     const ids = new Set(Array.from({ length: 2000 }, shareId));
     expect(ids.size).toBe(2000);
     for (const id of ids) expect(isShareId(id)).toBe(true);
@@ -516,7 +561,7 @@ describe('sharing an indicator, a template or a workspace', () => {
 describe('every share page', () => {
   it('carries the mark, a way to try Tessera and noindex, and nothing about the owner', async () => {
     const { token } = await signIn('code-ada');
-    for (const body of [chart, conversation, ...SETUPS]) {
+    for (const body of [conversation, ...SETUPS]) {
       const shared = await share(token, body);
       const response = await app.request(shared.url);
       expect(response.headers.get('x-robots-tag')).toBe('noindex, nofollow, noarchive');

@@ -39,7 +39,11 @@ const cloud = spawn(
   ],
   { cwd: repo, stdio: ['ignore', 'pipe', 'inherit'] },
 );
-const { cloud: cloudUrl, tester } = await firstJsonLine<{ cloud: string; tester: string }>(
+const {
+  cloud: cloudUrl,
+  tester,
+  chartBefore,
+} = await firstJsonLine<{ cloud: string; tester: string; chartBefore: string }>(
   cloud,
   (v) => typeof v.cloud === 'string',
 );
@@ -367,49 +371,63 @@ try {
     .catch(() => undefined);
   await chartMenu();
   await shot('chart-menu');
-  const offered = await page.getByRole('menuitem', { name: 'Share chart…' }).isVisible();
+  const offered = await page.getByRole('menuitem', { name: 'Copy chart picture…' }).isVisible();
+  const sharesChart = await page.getByRole('menuitem', { name: 'Share chart…' }).isVisible();
 
   if (scene === 'main') {
     await page.keyboard.press('Escape');
     await menusOnMain();
   } else {
-    expectThat(offered, 'the chart menu offers Share chart…');
+    expectThat(offered && !sharesChart, 'the chart menu offers Copy chart picture… and no Share chart…');
     await page.keyboard.press('Escape');
+    const listedBefore = (await tool<Listed>('share.list', {})).shares.length;
     await page.keyboard.press('Control+Shift+S');
-    const chartDialog = page.getByRole('dialog', { name: 'Share chart' });
+    const chartDialog = page.getByRole('dialog', { name: 'Copy chart picture' });
     expectThat(
       await chartDialog.waitFor({ timeout: 10_000 }).then(
         () => true,
         () => false,
       ),
-      '⌘⇧S opens Share chart on the active chart',
+      '⌘⇧S opens Copy chart picture on the active chart',
     );
-    const chart = await createLink('Share chart', async () => {
-      await sleep(500);
-      await shot('share-ready');
-      await chartDialog.getByRole('button', { name: 'Copy picture' }).click();
-      await chartDialog.getByRole('button', { name: 'Copied' }).waitFor({ timeout: 20_000 });
-      const copied = await page.evaluate(async () => {
-        const items = await navigator.clipboard.read();
-        const item = items[0];
-        if (!item?.types.includes('image/png')) return null;
-        const bytes = new Uint8Array(await (await item.getType('image/png')).arrayBuffer());
-        return Array.from(bytes);
-      });
-      expectThat(copied !== null && copied.length > 1000, 'Copy picture puts a PNG on the clipboard');
-      if (copied) writeFileSync(join(dir, 'copied-picture.png'), Uint8Array.from(copied));
-    });
-    links.chart = chart.url;
+    const copy = chartDialog.getByRole('button', { name: 'Copy picture' });
+    await copy.waitFor({ timeout: 60_000 });
+    await until('the picture', async () => ((await copy.isDisabled()) ? null : true));
     await sleep(500);
-    await shot('shared-dialog');
-    const chartPage = await pageIsClean(chart.url, 'shared-page');
-    expectThat(chartPage.includes(`src="${chart.url}/image"`), 'the chart page shows the picture');
-    const image = await fetch(`${chart.url}/image`);
-    const bytes = new Uint8Array(await image.arrayBuffer());
-    writeFileSync(join(dir, 'shared-image.png'), bytes);
-    expectThat(image.ok && bytes.length > 1000, `the picture opens signed out (${String(bytes.length)} bytes)`);
-    await chart.dialog.getByRole('button', { name: 'Done' }).click();
-    await chart.dialog.waitFor({ state: 'detached' });
+    await shot('share-ready');
+    expectThat(
+      (await chartDialog.getByRole('button', { name: 'Create link' }).count()) === 0,
+      'signed in with sharing on, the chart picture offers no link',
+    );
+    await copy.click();
+    await chartDialog.getByRole('button', { name: 'Copied' }).waitFor({ timeout: 20_000 });
+    const copied = await page.evaluate(async () => {
+      const items = await navigator.clipboard.read();
+      const item = items[0];
+      if (!item?.types.includes('image/png')) return null;
+      const bytes = new Uint8Array(await (await item.getType('image/png')).arrayBuffer());
+      return Array.from(bytes);
+    });
+    expectThat(copied !== null && copied.length > 1000, 'Copy picture puts a PNG on the clipboard');
+    if (copied) writeFileSync(join(dir, 'copied-picture.png'), Uint8Array.from(copied));
+    await chartDialog.getByRole('button', { name: 'Close' }).click();
+    await chartDialog.waitFor({ state: 'detached' });
+    expectThat(
+      (await tool<Listed>('share.list', {})).shares.length === listedBefore,
+      'copying the picture shares nothing',
+    );
+
+    const before = await openSignedOut(chartBefore, 'chart-shared-before');
+    expectThat(before.status === 410, `a chart link shared before answers 410 (${String(before.status)})`);
+    expectThat(before.text.includes('This chart is no longer available'), 'it says the chart is no longer available');
+    expectThat(!before.text.includes('/image') && !before.text.includes('og:image'), 'it carries no picture');
+    const beforeImage = await fetch(`${chartBefore}/image`);
+    expectThat(
+      beforeImage.status === 404 && !(beforeImage.headers.get('content-type') ?? '').startsWith('image/'),
+      'its picture never opens',
+    );
+    const beforePhone = await openSignedOut(chartBefore, 'chart-shared-before-phone', PHONE);
+    expectThat(!beforePhone.sideways, 'the no-longer-available page fits a phone');
 
     await tool('settings.set', { key: 'agent.providers', value: { 'claude-code': { enabled: true, binaryPath: STAND_IN } } });
     await tool('agent.list_providers', { recheck: true });
@@ -598,7 +616,7 @@ try {
     const listed = await tool<Listed>('share.list', {});
     save('share-list', listed);
     expectThat(
-      ['chart', 'conversation', 'indicator', 'template', 'layout'].every((k) => listed.shares.some((s) => s.kind === k)),
+      ['conversation', 'indicator', 'template', 'layout'].every((k) => listed.shares.some((s) => s.kind === k)),
       'share.list holds one link of every kind',
     );
     const confirm = page.getByRole('alertdialog').or(page.getByRole('dialog', { name: 'Delete this link?' }));
@@ -620,7 +638,6 @@ try {
     for (const [kind, url] of Object.entries(links)) {
       expectThat((await fetch(url)).status === 404, `the deleted ${kind} link no longer opens`);
     }
-    expectThat((await fetch(`${links.chart}/image`)).status === 404, 'the deleted picture no longer opens');
     for (const kind of ['indicator', 'template', 'layout']) {
       expectThat((await fetch(`${links[kind]}/setup`)).status === 404, `the deleted ${kind} settings no longer open`);
     }

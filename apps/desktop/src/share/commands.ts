@@ -2,22 +2,22 @@ import type { Command } from '../commands/registry.ts';
 import { SHARE_KEY } from '../shell/keys.ts';
 import { activeChartTarget } from '../workspace/controller.ts';
 import { askForSharedLink } from './open.ts';
-import { shareChart } from './store.ts';
+import { copyChartPicture } from './store.ts';
 
-const SHARE_CHART = 'chart.share';
+const COPY_CHART_PICTURE = 'chart.copyPicture';
 const OPEN_SHARED_LINK = 'share.openLink';
 
-export function shareChartCommand(): Command {
+export function copyChartPictureCommand(): Command {
   return {
-    id: SHARE_CHART,
-    title: 'Share chart…',
+    id: COPY_CHART_PICTURE,
+    title: 'Copy chart picture…',
     group: 'Chart',
-    keywords: ['share', 'picture', 'screenshot', 'image', 'copy', 'link', 'export'],
+    keywords: ['picture', 'screenshot', 'image', 'copy', 'clipboard', 'export', 'share'],
     shortcut: SHARE_KEY,
     when: () => activeChartTarget() !== null,
     run: () => {
       const target = activeChartTarget();
-      if (target) void shareChart(target);
+      if (target) void copyChartPicture(target);
     },
   };
 }

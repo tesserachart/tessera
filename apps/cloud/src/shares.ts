@@ -1,9 +1,6 @@
 import { z } from 'zod';
 
-import { decodedBytes } from './feedback.ts';
-
 export const MAX_SHARE_BYTES = 12 * 1024 * 1024;
-const MAX_SHARE_IMAGE_BYTES = 8 * 1024 * 1024;
 const MAX_CONVERSATION_BYTES = 1024 * 1024;
 const MAX_SETUP_BYTES = 512 * 1024;
 export const MAX_SHARES_KEPT = 200;
@@ -19,10 +16,8 @@ const SETUP_KINDS = ['indicator', 'template', 'layout'] as const;
 export type SetupKind = (typeof SETUP_KINDS)[number];
 export type ShareKind = 'chart' | 'conversation' | SetupKind;
 
-const ImageType = z.enum(['image/png', 'image/jpeg']);
-export type ImageType = z.infer<typeof ImageType>;
 const JSON_BODY = 'application/json';
-export type BodyType = ImageType | typeof JSON_BODY;
+export type BodyType = typeof JSON_BODY;
 
 const Title = z.string().trim().min(1).max(120);
 const words = (max: number) => z.string().max(max);
@@ -77,14 +72,6 @@ const SetupDisplay = z.object({
 });
 type SetupDisplay = z.infer<typeof SetupDisplay>;
 
-const ChartRequest = z.object({
-  kind: z.literal('chart'),
-  title: Title,
-  image: z.object({ type: ImageType, data: z.base64().min(4) }),
-  width: z.int().min(1).max(16384),
-  height: z.int().min(1).max(16384),
-});
-
 const ConversationRequest = z.object({
   kind: z.literal('conversation'),
   title: Title,
@@ -101,7 +88,6 @@ function setupRequest<K extends SetupKind>(kind: K) {
 }
 
 export const ShareRequest = z.discriminatedUnion('kind', [
-  ChartRequest,
   ConversationRequest,
   setupRequest('indicator'),
   setupRequest('template'),
@@ -121,26 +107,21 @@ interface Shared {
 }
 
 type DocumentKind = Exclude<ShareKind, 'chart'>;
-export type ChartShare = Shared & { kind: 'chart'; bodyType: ImageType; width: number; height: number };
-export type DocumentShare = { [K in DocumentKind]: Shared & { kind: K; bodyType: typeof JSON_BODY } }[DocumentKind];
+type RetiredChartShare = Shared & { kind: 'chart' };
+export type DocumentShare = { [K in DocumentKind]: Shared & { kind: K; bodyType: BodyType } }[DocumentKind];
 export type ConversationShare = Extract<DocumentShare, { kind: 'conversation' }>;
 export type SetupShare = Extract<DocumentShare, { kind: SetupKind }>;
-export type Share = ChartShare | DocumentShare;
+export type Share = RetiredChartShare | DocumentShare;
 
 export interface ShareBody {
   bytes: Uint8Array;
   type: BodyType;
 }
 
-export type Refusal = 'too_large' | 'bad_request';
+type Refusal = 'too_large';
 
 export function bodyOf(request: ShareRequest): ShareBody | Refusal {
   switch (request.kind) {
-    case 'chart': {
-      if (decodedBytes(request.image.data) > MAX_SHARE_IMAGE_BYTES) return 'too_large';
-      const bytes = decoded(request.image.data);
-      return isImageOf(bytes, request.image.type) ? { bytes, type: request.image.type } : 'bad_request';
-    }
     case 'conversation':
       return jsonBody({ conversation: request.conversation }, MAX_CONVERSATION_BYTES);
     case 'indicator':
@@ -155,11 +136,7 @@ function jsonBody(document: object, max: number): ShareBody | Refusal {
   return bytes.byteLength > max ? 'too_large' : { bytes, type: JSON_BODY };
 }
 
-export function newShare(request: ShareRequest, shared: Shared): Share {
-  if (request.kind === 'chart') {
-    const { image, width, height } = request;
-    return { ...shared, kind: 'chart', bodyType: image.type, width, height };
-  }
+export function newShare(request: ShareRequest, shared: Shared): DocumentShare {
   return { ...shared, kind: request.kind, bodyType: JSON_BODY };
 }
 
@@ -213,21 +190,6 @@ export function shareId(): string {
     }
   }
   return id;
-}
-
-function decoded(base64: string): Uint8Array {
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
-  return bytes;
-}
-
-const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-const JPEG_SIGNATURE = [0xff, 0xd8, 0xff];
-
-function isImageOf(bytes: Uint8Array, type: ImageType): boolean {
-  const signature = type === 'image/png' ? PNG_SIGNATURE : JPEG_SIGNATURE;
-  return signature.every((b, i) => bytes[i] === b);
 }
 
 export function shareUrl(origin: string, id: string): string {

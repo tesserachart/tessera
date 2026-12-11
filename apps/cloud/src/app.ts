@@ -212,7 +212,6 @@ export function createApp<Bindings extends object>(services: (env: Bindings) => 
     if (!request.success) return c.json({ error: 'bad_request' }, 400);
     const body = bodyOf(request.data);
     if (body === 'too_large') return c.json({ error: 'too_large' }, 413);
-    if (body === 'bad_request') return c.json({ error: 'bad_request' }, 400);
     const share = newShare(request.data, {
       id: shareId(),
       userId: c.var.user.id,

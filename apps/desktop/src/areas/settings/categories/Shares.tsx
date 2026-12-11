@@ -6,7 +6,7 @@ import { openExternal } from '../../../app/host.ts';
 import { useNow } from '../../../app/runtimeContext.ts';
 import { attempt, useToolValue } from '../../../app/tools.ts';
 import { screenWords } from '../../../shell/deskWords.ts';
-import { canShare, NOTHING_SHARED, shareRowWords } from '../../../share/model.ts';
+import { canShare, NOTHING_SHARED, shareRowWords, stillOpens } from '../../../share/model.ts';
 import { SHARE_LIST } from '../../../share/store.ts';
 import { useDisplayZone } from '../../../state/timeZone.ts';
 import { Section } from '../parts.tsx';
@@ -30,21 +30,25 @@ function ShareRow({ share, zone, now }: { share: ShareLink; zone: string; now: n
       label={share.title}
       help={why ?? shareRowWords(share, zone, now)}
     >
-      <Button
-        size="s"
-        variant="quiet"
-        onClick={() =>
-          void navigator.clipboard
-            .writeText(share.url)
-            .then(() => setCopied(true))
-            .catch(() => undefined)
-        }
-      >
-        {copied ? 'Copied' : 'Copy link'}
-      </Button>
-      <Button size="s" variant="quiet" onClick={() => void openExternal(share.url)}>
-        Open
-      </Button>
+      {stillOpens(share) ? (
+        <>
+          <Button
+            size="s"
+            variant="quiet"
+            onClick={() =>
+              void navigator.clipboard
+                .writeText(share.url)
+                .then(() => setCopied(true))
+                .catch(() => undefined)
+            }
+          >
+            {copied ? 'Copied' : 'Copy link'}
+          </Button>
+          <Button size="s" variant="quiet" onClick={() => void openExternal(share.url)}>
+            Open
+          </Button>
+        </>
+      ) : null}
       <Button size="s" variant="destructive" onClick={() => setAsking(true)}>
         Delete
       </Button>

@@ -1,11 +1,10 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use tessera_cloud::{SetupBody, ShareBody};
 use tessera_protocol::tools::ToolErrorCode;
 
 use super::*;
-
-const PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUg==";
 
 #[derive(Default)]
 struct FakeCloud {
@@ -83,33 +82,26 @@ fn service() -> (Arc<ShareService>, Arc<FakeCloud>) {
     )
 }
 
-fn chart(data: &str, mime_type: &str) -> ShareChartInput {
-    ShareChartInput {
-        image: ShareImageInput {
-            mime_type: mime_type.into(),
-            data: data.into(),
-            width: 1600,
-            height: 900,
-        },
-        instrument: Some("NQZ6.CME".into()),
-        timeframe: Some("5m".into()),
+fn indicator(title: &str) -> NewShare {
+    NewShare {
+        title: title.into(),
+        body: ShareBody::Indicator(SetupBody {
+            display: serde_json::json!({"name": title}),
+            setup: serde_json::json!({"kind": "indicator"}),
+        }),
     }
 }
 
 #[tokio::test]
-async fn a_chart_is_shared_listed_and_deleted() {
+async fn a_link_is_shared_listed_and_deleted() {
     let (s, cloud) = service();
-    let link = s.chart(&chart(PNG_BASE64, "image/png")).await.unwrap();
-    assert_eq!(link.title, "NQZ6.CME · 5m");
+    let link = s.create(&indicator("RSI")).await.unwrap();
+    assert_eq!(link.title, "RSI");
     assert_eq!(
         link.url,
         format!("https://account.example.test/s/{}", link.id)
     );
-    let sent = cloud.sent.lock().unwrap()[0].clone();
-    let ShareBody::Chart { width, height, .. } = sent.body else {
-        panic!("{sent:?}");
-    };
-    assert_eq!((sent.kind(), width, height), ("chart", 1600, 900));
+    assert_eq!(cloud.sent.lock().unwrap()[0].kind(), "indicator");
 
     let listed = s.list().await.unwrap();
     assert!(listed.available);
@@ -132,7 +124,7 @@ async fn a_chart_is_shared_listed_and_deleted() {
 async fn signed_out_nothing_is_sent_and_the_list_says_sharing_is_off() {
     let (s, cloud) = service();
     cloud.signed_out.store(true, Ordering::SeqCst);
-    let e = s.chart(&chart(PNG_BASE64, "image/png")).await.unwrap_err();
+    let e = s.create(&indicator("RSI")).await.unwrap_err();
     assert_eq!(e.message, "Sign in to Tessera to share.");
     assert!(cloud.sent.lock().unwrap().is_empty());
     let listed = s.list().await.unwrap();
@@ -140,27 +132,10 @@ async fn signed_out_nothing_is_sent_and_the_list_says_sharing_is_off() {
 }
 
 #[tokio::test]
-async fn only_a_real_picture_goes() {
-    let (s, cloud) = service();
-    for (data, mime_type) in [
-        (PNG_BASE64, "image/svg+xml"),
-        ("PHN2ZyBvbmxvYWQ9YWxlcnQoMSk+", "image/png"),
-        (PNG_BASE64, "image/jpeg"),
-        ("not base64!", "image/png"),
-    ] {
-        assert!(
-            s.chart(&chart(data, mime_type)).await.is_err(),
-            "{mime_type} {data}"
-        );
-    }
-    assert!(cloud.sent.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
 async fn an_unreachable_cloud_says_so_in_plain_words() {
     let (s, cloud) = service();
     cloud.down.store(true, Ordering::SeqCst);
-    let e = s.chart(&chart(PNG_BASE64, "image/png")).await.unwrap_err();
+    let e = s.create(&indicator("RSI")).await.unwrap_err();
     assert_eq!(
         e.message,
         "Tessera Cloud can’t be reached. Try again in a moment."
@@ -171,23 +146,11 @@ async fn an_unreachable_cloud_says_so_in_plain_words() {
 async fn an_account_with_every_link_it_can_keep_is_told_how_to_share_again() {
     let (s, cloud) = service();
     cloud.full.store(true, Ordering::SeqCst);
-    let e = s.chart(&chart(PNG_BASE64, "image/png")).await.unwrap_err();
+    let e = s.create(&indicator("RSI")).await.unwrap_err();
     assert_eq!(e.code, ToolErrorCode::Rejected);
     assert_eq!(
         e.message,
         "You have as many shared links as an account keeps. Delete one in Settings › App › Shares, then share again."
-    );
-}
-
-#[test]
-fn the_title_names_the_chart_and_nothing_private() {
-    assert_eq!(chart_title(Some("ESZ6.CME"), Some("1m")), "ESZ6.CME · 1m");
-    assert_eq!(chart_title(None, None), "Chart");
-    assert_eq!(chart_title(Some("  "), Some("5m")), "5m");
-    assert_eq!(
-        chart_title(Some("APEX-1234567-01"), None),
-        "[account]",
-        "an account id never reaches a public title"
     );
 }
 
