@@ -174,7 +174,7 @@ jobs:
               runtimes=("$RUNNER_TEMP/deb/usr/bin/tessera-runtime" "$RUNNER_TEMP/squashfs-root/usr/bin/tessera-runtime")
               ;;
             mac) runtimes=("$BUNDLE/macos/Tessera.app/Contents/MacOS/tessera-runtime") ;;
-            windows) runtimes=("$CARGO_TARGET_DIR/release/tessera-runtime.exe") ;;
+            windows) runtimes=("$(dirname "$BUNDLE")/tessera-runtime.exe") ;;
           esac
           for runtime in "${runtimes[@]}"; do
             echo "::group::$runtime"
