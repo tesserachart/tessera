@@ -37,12 +37,11 @@ use crate::feeds::{FeedKey, MAX_DEPTH_LEVELS, Want};
 use crate::history::{
     self, BarPlan, PageVerdict, Pager, TickAnswer, TickPace, TickPager, TickVerdict, Window,
 };
+use crate::lookups;
 use crate::map::{self, BarUnit};
 use crate::session::{OpenError, RithmicOptions, Session, refusal_words};
 use crate::symbols::{self, Wanted};
 use crate::templates::Template;
-
-const FRONT_MONTH_TTL: Duration = Duration::from_secs(15 * 60);
 
 const MAX_INTRADAY_LOOKBACK_DAYS: i64 = 400;
 
@@ -54,8 +53,6 @@ type FormingBars = Arc<Mutex<HashMap<(FeedKey, Timeframe), (u64, Bar)>>>;
 
 pub struct RithmicMarket {
     session: Arc<Session>,
-    specs: Mutex<HashMap<InstrumentId, (Instrument, ContractSpec)>>,
-    fronts: Mutex<HashMap<&'static str, (InstrumentId, Instant)>>,
     forming: FormingBars,
     streams: std::sync::atomic::AtomicU64,
     tick_pace: Arc<Mutex<TickPace>>,
@@ -82,8 +79,6 @@ impl RithmicMarket {
     pub fn new(login: RithmicLogin, opts: RithmicOptions) -> Result<Arc<Self>, OpenError> {
         Ok(Arc::new(Self {
             session: Session::new(login, opts)?,
-            specs: Mutex::new(HashMap::new()),
-            fronts: Mutex::new(HashMap::new()),
             forming: FormingBars::default(),
             streams: std::sync::atomic::AtomicU64::new(0),
             tick_pace: Arc::default(),
@@ -124,90 +119,23 @@ impl RithmicMarket {
     }
 
     async fn front_month(&self, prod: &'static Product) -> Result<InstrumentId, MarketError> {
-        let h = self.session.ticker()?;
-        if let Some((id, at)) = self.fronts.lock().get(prod.root)
-            && at.elapsed() < FRONT_MONTH_TTL
-        {
-            return Ok(id.clone());
-        }
-        let r = self
-            .session
-            .request(
-                Template::FrontMonthContract,
-                h.get_front_month_contract(prod.root, prod.exchange, false),
-            )
-            .await?;
-        if let Some(e) = &r.error {
-            return Err(MarketError::UnknownInstrument(format!(
-                "{}: {}",
-                prod.root,
-                self.session.redact(e)
-            )));
-        }
-        let RithmicMessage::ResponseFrontMonthContract(f) = r.message else {
-            return Err(MarketError::Unavailable(
-                "unexpected reply to a front-month request".into(),
-            ));
-        };
-        let symbol = f
-            .trading_symbol
-            .ok_or_else(|| MarketError::UnknownInstrument(prod.root.to_owned()))?;
-        let exchange = f
-            .trading_exchange
-            .unwrap_or_else(|| prod.exchange.to_owned());
-        let id = symbols::instrument_id(&symbol, &exchange);
-        self.fronts
-            .lock()
-            .insert(prod.root, (id.clone(), Instant::now()));
-        Ok(id)
-    }
-
-    fn is_front(&self, id: &InstrumentId) -> bool {
-        self.fronts.lock().values().any(|(f, _)| f == id)
+        lookups::front_month(&self.session, prod.root, prod.exchange).await
     }
 
     async fn load_spec(
         &self,
         id: &InstrumentId,
     ) -> Result<(Instrument, ContractSpec), MarketError> {
-        if let Some(s) = self.specs.lock().get(id) {
-            let mut s = s.clone();
-            s.0.is_front = self.is_front(id);
-            return Ok(s);
-        }
         let (symbol, exchange) = self.key(id)?;
-        let h = self.session.ticker()?;
-        let r = self
-            .session
-            .request(
-                Template::ReferenceData,
-                h.get_reference_data(&symbol, &exchange),
-            )
-            .await?;
-        if r.error.is_some() {
-            return Err(MarketError::UnknownInstrument(id.to_string()));
-        }
-        let RithmicMessage::ResponseReferenceData(data) = &r.message else {
-            return Err(MarketError::UnknownInstrument(id.to_string()));
-        };
-        // Rithmic answers an unlisted contract with an empty reference-data reply (`no data`).
-        if data.symbol.is_none() && data.product_code.is_none() && data.exchange.is_none() {
-            return Err(MarketError::UnknownInstrument(id.to_string()));
-        }
-        let out = symbols::spec_from_reference(
+        let reference =
+            lookups::reference(&self.session, &(symbol.clone(), exchange.clone())).await?;
+        Ok(symbols::spec_from_reference(
             &symbol,
             &exchange,
-            Some(data),
-            self.is_front(id),
+            Some(&reference),
+            self.session.lookups.is_front(id),
             Self::year(),
-        );
-        if let Some(tick) = symbols::reference_tick(data) {
-            self.session
-                .feeds
-                .set_grid(&(symbol.clone(), exchange.clone()), map::Grid::of(tick));
-        }
-        self.specs.lock().insert(id.clone(), out.clone());
-        Ok(out)
+        ))
     }
 }
 

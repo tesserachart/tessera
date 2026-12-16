@@ -8,6 +8,7 @@ pub mod firms;
 pub mod frames;
 pub mod history;
 mod link;
+mod lookups;
 pub mod map;
 mod plant;
 pub mod provider;

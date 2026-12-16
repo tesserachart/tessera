@@ -272,8 +272,10 @@
     "In rithmic-rs 3.2 a dropped plant's actor keeps running, keeping the connection and login alive. Rithmic answers sessions beyond its per-user limit with a ForcedLogout.",
     "The abort reaches the plant's one actor whichever account the handle is scoped to."
   ],
+  "crates/tessera-rithmic/src/lookups.rs": [
+    "Rithmic answers an unlisted contract with an empty reference-data reply (`no data`)."
+  ],
   "crates/tessera-rithmic/src/provider.rs": [
-    "Rithmic answers an unlisted contract with an empty reference-data reply (`no data`).",
     "Rithmic's `YYYYMMDD` dates are CME trade dates in Chicago.",
     "Rithmic replays closed bars only.",
     "Rithmic answers a quote subscription with separate BBO, last-trade and session messages."

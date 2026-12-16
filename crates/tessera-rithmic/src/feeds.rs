@@ -220,7 +220,7 @@ pub(crate) async fn reconcile(session: &Arc<Session>, key: &FeedKey) {
     };
     let (sym, exch) = (key.0.as_str(), key.1.as_str());
     if ((want_top && !on_top) || (want_depth && !on_depth)) && session.feeds.grid(key).is_none() {
-        learn_grid(session, key, &h).await;
+        learn_grid(session, key).await;
     }
     if want_top && !on_top {
         let r = session
@@ -312,27 +312,13 @@ fn retry_subscribe(session: &Arc<Session>, key: &FeedKey) {
     spawn_reconcile_after(session, key.clone(), SUBSCRIBE_RETRY.delay(refusals));
 }
 
-async fn learn_grid(
-    session: &Arc<Session>,
-    key: &FeedKey,
-    h: &rithmic_rs::RithmicTickerPlantHandle,
-) {
-    let r = session
-        .request(
-            Template::ReferenceData,
-            h.get_reference_data(&key.0, &key.1),
-        )
-        .await;
-    let tick = match &r {
-        Ok(r) if r.error.is_none() => match &r.message {
-            RithmicMessage::ResponseReferenceData(d) => crate::symbols::reference_tick(d),
-            _ => None,
-        },
-        _ => None,
-    };
-    match tick {
-        Some(t) => session.feeds.set_grid(key, Grid::of(t)),
-        None => warn!(symbol = %key.0, "no tick size from Rithmic yet; prices are only cleaned"),
+async fn learn_grid(session: &Arc<Session>, key: &FeedKey) {
+    let tick = crate::lookups::reference(session, key)
+        .await
+        .ok()
+        .and_then(|r| crate::symbols::reference_tick(&r));
+    if tick.is_none() {
+        warn!(symbol = %key.0, "no tick size from Rithmic yet; prices are only cleaned");
     }
 }
 

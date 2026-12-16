@@ -54,6 +54,8 @@ Settings › Connections holds the user's connections and says where each exchan
 
 Rithmic allows one session per login. When another session of the same login logs in, Rithmic sends a ForcedLogout. Tessera logs in again once. A second ForcedLogout within ten minutes means the other session took the seat back: the connection stays logged out (`Phase::TakenOver` in `tessera-rithmic/src/session.rs`) until the user reconnects.
 
+A Rithmic session asks each root's front month and each contract's reference data once and keeps the answer (`tessera-rithmic/src/lookups.rs`). Every caller reads it: charts, pulls, depth, orders and the analyst all reach Rithmic through `RithmicMarket`, and callers asking at once share one request. A refusal (an unlisted contract) is kept too. The front-month request asks Rithmic to push the next one, so a roll moves the front month without asking again; a front month past its expiry is asked again. A new login forgets the front months and refusals, since the pushes stop with the old connection, and keeps the reference data.
+
 An account's kind (evaluation, funded, live, broker simulation) comes from its connection (`tessera-rithmic/src/firms.rs`). The user's own choice (`accounts.types`) wins. It changes labels, safety cues and which rules apply, never order entry.
 
 ## Orders and risk

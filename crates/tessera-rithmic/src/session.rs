@@ -20,6 +20,7 @@ use tracing::{info, warn};
 use crate::credentials::{APP_NAME, RithmicLogin};
 use crate::feeds::Feeds;
 use crate::link::{Event, Link};
+use crate::lookups::Lookups;
 use crate::plant::Owned;
 use crate::templates::{GateRefused, Template, TemplateGate};
 
@@ -129,6 +130,7 @@ pub struct Session {
     pub(crate) opts: RithmicOptions,
     pub(crate) gate: TemplateGate,
     pub(crate) feeds: Feeds,
+    pub(crate) lookups: Lookups,
     pub(crate) history_use: Mutex<tessera_market::provider::HistoryUse>,
     ticker_config: RithmicConfig,
     history_config: RithmicConfig,
@@ -182,6 +184,7 @@ impl Session {
             login,
             opts,
             feeds: Feeds::default(),
+            lookups: Lookups::default(),
             history_use: Mutex::default(),
             ticker_config,
             history_config,
@@ -396,6 +399,7 @@ impl Session {
                 old.abort();
             }
         }
+        self.lookups.logged_in_again();
         self.feeds.reset_all();
         for key in self.feeds.keys() {
             crate::feeds::spawn_reconcile(self, key);
@@ -490,7 +494,10 @@ impl Session {
             Some(End::Lost(reason)) => Some(End::Lost(self.redact(reason))),
             Some(end) => Some(end),
             None => {
-                self.feeds.dispatch(self, update.message);
+                match update.message {
+                    RithmicMessage::FrontMonthContractUpdate(roll) => self.lookups.rolled(&roll),
+                    message => self.feeds.dispatch(self, message),
+                }
                 None
             }
         }
