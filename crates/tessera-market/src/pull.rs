@@ -8,14 +8,16 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tessera_core::backoff::Backoff;
 use tessera_core::instrument::{AssetClass, ContractSpec, Instrument};
+use tessera_core::market::Bar;
 use tessera_core::session::SessionCalendar;
 use tessera_core::time::{NANOS_PER_DAY, NANOS_PER_MINUTE};
 use tessera_core::{InstrumentId, SharedClock, Timeframe, Timestamp};
 use tessera_protocol::cards::Held;
 pub use tessera_protocol::cards::PullState;
-use tessera_store::ticks::Span;
+use tessera_store::ticks::{Span, TickRow};
 use ts_rs::TS;
 
+use crate::aggregate::TradeBarBuilder;
 use crate::history::Read;
 use crate::line;
 use crate::metered::HistoryMeter;
@@ -792,16 +794,6 @@ impl Pulls {
                 Some((d.contract.clone(), c))
             })
             .collect();
-        let mut minutes: HashMap<(String, InstrumentId), Vec<Span>> = HashMap::new();
-        if let Some(bars) = self.work.router.bar_cache() {
-            for d in &planned.days {
-                if let std::collections::hash_map::Entry::Vacant(slot) =
-                    minutes.entry((d.source.clone(), d.contract.clone()))
-                {
-                    slot.insert(bars.minutes_covered(&d.source, &d.contract).await);
-                }
-            }
-        }
         for d in &planned.days {
             let contract = Contract::new(&d.source, &d.contract);
             let spans = day_spans(planned.calendar, d.date, req.scope);
@@ -812,7 +804,7 @@ impl Pulls {
         }
         let store = Arc::clone(self.work.saved.store());
         let (scope, calendar) = (req.scope, planned.calendar);
-        let days: Vec<CoverageDay> = tokio::task::spawn_blocking(move || {
+        let mut days: Vec<CoverageDay> = tokio::task::spawn_blocking(move || {
             planned
                 .days
                 .iter()
@@ -840,19 +832,12 @@ impl Pulls {
                         (None, Some((c, unsaved))) => (c.clone(), unsaved, true),
                         (None, None) => (d.contract.clone(), dated, false),
                     };
-                    let covered = minutes
-                        .get(&(d.source.clone(), d.contract.clone()))
-                        .map_or(&[][..], Vec::as_slice);
-                    let unbarred: Vec<Span> = spans
-                        .iter()
-                        .flat_map(|w| tessera_store::ticks::holes(covered, *w))
-                        .collect();
                     CoverageDay {
                         date: d.date,
                         contract,
                         continuous: from_continuous,
                         prints: held(&spans, &unsaved),
-                        bars: held(&spans, &unbarred),
+                        bars: Held::Missing,
                         out_of_reach: d.status == DayStatus::OutOfReach,
                         source: d.source.clone(),
                     }
@@ -861,6 +846,7 @@ impl Pulls {
         })
         .await
         .map_err(|e| PullError::Invalid(e.to_string()))?;
+        self.work.bars_held(&mut days, calendar, scope).await;
         self.work.reopen_unsaved(scope, &days).await;
         Ok(days)
     }
@@ -1285,6 +1271,36 @@ impl Work {
         }
     }
 
+    async fn bars_held(&self, days: &mut [CoverageDay], calendar: SessionCalendar, scope: Scope) {
+        let Some(bars) = self.router.bar_cache() else {
+            return;
+        };
+        for d in days
+            .iter()
+            .filter(|d| d.continuous && d.prints == Held::Saved)
+        {
+            let contract = Contract::new(&d.source, &d.contract);
+            let spans = day_spans(calendar, d.date, scope);
+            self.minutes_from_prints(&contract, calendar, &spans).await;
+        }
+        let mut minutes: HashMap<Contract, Vec<Span>> = HashMap::new();
+        for d in days {
+            let contract = Contract::new(&d.source, &d.contract);
+            if !minutes.contains_key(&contract) {
+                let covered = bars
+                    .minutes_covered(&contract.source, &contract.instrument)
+                    .await;
+                minutes.insert(contract.clone(), covered);
+            }
+            let spans = day_spans(calendar, d.date, scope);
+            let unbarred: Vec<Span> = spans
+                .iter()
+                .flat_map(|w| tessera_store::ticks::holes(&minutes[&contract], *w))
+                .collect();
+            d.bars = held(&spans, &unbarred);
+        }
+    }
+
     async fn reopen_unsaved(&self, scope: Scope, days: &[CoverageDay]) {
         let reopened: Vec<String> = self
             .jobs
@@ -1453,10 +1469,54 @@ impl Work {
             Asked::Answered(status) => status,
             Asked::Expired(why) => return Some(Fetched::dated(self.failed(job, why))),
         };
+        if status.answered() {
+            let kept = Contract::new(&job.day.source, &continuous);
+            self.minutes_from_prints(&kept, job.calendar, spans).await;
+        }
         Some(Fetched {
             status,
             continuous: Some(continuous),
         })
+    }
+
+    async fn minutes_from_prints(
+        &self,
+        contract: &Contract,
+        calendar: SessionCalendar,
+        spans: &[Span],
+    ) {
+        let Some(bars) = self.router.bar_cache() else {
+            return;
+        };
+        let covered = bars
+            .minutes_covered(&contract.source, &contract.instrument)
+            .await;
+        for span in spans
+            .iter()
+            .flat_map(|w| tessera_store::ticks::holes(&covered, *w))
+        {
+            let key = contract.clone();
+            let kept = match self
+                .blocking(move |s| s.store().read(key.key(), span.start, span.end))
+                .await
+            {
+                Ok(prints) => {
+                    bars.keep_minutes(
+                        &contract.source,
+                        &contract.instrument,
+                        calendar,
+                        span,
+                        minutes_of(calendar, &prints),
+                    )
+                    .await
+                }
+                Err(e) => Err(e),
+            };
+            if let Err(e) = kept {
+                tracing::warn!(instrument = %contract.instrument, error = %e, "the minutes of a pulled day were not kept");
+                return;
+            }
+        }
     }
 
     async fn remember_continuous(&self, job: &DayJob, continuous: &InstrumentId) {
@@ -1550,6 +1610,16 @@ impl Work {
             DayStatus::Saved { prints: fetched }
         }))
     }
+}
+
+fn minutes_of(calendar: SessionCalendar, prints: &[TickRow]) -> Vec<Bar> {
+    let mut forming = TradeBarBuilder::new(Timeframe::M1, calendar);
+    let mut minutes: Vec<Bar> = prints
+        .iter()
+        .filter_map(|p| forming.push(Timestamp(p.t), p.price, p.size, p.aggressor))
+        .collect();
+    minutes.extend(forming.current().copied());
+    minutes
 }
 
 struct Fetched {

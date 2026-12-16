@@ -15,7 +15,7 @@ use tessera_core::instrument::{
 use tessera_core::market::{Quote, Trade};
 use tessera_core::session::SessionCalendar;
 use tessera_core::settle::settle;
-use tessera_core::{InstrumentId, SharedClock, Timeframe, Timestamp};
+use tessera_core::{InstrumentId, Qty, SharedClock, Timeframe, Timestamp};
 use tessera_market::export::{CSV_HEADER, ExportTradesInput, export_trades, side};
 use tessera_market::line::{self, Priority};
 use tessera_market::pull::{
@@ -1058,6 +1058,115 @@ async fn a_day_whose_expired_contract_is_refused_comes_from_the_continuous_serie
         };
         assert_eq!(&f.contract, want.as_str(), "{}", f.date);
     }
+}
+
+async fn continuous_minutes_match_their_prints(rig: &Rig, d: NaiveDate) {
+    let continuous = InstrumentId::new("NQ.CME").unwrap();
+    let kept = Contract::new("mock", &continuous);
+    let bars = rig.router.bar_cache().unwrap();
+    for span in day_spans(CAL, d, Scope::Rth) {
+        assert!(
+            tessera_store::ticks::holes(&bars.minutes_covered("mock", &continuous).await, span)
+                .is_empty(),
+            "{d}: the minutes are kept under the continuous symbol"
+        );
+        let minutes = bars
+            .kept_minutes(
+                "mock",
+                &continuous,
+                Timestamp(span.start),
+                Timestamp(span.end - 1),
+            )
+            .await
+            .unwrap();
+        let prints = rig
+            .saved
+            .store()
+            .read(kept.key(), span.start, span.end)
+            .unwrap();
+        assert!(!prints.is_empty(), "{d}");
+        let volume = |q: &mut dyn Iterator<Item = Qty>| q.fold(Qty::ZERO, |v, x| v + x);
+        assert_eq!(
+            volume(&mut minutes.iter().map(|b| b.v)),
+            volume(&mut prints.iter().map(|p| p.size)),
+            "{d}: the minutes hold every print"
+        );
+        assert_eq!(
+            minutes.first().map(|b| b.o),
+            prints.first().map(|p| p.price),
+            "{d}"
+        );
+        assert_eq!(
+            minutes.last().map(|b| b.c),
+            prints.last().map(|p| p.price),
+            "{d}"
+        );
+    }
+}
+
+fn before_the_roll() -> PullRequest {
+    let roll = cme_equity_index_roll_date(cme_equity_index_expiry(2026, FuturesMonth::U));
+    rth(
+        "NQ",
+        roll - chrono::Duration::days(3),
+        roll - chrono::Duration::days(1),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_day_pulled_from_the_continuous_series_ends_with_its_minutes_saved() {
+    let rig = Rig::memory();
+    keep_bars(&rig);
+    let pulls = rig.pulls().await;
+    let req = before_the_roll();
+    let pull = pulls.start(req.clone()).await.unwrap();
+    settled(&pulls).await;
+    let done = pulls.summary(&pull.id).unwrap();
+    assert!(!done.days.is_empty());
+    for d in &done.days {
+        assert!(d.continuous.is_some(), "{d:?}");
+        continuous_minutes_match_their_prints(&rig, d.date).await;
+    }
+
+    let asked = rig.feed.asked().len();
+    for c in pulls.coverage(&req).await.unwrap() {
+        assert!(c.continuous, "{}", c.date);
+        assert_eq!(c.prints, Held::Saved, "{}", c.date);
+        assert_eq!(c.bars, Held::Saved, "{}: no bars missing", c.date);
+    }
+    settled(&pulls).await;
+    assert_eq!(
+        rig.feed.asked().len(),
+        asked,
+        "a whole day asks nothing again"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_continuous_day_saved_without_its_minutes_has_them_built_by_coverage_without_asking_the_feed()
+ {
+    let rig = Rig::memory();
+    let pulls = rig.pulls().await;
+    let req = before_the_roll();
+    pulls.start(req.clone()).await.unwrap();
+    settled(&pulls).await;
+    let asked = rig.feed.asked().len();
+
+    keep_bars(&rig);
+    let coverage = pulls.coverage(&req).await.unwrap();
+    assert!(!coverage.is_empty());
+    for c in &coverage {
+        assert!(c.continuous, "{}", c.date);
+        assert_eq!(c.prints, Held::Saved, "{}", c.date);
+        assert_eq!(c.bars, Held::Saved, "{}: no bars missing", c.date);
+        continuous_minutes_match_their_prints(&rig, c.date).await;
+    }
+    settled(&pulls).await;
+    assert_eq!(
+        rig.feed.asked().len(),
+        asked,
+        "the minutes come from the saved prints: no print is asked again"
+    );
 }
 
 #[tokio::test]

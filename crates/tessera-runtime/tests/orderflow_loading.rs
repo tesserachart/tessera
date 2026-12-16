@@ -207,6 +207,16 @@ async fn an_nq_footprint_shows_its_first_bars_within_seconds_and_a_second_open_a
         "200 one-minute bars lie in today's session"
     );
     assert_eq!(bars(&settled), 200);
+    let nq = replays.asked_bars()[0].0.clone();
+    today_held_from_its_open(&h, &nq).await;
+    let hub = h.state.market.hub();
+    settle("the first open stops pulling", || hub.pulling(&nq), |p| !p).await;
+    let forming = Timestamp::parse(UNSETTLED_FROM).unwrap().0;
+    assert!(
+        replays.asked().iter().any(|(_, _, to)| *to > forming),
+        "today's newest prints came from a tick replay: {:?}",
+        replays.asked()
+    );
     let session_open = Timestamp::parse(TODAY_OPENED).unwrap().0;
     assert!(
         replays
@@ -216,11 +226,6 @@ async fn an_nq_footprint_shows_its_first_bars_within_seconds_and_a_second_open_a
         "nothing older than today's session was replayed: {:?}",
         replays.asked()
     );
-
-    let nq = replays.asked()[0].0.clone();
-    today_held_from_its_open(&h, &nq).await;
-    let hub = h.state.market.hub();
-    settle("the first open stops pulling", || hub.pulling(&nq), |p| !p).await;
     let asked = replays.requests();
     let again = footprint(&inv).await;
     assert_eq!(again["filling"], false);

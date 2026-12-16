@@ -165,8 +165,15 @@ try {
     expectThat(got?.status.kind === 'saved', `${d} is saved`);
   }
 
-  const coverage = await runtime.tool<{ card: { body: { days: CoverageDay[] } } }>('market.data_coverage', RANGE);
+  const coverage = await runtime.tool<{ barsMissing: string[]; card: { body: { days: CoverageDay[] } } }>(
+    'market.data_coverage',
+    RANGE,
+  );
   save('data_coverage', coverage);
+  expectThat(
+    coverage.barsMissing.length === 0,
+    `coverage has no bars missing (barsMissing: ${JSON.stringify(coverage.barsMissing)})`,
+  );
   for (const c of coverage.card.body.days) {
     const fromContinuous = EXPIRED.includes(c.date);
     expectThat(

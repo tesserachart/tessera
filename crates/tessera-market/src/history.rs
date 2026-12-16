@@ -873,6 +873,23 @@ impl BarCache {
         Ok(n)
     }
 
+    pub async fn keep_minutes(
+        &self,
+        source: &str,
+        instrument: &InstrumentId,
+        cal: SessionCalendar,
+        span: Span,
+        minutes: Vec<Bar>,
+    ) -> Result<usize, String> {
+        let s = Series::any_time(source, instrument, Base::Minute);
+        self.keep_answer(&s, cal, span, minutes)
+            .await
+            .map_err(|e| match e {
+                Failure::Store(e) => e,
+                Failure::Market(e) => e.to_string(),
+            })
+    }
+
     pub async fn minutes_covered(&self, source: &str, instrument: &InstrumentId) -> Vec<Span> {
         let s = Series::any_time(source, instrument, Base::Minute);
         self.covered(&s).await.unwrap_or_default()
