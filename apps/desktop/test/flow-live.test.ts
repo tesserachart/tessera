@@ -32,7 +32,7 @@ import { ChartFeed } from '../src/chart/feed.ts';
 import { LayerReconciler, type LayerContext } from '../src/chart/layers/index.ts';
 import { FlowHub } from '../src/market/flow/hub.ts';
 import { fakeRuntime } from './support/fakeRuntime.ts';
-import { readsAgain } from './support/readsAgain.ts';
+import { profileReadsAgain, readsAgain } from './support/readsAgain.ts';
 import { seriesSnapshot, seriesSpan } from './support/series.ts';
 import { ns } from './support/time.ts';
 
@@ -805,9 +805,9 @@ describe('the volume profile while the runtime reads its session back', () => {
       seen.push({ reads: rt.toolCalls('market.get_volume_profile').length, ...painted() }),
     );
     await vi.waitFor(() => expect(rt.toolCalls('market.get_volume_profile')).toHaveLength(1));
-    await readsAgain(1);
+    await profileReadsAgain();
     await vi.waitFor(() => expect(rt.toolCalls('market.get_volume_profile')).toHaveLength(2));
-    await readsAgain(2);
+    await profileReadsAgain();
     await vi.waitFor(() => expect(painted().today).toBeGreaterThan(blank.today));
 
     await vi.waitFor(() => expect(seen.some((x) => x.reads === 3)).toBe(true));

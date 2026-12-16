@@ -63,6 +63,8 @@ async fn profile(
                 max_rows: Some(500),
                 value_area_percent: Some(70.0),
                 days_to_load: None,
+                wait_ms: None,
+                known_whole: None,
             },
         )
         .await

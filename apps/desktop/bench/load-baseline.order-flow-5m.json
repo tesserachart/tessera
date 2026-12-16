@@ -1,6 +1,6 @@
 {
-  "commit": "4d4bfcb",
-  "date": "2026-12-10",
+  "commit": "0bb0b9a",
+  "date": "2026-12-16",
   "setup": {
     "instrument": "NQ",
     "tf": "5m",
@@ -16,56 +16,29 @@
   "sheet": {
     "cold": {
       "bars": {
-        "drawn": 3260,
-        "settled": 3260,
+        "drawn": 6008,
+        "settled": 6008,
         "refines": 0
       },
       "footprint": {
-        "drawn": 3260,
-        "settled": 7841,
-        "refines": 3
-      },
-      "vp": {
-        "drawn": 3731,
-        "settled": 13425,
-        "refines": 3
-      },
-      "cvd": {
-        "drawn": 3260,
-        "settled": 6417,
-        "refines": 4
-      },
-      "vwap": {
-        "drawn": 3260,
-        "settled": 6401,
+        "drawn": 6008,
+        "settled": 13449,
         "refines": 2
-      }
-    },
-    "warm": {
-      "bars": {
-        "drawn": 2010,
-        "settled": 2010,
-        "refines": 0
-      },
-      "footprint": {
-        "drawn": 2010,
-        "settled": 2273,
-        "refines": 1
       },
       "vp": {
-        "drawn": 2010,
-        "settled": 2423,
+        "drawn": 11427,
+        "settled": 15973,
         "refines": 2
       },
       "cvd": {
-        "drawn": 2010,
-        "settled": 2419,
-        "refines": 1
+        "drawn": 6008,
+        "settled": 11724,
+        "refines": 2
       },
       "vwap": {
-        "drawn": 2010,
-        "settled": 2349,
-        "refines": 1
+        "drawn": 6008,
+        "settled": 11724,
+        "refines": 3
       }
     }
   }

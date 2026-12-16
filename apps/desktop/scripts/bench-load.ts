@@ -8,6 +8,21 @@ import { chromium, type Browser, type Page } from 'playwright';
 import type { PaintFrame } from '@tessera/chart';
 import { askRuntimeToExit, resolveRuntimeBinary, TEST_RUNTIME } from '../dev/runtime-bin.ts';
 
+interface SceneLayer {
+  kind: string;
+  params?: { inputs: Record<string, string | number> };
+}
+
+interface Scene {
+  tf: string;
+  template: string | null;
+  layers: readonly SceneLayer[];
+  baseline: string;
+  vpLabel?: string;
+}
+
+const kinds = (...k: string[]): SceneLayer[] => k.map((kind) => ({ kind }));
+
 const SCENES = {
   'order-flow': {
     tf: '1m',
@@ -18,19 +33,28 @@ const SCENES = {
   'order-flow-5m': {
     tf: '5m',
     template: null,
-    layers: ['vwap', 'volume_profile', 'delta', 'footprint'],
+    layers: kinds('vwap', 'volume_profile', 'delta', 'footprint'),
     baseline: 'load-baseline.order-flow-5m.json',
   },
   'big-trades-5m': {
     tf: '5m',
     template: null,
-    layers: ['vwap', 'volume_profile', 'delta', 'footprint', 'big_trades'],
+    layers: kinds('vwap', 'volume_profile', 'delta', 'footprint', 'big_trades'),
     baseline: 'load-baseline.big-trades-5m.json',
   },
-} as const satisfies Record<
-  string,
-  { tf: string; template: string | null; layers: readonly string[]; baseline: string }
->;
+  'composite-5m': {
+    tf: '5m',
+    template: null,
+    layers: [
+      {
+        kind: 'volume_profile',
+        params: { inputs: { period: 'composite', compositePeriod: 'session', length: 5 } },
+      },
+    ],
+    baseline: 'load-baseline.composite-5m.json',
+    vpLabel: 'VP 5 days',
+  },
+} as const satisfies Record<string, Scene>;
 type SceneName = keyof typeof SCENES;
 
 const { values: args } = parseArgs({
@@ -53,7 +77,7 @@ if (!(args.setup in SCENES)) {
   console.error(`[bench] --setup is one of ${Object.keys(SCENES).join(', ')}`);
   process.exit(2);
 }
-const scene = SCENES[args.setup as SceneName];
+const scene: Scene = SCENES[args.setup as SceneName];
 
 const repo = resolve(import.meta.dirname, '../../..');
 const uiDir = join(repo, 'apps/desktop/dist');
@@ -71,7 +95,7 @@ const POLL_MS = 100;
 const ALL_STUDIES = [
   { key: 'bars', label: 'bars', kind: null },
   { key: 'footprint', label: 'footprint', kind: 'footprint' },
-  { key: 'vp', label: 'VP day', kind: 'volume_profile' },
+  { key: 'vp', label: scene.vpLabel ?? 'VP day', kind: 'volume_profile' },
   { key: 'cvd', label: 'Delta/CVD', kind: 'delta' },
   { key: 'vwap', label: 'VWAP', kind: 'vwap' },
   { key: 'bigTrades', label: 'big trades', kind: 'big_trades' },
@@ -80,7 +104,9 @@ type StudyKey = (typeof ALL_STUDIES)[number]['key'];
 const TEMPLATE_KINDS: Record<string, readonly string[]> = {
   'Order flow': ['footprint', 'volume_profile', 'big_trades', 'delta'],
 };
-const sceneKinds: readonly string[] = scene.template ? (TEMPLATE_KINDS[scene.template] ?? []) : scene.layers;
+const sceneKinds: readonly string[] = scene.template
+  ? (TEMPLATE_KINDS[scene.template] ?? [])
+  : scene.layers.map((l) => l.kind);
 const STUDIES = ALL_STUDIES.filter((s) => s.kind === null || sceneKinds.includes(s.kind));
 type Mode = 'cold' | 'warm' | 'added' | 'busy';
 const MODES = (['cold', 'warm', 'added', 'busy'] as const).filter((m) => args.scenes.split(',').includes(m));
@@ -131,7 +157,7 @@ interface Setup {
   instrument: string;
   tf: string;
   template?: string;
-  layers?: readonly string[];
+  layers?: readonly (string | SceneLayer)[];
   feed: typeof LIVE_FEED;
   fillDays: number;
   runs: number;
@@ -141,7 +167,7 @@ interface Setup {
 const setup: Setup = {
   instrument: INSTRUMENT,
   tf: args.tf ?? scene.tf,
-  ...(scene.template ? { template: scene.template } : { layers: scene.layers }),
+  ...(scene.template ? { template: scene.template } : { layers: scene.layers.map((l) => (l.params ? l : l.kind)) }),
   feed: LIVE_FEED,
   fillDays: Number(args.fill),
   runs: Number(args.runs),
@@ -281,7 +307,7 @@ async function openChart(sim: Sim, mode: Mode): Promise<{ layerKinds: Map<string
   await sim.tool('chart.set_timeframe', { ...TILE, tf: setup.tf });
   if (mode !== 'added') {
     if (setup.template) await sim.tool('chart.apply_template', { ...TILE, template: setup.template });
-    for (const kind of setup.layers ?? []) await sim.tool('chart.add_layer', { ...TILE, kind });
+    for (const l of setup.template ? [] : scene.layers) await sim.tool('chart.add_layer', { ...TILE, ...l });
   }
   await sim.tool('workspace.save', { layoutId: TILE.layoutId });
   const layerKinds = await chartLayers(sim);
@@ -491,7 +517,7 @@ async function measure(
       const key = ALL_STUDIES.find((s) => s.kind === kind)!.key;
       const at = await page.evaluate(() => performance.now());
       added[key] = at;
-      await sim.tool('chart.add_layer', { ...TILE, kind });
+      await sim.tool('chart.add_layer', { ...TILE, ...(scene.layers.find((l) => l.kind === kind) ?? { kind }) });
       watch.see(await chartLayers(sim));
       await until((now) => watch.timings[key].drawn !== null && now - watch.lastChange >= ADD_QUIET_MS, at + limit);
     }
@@ -602,7 +628,9 @@ function delta(now: number | null, before: number | null): string {
 
 function report(sheet: Sheet, runs: readonly Run[], baseline: Baseline | null): void {
   const feed = `${(LIVE_FEED.requestMs / 1000).toFixed(1)} s a request, ${LIVE_FEED.printsPerSecond.toLocaleString('en-US')} prints/s`;
-  const studies = setup.template ?? (setup.layers ?? []).join(', ');
+  const studies =
+    setup.template ??
+    scene.layers.map((l) => (l.params ? `${l.kind} ${JSON.stringify(l.params.inputs)}` : l.kind)).join(', ');
   console.info(
     `chart load: ${INSTRUMENT} ${setup.tf} with ${studies} on the default desk, sim on the fake Rithmic login ` +
       `at the live pace (${feed}), ${String(setup.fillDays)} days of history filling, median of ${String(runs.length)}`,

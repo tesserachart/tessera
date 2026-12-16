@@ -131,3 +131,35 @@ describe('big trades across a change of timeframe', () => {
     expect(counts.usesReleased).toBe(2);
   });
 });
+
+describe('a composite volume profile on a linked chart', () => {
+  it('asks for its composite as it links, before the chart has drawn a bar to pull it', () => {
+    const composite = vi.fn(() => null);
+    const feed = {
+      composite,
+      ensureFrom: vi.fn(),
+      setLevels: vi.fn(),
+      status: { reading: true, error: null },
+      gaps: [],
+      changed: { on: () => () => undefined },
+    };
+    const flow = {
+      grid: { tick: 0.25 },
+      info: { aggressorSource: null },
+      clock: { now: () => 0 },
+      useProfiles: () => ({ feed, release: vi.fn() }),
+    };
+    const hub = { acquire: () => ({ flow, release: vi.fn() }) } as unknown as FlowHub;
+    const vp: ChartLayer = {
+      ...model,
+      id: 'vp',
+      kind: 'volume_profile',
+      params: { inputs: { period: 'composite', compositePeriod: 'week', length: 3, hours: 'rth' } },
+    };
+    const ctx = ctxFor(hub, fakeChart(), 'NQZ6.CME', '5m');
+    const binding = layerFactory('volume_profile')!.create(vp, ctx);
+    binding.update(vp, ctx, 0);
+    expect(composite).toHaveBeenCalledWith(3, 'week', 'rth');
+    binding.dispose();
+  });
+});

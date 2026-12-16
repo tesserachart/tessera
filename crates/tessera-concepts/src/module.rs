@@ -317,8 +317,11 @@ impl TopicHandler for LevelsTopic {
             .await
             .map_err(|e| refusal(e, codes::INVALID_PARAMS))?;
         let (prior_day, profile, periods, initial_balance) = tokio::join!(
-            self.levels.prior_day(&id),
-            tokio::time::timeout(SNAPSHOT_WAIT, self.levels.profile(&id)),
+            tessera_market::line::behind(self.levels.prior_day(&id)),
+            tokio::time::timeout(
+                SNAPSHOT_WAIT,
+                tessera_market::line::behind(self.levels.profile(&id))
+            ),
             tokio::time::timeout(SNAPSHOT_WAIT, self.levels.periods(&id)),
             tokio::time::timeout(SNAPSHOT_WAIT, self.levels.initial_balance(&id))
         );
@@ -378,7 +381,7 @@ async fn refresh(
                 next.prior_day = Some(p);
             }
         }
-        if let Ok(p) = levels.profile(&instrument).await {
+        if let Ok(p) = tessera_market::line::behind(levels.profile(&instrument)).await {
             next.profile = Some(p).filter(|(_, l)| !l.is_empty());
         }
         if periods_at.is_none_or(|t| t.elapsed() >= REFRESH)

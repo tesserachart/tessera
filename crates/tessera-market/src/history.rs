@@ -486,7 +486,7 @@ impl BarCache {
             Ok(()) => match read {
                 Read::Kept => self.kept(&series, cal, &req, &plan).await,
                 Read::Through | Read::Recent => {
-                    self.through(conn, &series, cal, &req, &plan, now).await
+                    line::kept(self.through(conn, &series, cal, &req, &plan, now)).await
                 }
             },
         };

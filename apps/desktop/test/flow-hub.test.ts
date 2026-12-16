@@ -30,7 +30,7 @@ import { Lifetime, READ_AGAIN_MS } from '../src/app/lifetime.ts';
 import { FlowHub, Refill, wholeAnswer, type InstrumentFlow } from '../src/market/flow/hub.ts';
 import { addPrints, OPEN_SPAN_REFRESH_MS, profileData, sessionLabel, withoutRth } from '../src/market/flow/profiles.ts';
 import { fakeRuntime, type FakeRuntime } from './support/fakeRuntime.ts';
-import { readsAgain } from './support/readsAgain.ts';
+import { profileReadsAgain, readsAgain } from './support/readsAgain.ts';
 import { ns } from './support/time.ts';
 import { providerHealth } from './support/providers.ts';
 import { putRuntimeSettings } from '../src/state/runtimeSettings.ts';
@@ -2598,14 +2598,14 @@ describe('session profiles', () => {
     const counts: number[] = [];
     vp.feed.changed.on(() => counts.push(vp.feed.periods('session').length));
     await vi.waitFor(() => expect(rt.toolCalls('market.get_volume_profile')).toHaveLength(1));
-    await readsAgain(1);
+    await profileReadsAgain();
     await vi.waitFor(() => expect(rt.toolCalls('market.get_volume_profile')).toHaveLength(2));
     expect(
       vp.feed.periods('session').map((s) => s.from),
       'a session already whole draws at once, the one still filling waits',
     ).toEqual([T0 - DAY - 3_600_000]);
     expect(vp.feed.status.reading).toBe(false);
-    await readsAgain(2);
+    await profileReadsAgain();
     await vi.waitFor(() => expect(seen.at(-1)?.partial).toBe(false));
     expect(
       seen.map((s) => [[...s.volume], s.partial]),
@@ -2613,7 +2613,7 @@ describe('session profiles', () => {
     ).toEqual([[[10, 30, 5], false]]);
     expect([...new Set(counts)], 'yesterday, then today beside it').toEqual([1, 2]);
     expect(vp.feed.gaps).toEqual([]);
-    await readsAgain(3);
+    await profileReadsAgain();
     expect(rt.toolCalls('market.get_volume_profile')).toHaveLength(3);
     vp.release();
     release();
@@ -2774,6 +2774,57 @@ describe('session profiles', () => {
       val: 5799,
     });
     expect(vp.feed.composite(5, 'session', 'rth')?.levels, 'which measure every hour, so not the RTH one').toBeNull();
+    vp.release();
+    release();
+  });
+
+  it('keeps the levels a composite was drawn with until it reads again, so concept levels that come later never move its POC', async () => {
+    fakeRuntime({
+      answers: {
+        'market.get_volume_profile': (input) =>
+          input.mode === 'composite'
+            ? { ...volumeProfile([profile([[5800, 40, 20, 20]])]), mode: 'composite' }
+            : volumeProfile([]),
+      },
+    });
+    const now = { t: T0 };
+    const hub = new FlowHub({ now: () => now.t });
+    const { flow, release } = hub.acquire('ES', 0.25, 2);
+    const vp = flow.useProfiles();
+    vp.feed.composite(5, 'session', 'all');
+    await vi.waitFor(() => expect(vp.feed.composite(5, 'session', 'all')?.volume[0]).toBe(40));
+    const drawn = vp.feed.composite(5, 'session', 'all')!;
+    const concept = (field: string, price: number): Level => ({
+      key: `tessera.concepts.${field}`,
+      instrument: 'ESZ6.CME',
+      label: field,
+      short: null,
+      group: 'vp',
+      price,
+      unavailableReason: null,
+      nativePrice: null,
+      source: {
+        vendor: 'Tessera',
+        package: 'Concepts',
+        field,
+        basis: 'ES',
+        endpoint: null,
+        asOf: ns(T0),
+        conversion: null,
+      },
+      concept: null,
+    });
+    vp.feed.setLevels([concept('cpoc', 5801), concept('cvah', 5802), concept('cval', 5799)]);
+    expect(vp.feed.composite(5, 'session', 'all'), 'the drawn composite stays as drawn').toBe(drawn);
+    now.t += 61_000;
+    vp.feed.composite(5, 'session', 'all');
+    await vi.waitFor(() =>
+      expect(vp.feed.composite(5, 'session', 'all')?.levels, 'its next read takes the concept levels').toEqual({
+        poc: 5801,
+        vah: 5802,
+        val: 5799,
+      }),
+    );
     vp.release();
     release();
   });
@@ -2941,8 +2992,18 @@ describe('one profile engine', () => {
         rowTicks: 1,
         maxRows: 500,
         daysToLoad: 2,
+        waitMs: 5000,
       },
-      { instrument: 'ES', mode: 'range', from: msToNs(from), session: 'rth', rowTicks: 1, maxRows: 500, daysToLoad: 2 },
+      {
+        instrument: 'ES',
+        mode: 'range',
+        from: msToNs(from),
+        session: 'rth',
+        rowTicks: 1,
+        maxRows: 500,
+        daysToLoad: 2,
+        waitMs: 5000,
+      },
     ]);
     await vi.waitFor(() => expect(vp.feed.span(from, closedTo, 'all')?.volume[0]).toBe(4));
     expect(vp.feed.span(from, null, 'rth')?.label).toBe('Fri');
@@ -2981,7 +3042,16 @@ describe('one profile engine', () => {
     vp.feed.composite(13, 'week', 'all');
     await vi.waitFor(() => expect(vp.feed.composite(13, 'week', 'all')?.volume[0]).toBe(30));
     expect(rt.toolCalls('market.get_volume_profile').map((c) => c.input)).toEqual([
-      { instrument: 'ES', mode: 'composite', period: 'week', count: 13, rowTicks: 1, maxRows: 500, daysToLoad: 2 },
+      {
+        instrument: 'ES',
+        mode: 'composite',
+        period: 'week',
+        count: 13,
+        rowTicks: 1,
+        maxRows: 500,
+        daysToLoad: 2,
+        waitMs: 5000,
+      },
     ]);
     const from = T0 - 3 * 86_400_000;
     vp.feed.span(from, T0 - 86_400_000, 'all');
@@ -2992,7 +3062,7 @@ describe('one profile engine', () => {
     );
     await quiet();
     expect(vp.feed.span(from, T0 - 86_400_000, 'all'), 'nothing is drawn from a range still filling').toBeNull();
-    await readsAgain(1);
+    await profileReadsAgain();
     await vi.waitFor(() => expect(vp.feed.span(from, T0 - 86_400_000, 'all')?.volume[0]).toBe(9));
     expect(vp.feed.gaps).toEqual([]);
     vp.release();

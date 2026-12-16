@@ -907,3 +907,61 @@ async fn closing_the_order_flow_chart_mid_load_and_reopening_never_asks_a_range_
     assert_eq!(asked_twice(&minutes), vec![], "profile minutes asked twice");
     h.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_profile_asked_to_wait_answers_once_a_session_is_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = Secrets::in_memory();
+    let h = start_serving(
+        &dir.path().join("data"),
+        &secrets,
+        Serves {
+            replay_pause: Duration::from_secs(2),
+            ..Serves::default()
+        },
+    )
+    .await;
+    let inv = h.state.invoker.clone();
+    connect(&inv).await;
+    let ask = json!({"instrument": "NQ", "count": 5, "waitMs": 30_000});
+    let began = Instant::now();
+    let out = loop {
+        match try_call_code(
+            &inv,
+            &Origin::User,
+            "market.get_volume_profile",
+            ask.clone(),
+        )
+        .await
+        {
+            Ok(out) => break out,
+            Err(ToolErrorCode::Unavailable) => tokio::time::sleep(ASK_AGAIN).await,
+            Err(code) => panic!("market.get_volume_profile: {code:?}"),
+        }
+    };
+    let whole = out["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["gaps"].as_array().is_none_or(Vec::is_empty))
+        .count();
+    assert!(whole >= 1, "no whole session in {out}");
+    assert!(
+        began.elapsed() < Duration::from_secs(25),
+        "answered after {:?}, not when a session became whole",
+        began.elapsed()
+    );
+    let asked_again = Instant::now();
+    let again = call_user(
+        &inv,
+        "market.get_volume_profile",
+        json!({"instrument": "NQ", "count": 5, "waitMs": 30_000, "knownWhole": whole - 1}),
+    )
+    .await;
+    assert!(
+        asked_again.elapsed() < Duration::from_secs(1),
+        "a caller that holds fewer whole profiles than there are waited {:?} for {again}",
+        asked_again.elapsed()
+    );
+    h.shutdown().await.unwrap();
+}

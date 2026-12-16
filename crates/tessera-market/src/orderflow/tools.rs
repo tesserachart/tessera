@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::NaiveDate;
@@ -53,6 +54,7 @@ pub const MAX_FIXED_ROWS: u32 = 4000;
 pub const SETTLE_NS: i64 = 2 * NANOS_PER_SEC;
 const MAX_OPEN_PIECES: usize = 64;
 const PROFILE_CACHE_BYTES: usize = 48 << 20;
+const MAX_PROFILE_WAIT_MS: u32 = 30_000;
 
 pub const DEFAULT_BIG_TRADES_SPAN: i64 = 60 * NANOS_PER_MINUTE;
 pub const MAX_BIG_TRADES_SPAN: i64 = NANOS_PER_DAY;
@@ -638,6 +640,177 @@ impl GetVolumeProfile {
         }
     }
 
+    async fn answer(
+        &self,
+        ctx: &ToolCtx,
+        input: &GetVolumeProfileInput,
+    ) -> Result<VolumeProfileOutput, ToolError> {
+        let s = Subject::resolve(&self.hub, &input.instrument).await?;
+        s.needs_prints()?;
+        let mode = input.mode.unwrap_or_default();
+        let pct = input
+            .value_area_percent
+            .unwrap_or(DEFAULT_VALUE_AREA * 100.0);
+        if !(1.0..=99.0).contains(&pct) {
+            return Err(invalid("valueAreaPercent must be 1..=99"));
+        }
+        let max_rows = input.max_rows.unwrap_or(DEFAULT_PROFILE_ROWS);
+        if max_rows == 0 || max_rows > MAX_PROFILE_ROWS {
+            return Err(invalid(format!("maxRows must be 1..={MAX_PROFILE_ROWS}")));
+        }
+        if input.row_ticks.is_some_and(|n| n == 0 || n > MAX_ROW_TICKS) {
+            return Err(invalid(format!("rowTicks must be 1..={MAX_ROW_TICKS}")));
+        }
+        if input
+            .tpo_minutes
+            .is_some_and(|n| n == 0 || n > MAX_TPO_MINUTES)
+        {
+            return Err(invalid(format!("tpoMinutes must be 1..={MAX_TPO_MINUTES}")));
+        }
+        let to = input.to.unwrap_or(ctx.now).min(ctx.now);
+        let rth = input.session == Some(SessionFilter::Rth);
+        let count = match (input.count, input.sessions) {
+            (Some(a), Some(b)) if a != b => {
+                return Err(invalid(
+                    "count and sessions are one setting (sessions is its older name); give one",
+                ));
+            }
+            (a, b) => a.or(b),
+        };
+        let period = period_of(mode, input.period)?;
+        let days = DaysToLoad::of(input.days_to_load)?;
+        let wanted: Vec<Wanted> = match mode {
+            ProfileMode::Range => {
+                let from = input.from.ok_or_else(|| invalid("range mode needs from"))?;
+                if from >= to {
+                    return Err(invalid("from must be before to"));
+                }
+                vec![Wanted {
+                    from,
+                    to,
+                    date: None,
+                    end: None,
+                    pieces: range_pieces(s.spec.sessions, from, to, rth),
+                }]
+            }
+            _ => {
+                let default = if mode == ProfileMode::Composite { 5 } else { 1 };
+                let n = count.unwrap_or(default);
+                if n == 0 {
+                    return Err(invalid("count must be 1 or more"));
+                }
+                recent_periods(s.spec.sessions, period, to, n as usize, rth)
+                    .into_iter()
+                    .map(Wanted::from)
+                    .collect()
+            }
+        };
+        let floor = match (mode, wanted.first()) {
+            (ProfileMode::Composite, Some(oldest)) => {
+                days.floor(s.spec.sessions, ctx.now).min(oldest.from)
+            }
+            _ => days.floor(s.spec.sessions, ctx.now),
+        };
+        let pulls = Pulls::Since(floor);
+        let _recording = self.hub.study_as(&s.id, asker(ctx));
+        let mut source = None;
+        let mut built = Vec::with_capacity(wanted.len());
+        for w in wanted.iter().rev() {
+            let m = self.measure(&s, w, ctx.now, pulls, &mut source).await?;
+            let beyond_held = mode == ProfileMode::Composite
+                && !built.is_empty()
+                && m.builder.prints() == 0
+                && !m.filling;
+            if beyond_held {
+                break;
+            }
+            built.push(m);
+        }
+        built.reverse();
+        let wanted = &wanted[wanted.len() - built.len()..];
+        let row_ticks = |b: &ProfileBuilder| match input.row_ticks {
+            Some(n) => n.max(auto_row_ticks(b.span_ticks(), MAX_FIXED_ROWS)),
+            None => auto_row_ticks(b.span_ticks(), max_rows),
+        };
+        let finish = |b: &ProfileBuilder| b.finish(row_ticks(b), pct / 100.0);
+        let calendar = s.spec.sessions;
+        let tpo = |b: &ProfileBuilder, clock: TpoClock| {
+            input
+                .tpo_minutes
+                .map(|m| tpo_output(tpo_profile(b, &clock, m, row_ticks(b), pct / 100.0)))
+        };
+        let filling = built.iter().any(|m| m.filling);
+        let loaded = match (wanted.first(), wanted.last()) {
+            (Some(first), Some(last)) => {
+                let window = tessera_store::ticks::Span::new(first.from.max(floor).0, last.to.0);
+                let gaps = built
+                    .iter()
+                    .fold(Gaps::default(), |g, m| g.merged(m.gaps.clone()));
+                loaded(calendar, &gaps, window, self.hub.refused(&s.id) && !filling)
+            }
+            _ => PrintsLoaded::default(),
+        };
+        let profiles = match mode {
+            ProfileMode::Composite => {
+                let mut all = ProfileBuilder::new(s.spec.tick_size);
+                let mut gaps = Gaps::default();
+                for m in built {
+                    all.merge(&m.builder);
+                    gaps = gaps.merged(m.gaps);
+                }
+                let (from, to) = (
+                    wanted.first().map_or(to, |w| w.from),
+                    wanted.last().map_or(to, |w| w.to),
+                );
+                let clock = TpoClock {
+                    balance_from: None,
+                    ..tpo_clock(calendar, from, to, rth)
+                };
+                let tpo = tpo(&all, clock);
+                vec![profile_output(
+                    &finish(&all),
+                    from,
+                    to,
+                    None,
+                    None,
+                    &gaps,
+                    tpo,
+                )]
+            }
+            _ => wanted
+                .iter()
+                .zip(&built)
+                .map(|(w, m)| {
+                    let tpo = tpo(&m.builder, tpo_clock(calendar, w.from, w.to, rth));
+                    profile_output(
+                        &finish(&m.builder),
+                        w.from,
+                        w.to,
+                        w.date,
+                        w.end,
+                        &m.gaps,
+                        tpo,
+                    )
+                })
+                .collect(),
+        };
+        Ok(VolumeProfileOutput {
+            instrument: s.id.clone(),
+            price_decimals: s.spec.price_decimals,
+            mode,
+            value_area_percent: pct,
+            columns: ["price", "volume", "buyVolume", "sellVolume"]
+                .map(str::to_owned)
+                .to_vec(),
+            period: (mode != ProfileMode::Range).then_some(period),
+            profiles,
+            filling,
+            loaded,
+            aggressor_source: source,
+            provider: s.provider.id().to_owned(),
+        })
+    }
+
     async fn read_into(
         &self,
         s: &Subject,
@@ -774,6 +947,10 @@ impl GetVolumeProfile {
     }
 }
 
+fn whole_profiles(out: &VolumeProfileOutput) -> usize {
+    out.profiles.iter().filter(|p| p.gaps.is_empty()).count()
+}
+
 fn period_of(mode: ProfileMode, asked: Option<ProfilePeriod>) -> Result<ProfilePeriod, ToolError> {
     match (mode, mode.period(), asked) {
         (ProfileMode::Range, _, Some(_)) => Err(invalid(
@@ -869,165 +1046,30 @@ impl Tool for GetVolumeProfile {
         ctx: &ToolCtx,
         input: GetVolumeProfileInput,
     ) -> Result<VolumeProfileOutput, ToolError> {
-        let s = Subject::resolve(&self.hub, &input.instrument).await?;
-        s.needs_prints()?;
-        let mode = input.mode.unwrap_or_default();
-        let pct = input
-            .value_area_percent
-            .unwrap_or(DEFAULT_VALUE_AREA * 100.0);
-        if !(1.0..=99.0).contains(&pct) {
-            return Err(invalid("valueAreaPercent must be 1..=99"));
-        }
-        let max_rows = input.max_rows.unwrap_or(DEFAULT_PROFILE_ROWS);
-        if max_rows == 0 || max_rows > MAX_PROFILE_ROWS {
-            return Err(invalid(format!("maxRows must be 1..={MAX_PROFILE_ROWS}")));
-        }
-        if input.row_ticks.is_some_and(|n| n == 0 || n > MAX_ROW_TICKS) {
-            return Err(invalid(format!("rowTicks must be 1..={MAX_ROW_TICKS}")));
-        }
-        if input
-            .tpo_minutes
-            .is_some_and(|n| n == 0 || n > MAX_TPO_MINUTES)
-        {
-            return Err(invalid(format!("tpoMinutes must be 1..={MAX_TPO_MINUTES}")));
-        }
-        let to = input.to.unwrap_or(ctx.now).min(ctx.now);
-        let rth = input.session == Some(SessionFilter::Rth);
-        let count = match (input.count, input.sessions) {
-            (Some(a), Some(b)) if a != b => {
-                return Err(invalid(
-                    "count and sessions are one setting (sessions is its older name); give one",
-                ));
+        let wait = Duration::from_millis(u64::from(
+            input.wait_ms.unwrap_or(0).min(MAX_PROFILE_WAIT_MS),
+        ));
+        let until = tokio::time::Instant::now() + wait;
+        let mut id = None;
+        let mut whole_at_first = input.known_whole.map(|n| n as usize);
+        loop {
+            let mut filled = id.as_ref().and_then(|id| self.hub.prints_landed(id));
+            let out = self.answer(ctx, &input).await?;
+            let whole = whole_profiles(&out);
+            let more_whole = whole_at_first.is_some_and(|first| whole > first);
+            if !out.filling || more_whole || tokio::time::Instant::now() >= until {
+                return Ok(out);
             }
-            (a, b) => a.or(b),
-        };
-        let period = period_of(mode, input.period)?;
-        let days = DaysToLoad::of(input.days_to_load)?;
-        let pulls = days.pulls(s.spec.sessions, ctx.now);
-        let wanted: Vec<Wanted> = match mode {
-            ProfileMode::Range => {
-                let from = input.from.ok_or_else(|| invalid("range mode needs from"))?;
-                if from >= to {
-                    return Err(invalid("from must be before to"));
+            whole_at_first.get_or_insert(whole);
+            let _studying = self.hub.study_as(&out.instrument, asker(ctx));
+            match filled.as_mut() {
+                Some(rx) => {
+                    let _ = tokio::time::timeout_at(until, rx.changed()).await;
                 }
-                vec![Wanted {
-                    from,
-                    to,
-                    date: None,
-                    end: None,
-                    pieces: range_pieces(s.spec.sessions, from, to, rth),
-                }]
+                None if id.is_none() => id = Some(out.instrument),
+                None => tokio::time::sleep_until(until).await,
             }
-            _ => {
-                let default = if mode == ProfileMode::Composite { 5 } else { 1 };
-                let n = count.unwrap_or(default);
-                if n == 0 {
-                    return Err(invalid("count must be 1 or more"));
-                }
-                recent_periods(s.spec.sessions, period, to, n as usize, rth)
-                    .into_iter()
-                    .map(Wanted::from)
-                    .collect()
-            }
-        };
-        let _recording = self.hub.study_as(&s.id, asker(ctx));
-        let mut source = None;
-        let mut built = Vec::with_capacity(wanted.len());
-        for w in wanted.iter().rev() {
-            let m = self.measure(&s, w, ctx.now, pulls, &mut source).await?;
-            let beyond_held = mode == ProfileMode::Composite
-                && !built.is_empty()
-                && m.builder.prints() == 0
-                && !m.filling;
-            if beyond_held {
-                break;
-            }
-            built.push(m);
         }
-        built.reverse();
-        let wanted = &wanted[wanted.len() - built.len()..];
-        let row_ticks = |b: &ProfileBuilder| match input.row_ticks {
-            Some(n) => n.max(auto_row_ticks(b.span_ticks(), MAX_FIXED_ROWS)),
-            None => auto_row_ticks(b.span_ticks(), max_rows),
-        };
-        let finish = |b: &ProfileBuilder| b.finish(row_ticks(b), pct / 100.0);
-        let calendar = s.spec.sessions;
-        let tpo = |b: &ProfileBuilder, clock: TpoClock| {
-            input
-                .tpo_minutes
-                .map(|m| tpo_output(tpo_profile(b, &clock, m, row_ticks(b), pct / 100.0)))
-        };
-        let filling = built.iter().any(|m| m.filling);
-        let loaded = match (wanted.first(), wanted.last()) {
-            (Some(first), Some(last)) => {
-                let floor = days.floor(calendar, ctx.now);
-                let window = tessera_store::ticks::Span::new(first.from.max(floor).0, last.to.0);
-                let gaps = built
-                    .iter()
-                    .fold(Gaps::default(), |g, m| g.merged(m.gaps.clone()));
-                loaded(calendar, &gaps, window, self.hub.refused(&s.id) && !filling)
-            }
-            _ => PrintsLoaded::default(),
-        };
-        let profiles = match mode {
-            ProfileMode::Composite => {
-                let mut all = ProfileBuilder::new(s.spec.tick_size);
-                let mut gaps = Gaps::default();
-                for m in built {
-                    all.merge(&m.builder);
-                    gaps = gaps.merged(m.gaps);
-                }
-                let (from, to) = (
-                    wanted.first().map_or(to, |w| w.from),
-                    wanted.last().map_or(to, |w| w.to),
-                );
-                let clock = TpoClock {
-                    balance_from: None,
-                    ..tpo_clock(calendar, from, to, rth)
-                };
-                let tpo = tpo(&all, clock);
-                vec![profile_output(
-                    &finish(&all),
-                    from,
-                    to,
-                    None,
-                    None,
-                    &gaps,
-                    tpo,
-                )]
-            }
-            _ => wanted
-                .iter()
-                .zip(&built)
-                .map(|(w, m)| {
-                    let tpo = tpo(&m.builder, tpo_clock(calendar, w.from, w.to, rth));
-                    profile_output(
-                        &finish(&m.builder),
-                        w.from,
-                        w.to,
-                        w.date,
-                        w.end,
-                        &m.gaps,
-                        tpo,
-                    )
-                })
-                .collect(),
-        };
-        Ok(VolumeProfileOutput {
-            instrument: s.id.clone(),
-            price_decimals: s.spec.price_decimals,
-            mode,
-            value_area_percent: pct,
-            columns: ["price", "volume", "buyVolume", "sellVolume"]
-                .map(str::to_owned)
-                .to_vec(),
-            period: (mode != ProfileMode::Range).then_some(period),
-            profiles,
-            filling,
-            loaded,
-            aggressor_source: source,
-            provider: s.provider.id().to_owned(),
-        })
     }
 
     fn summarize(&self, out: &VolumeProfileOutput) -> Option<String> {

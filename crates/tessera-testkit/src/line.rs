@@ -30,21 +30,22 @@ impl Line {
 
     pub async fn send(&self, rows: usize) {
         let _turn = self.turns.turn().await;
-        tokio::time::sleep(self.first_answer + self.streams(rows)).await;
+        self.answer(rows).await;
     }
 
     pub async fn send_replies(&self, prints: usize) {
-        let cap = self.reply_cap(line::priority());
         let _pages = self.claim();
         let mut left = prints;
-        loop {
-            let reply = left.min(cap);
-            self.send(reply).await;
+        while left > 0 {
+            let _turn = self.turns.turn().await;
+            let reply = left.min(self.reply_cap(line::priority()));
+            self.answer(reply).await;
             left -= reply;
-            if left == 0 {
-                return;
-            }
         }
+    }
+
+    async fn answer(&self, rows: usize) {
+        tokio::time::sleep(self.first_answer + self.streams(rows)).await;
     }
 
     fn streams(&self, rows: usize) -> Duration {
@@ -55,6 +56,8 @@ impl Line {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::time::Instant;
 
     fn line() -> Line {
@@ -104,10 +107,7 @@ mod tests {
     async fn a_download_waits_for_the_whole_prints_replay_not_just_its_page() {
         let line = line();
         let began = Instant::now();
-        let prints = line::ranked(
-            std::sync::Arc::new(|| Priority::Prints),
-            line.send_replies(60_000),
-        );
+        let prints = line::ranked(Arc::new(|| Priority::Prints), line.send_replies(60_000));
         let download = async {
             tokio::time::sleep(Duration::from_millis(500)).await;
             line::behind(line.send(1_000)).await;
@@ -115,5 +115,34 @@ mod tests {
         };
         let ((), download_done) = tokio::join!(prints, download);
         assert_eq!(download_done, Duration::from_millis(9_100));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_replay_promoted_while_it_waits_pages_at_its_new_rank() {
+        let line = line();
+        let promoted = Arc::new(AtomicBool::new(false));
+        let rank: line::Rank = {
+            let promoted = Arc::clone(&promoted);
+            Arc::new(move || {
+                if promoted.load(Ordering::SeqCst) {
+                    Priority::Foreground
+                } else {
+                    Priority::Background
+                }
+            })
+        };
+        let began = Instant::now();
+        let chart = line.send(10_000);
+        let replay = async {
+            tokio::task::yield_now().await;
+            line::ranked(rank, line.send_replies(30_000)).await;
+            began.elapsed()
+        };
+        let promote = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            promoted.store(true, Ordering::SeqCst);
+        };
+        let ((), replay_done, ()) = tokio::join!(chart, replay, promote);
+        assert_eq!(replay_done, Duration::from_secs(6));
     }
 }

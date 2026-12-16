@@ -114,6 +114,7 @@ struct Flow {
     tape: Mutex<Tape>,
     past: Mutex<Past>,
     filled: watch::Sender<u64>,
+    landed: watch::Sender<u64>,
     sessions_pulled: AtomicU64,
     depth: Mutex<DepthRecorder>,
     trades: broadcast::Sender<Arc<Printed>>,
@@ -147,6 +148,15 @@ impl Flow {
     fn whole(&self) -> Vec<Span> {
         let t = self.tape.lock();
         self.past.lock().whole(&t.cut())
+    }
+
+    fn fill_landed(&self) {
+        self.filled.send_modify(|n| *n += 1);
+        self.step_landed();
+    }
+
+    fn step_landed(&self) {
+        self.landed.send_modify(|n| *n += 1);
     }
 
     fn owed_hole(&self) -> Option<Span> {
@@ -217,6 +227,7 @@ impl Flow {
             tape: Mutex::new(Tape::new(id.clone(), TAPE_MAX)),
             past: Mutex::new(Past::default()),
             filled: watch::channel(0).0,
+            landed: watch::channel(0).0,
             sessions_pulled: AtomicU64::new(0),
             depth: Mutex::new(DepthRecorder::default()),
             trades: broadcast::channel(TRADE_FANOUT).0,
@@ -428,11 +439,13 @@ enum Prep {
     Recording(Lingering),
 }
 
+type Flows = Arc<Mutex<HashMap<InstrumentId, Arc<Flow>>>>;
+
 pub struct MarketHub {
     router: Arc<MarketRouter>,
     bus: Arc<EventBus>,
     pumps: Pumps<PumpKey>,
-    flows: Mutex<HashMap<InstrumentId, Arc<Flow>>>,
+    flows: Flows,
     minute_fills: minutes::MinuteFills,
     latest: LatestMap,
     use_ticks: AtomicU64,
@@ -1137,7 +1150,7 @@ fn start_fill(
         }
         if let Some(f) = weak.upgrade() {
             f.past.lock().end_fill(generation);
-            f.filled.send_modify(|n| *n += 1);
+            f.fill_landed();
         }
     })))
 }
@@ -1271,6 +1284,7 @@ async fn fill_session(
         };
         let prints: Vec<Print> = rows.iter().map(Print::of_row).collect();
         f.past.lock().commit(generation, span.start, &prints);
+        f.step_landed();
     }
 }
 
@@ -1475,7 +1489,7 @@ impl MarketHub {
             router,
             bus,
             pumps: Pumps::new(),
-            flows: Mutex::new(HashMap::new()),
+            flows: Flows::default(),
             minute_fills: minutes::MinuteFills::default(),
             latest: Arc::new(Mutex::new(HashMap::new())),
             use_ticks: AtomicU64::new(0),
@@ -1568,6 +1582,10 @@ impl MarketHub {
 
     pub fn prints_filled(&self, id: &InstrumentId) -> Option<watch::Receiver<u64>> {
         self.flows.lock().get(id).map(|f| f.filled.subscribe())
+    }
+
+    pub fn prints_landed(&self, id: &InstrumentId) -> Option<watch::Receiver<u64>> {
+        self.flows.lock().get(id).map(|f| f.landed.subscribe())
     }
 
     pub fn pulling(&self, id: &InstrumentId) -> bool {

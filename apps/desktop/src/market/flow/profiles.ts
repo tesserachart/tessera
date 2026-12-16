@@ -38,6 +38,9 @@ import {
 } from './hub.ts';
 
 const PAGE_PERIODS = 10;
+const PROFILE_WAIT_MS = 5_000;
+export const ASK_AGAIN_AFTER_A_WAIT_MS = 100;
+const askAgainAfterAWait = () => ASK_AGAIN_AFTER_A_WAIT_MS;
 const REFRESH_MS = 60_000;
 export const OPEN_SPAN_REFRESH_MS = 5_000;
 const SPAN_KEEP_MS = 120_000;
@@ -205,6 +208,11 @@ function wholeSessionsOf(answer: SessionsAnswer): SessionsAnswer {
 interface SessionsQuestion {
   readonly sessions: number;
   readonly to?: number;
+  readonly knownWhole?: number;
+}
+
+function wholeCount(out: VolumeProfileOutput): number {
+  return out.profiles.filter((p) => p.gaps.length === 0).length;
 }
 
 interface SessionsAnswer {
@@ -367,14 +375,17 @@ class PeriodList {
     const whole = this.running.hold(() => {
       this.settling = false;
     });
+    let knownWhole = 0;
     try {
       const answer = await wholeAnswer(
-        () => this.question(live, { sessions }, (err) => retryFeedError(err) && live()),
+        () => this.question(live, { sessions, knownWhole }, (err) => retryFeedError(err) && live()),
         live,
         (_, filling) => {
           asked();
+          knownWhole = wholeCount(filling.all);
           this.takeNewest(filling, wholeSessionsOf(filling));
         },
+        askAgainAfterAWait,
       );
       if (!answer) return;
       this.takeNewest(answer);
@@ -427,7 +438,7 @@ class PeriodList {
         Runtime.invoke(appClient(), 'market.get_volume_profile', {
           instrument: this.flow.instrument,
           mode: this.period,
-          ...(input.session ? { session: input.session } : {}),
+          ...(input.session ? { session: input.session } : { waitMs: PROFILE_WAIT_MS, knownWhole: input.knownWhole }),
           sessions: input.sessions,
           ...(input.to === undefined ? {} : { to: msToNs(input.to) }),
           ...(this.tpoMinutes === null ? {} : { tpoMinutes: this.tpoMinutes }),
@@ -486,12 +497,17 @@ class PeriodList {
       for (let to = this.nextOlder(); to !== null; to = this.nextOlder()) {
         const periods = Math.ceil((to - this.wantFrom) / (PERIOD_DAYS[this.period] * DAY_MS));
         const left = this.wantCount - this.list.length;
-        const q = { sessions: Math.min(PAGE_PERIODS, left, Math.max(1, periods)), to };
+        const sessions = Math.min(PAGE_PERIODS, left, Math.max(1, periods));
+        let knownWhole = 0;
         const before = this.oldestRead;
         const answer = await wholeAnswer(
-          () => this.question(live, q),
+          () => this.question(live, { sessions, to, knownWhole }),
           live,
-          (_, filling) => this.takeOlder(wholeSessionsOf(filling)),
+          (_, filling) => {
+            knownWhole = wholeCount(filling.all);
+            this.takeOlder(wholeSessionsOf(filling));
+          },
+          askAgainAfterAWait,
         );
         if (!answer) return;
         this.olderError = null;
@@ -562,6 +578,7 @@ interface Held {
   q: Question;
   maxAge: number;
   data: SessionProfileData | null;
+  shown: SessionProfileData | null;
   gaps: readonly TimeSpan[];
   at: number;
   asked: number;
@@ -569,6 +586,13 @@ interface Held {
   answered: boolean;
   error: string | null;
   loaded: Loaded | null;
+}
+
+function withConceptComposite(data: SessionProfileData, levels: readonly Level[]): SessionProfileData {
+  const poc = field(levels, 'cpoc');
+  const vah = field(levels, 'cvah');
+  const val = field(levels, 'cval');
+  return poc !== null && vah !== null && val !== null ? { ...data, levels: { poc, vah, val } } : data;
 }
 
 interface Question {
@@ -651,13 +675,9 @@ export class ProfileFeed implements ProfileSource {
     const key = `${period}:${String(count)}:${rth ? 'rth' : 'all'}`;
     const held = this.ask(this.composites, key, { mode: 'composite', period, count, rth }, REFRESH_MS);
     const data = held.data;
-    if (data && !rth && count === 5 && period === 'session') {
-      const poc = field(this.levels, 'cpoc');
-      const vah = field(this.levels, 'cvah');
-      const val = field(this.levels, 'cval');
-      if (poc !== null && vah !== null && val !== null) return { ...data, levels: { poc, vah, val } };
-    }
-    return data;
+    if (!data || rth || count !== 5 || period !== 'session') return data;
+    held.shown ??= withConceptComposite(data, this.levels);
+    return held.shown;
   }
 
   span(from: number, to: number | null, hours: ProfileHours): SessionProfileData | null {
@@ -694,6 +714,7 @@ export class ProfileFeed implements ProfileSource {
         q,
         maxAge,
         data: null,
+        shown: null,
         gaps: NO_GAPS,
         at: 0,
         asked: now,
@@ -722,6 +743,7 @@ export class ProfileFeed implements ProfileSource {
       rowTicks: 1,
       maxRows: 500,
       daysToLoad: this.days,
+      waitMs: PROFILE_WAIT_MS,
     });
   }
 
@@ -733,12 +755,13 @@ export class ProfileFeed implements ProfileSource {
       this.changed.emit();
     };
     this.running.run(
-      () => wholeAnswer(() => this.question(q), this.running.live(), loading),
+      () => wholeAnswer(() => this.question(q), this.running.live(), loading, askAgainAfterAWait),
       (out) => {
         held.reading = false;
         if (!out) return;
         const p = out.profiles[out.profiles.length - 1];
         held.data = p ? profileData(p, this.flow.grid.tick, q.period ?? 'session') : null;
+        held.shown = null;
         held.gaps = p ? gapsOf(p.gaps) : NO_GAPS;
         held.loaded = loadedOf(out);
         held.at = this.flow.clock.now();

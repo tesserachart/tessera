@@ -161,13 +161,14 @@ export async function wholeAnswer<A extends Fillable>(
   question: () => Promise<A>,
   live: () => boolean,
   loading: (loaded: Loaded | null, filling: A) => void = () => undefined,
+  pause: (attempt: number) => number = sessionAgainMs,
 ): Promise<A | null> {
   for (let attempt = 1; ; attempt++) {
     const answer = await question();
     if (!live()) return null;
     if (!answer.filling) return answer;
     loading(loadedOf(answer), answer);
-    await new Promise((resolve) => setTimeout(resolve, sessionAgainMs(attempt)));
+    await new Promise((resolve) => setTimeout(resolve, pause(attempt)));
     if (!live()) return null;
   }
 }

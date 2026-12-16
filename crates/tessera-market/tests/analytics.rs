@@ -131,6 +131,8 @@ async fn a_session_profile_adds_up_to_its_bars() {
                 max_rows: None,
                 value_area_percent: None,
                 days_to_load: None,
+                wait_ms: None,
+                known_whole: None,
             },
         )
         .await
@@ -196,6 +198,8 @@ async fn composite_profiles_merge_sessions_and_ranges_follow_their_bars() {
         max_rows: Some(500),
         value_area_percent: Some(80.0),
         days_to_load: None,
+        wait_ms: None,
+        known_whole: None,
     };
     let each = tool
         .call(&agent(now()), input(ProfileMode::Session, Some(2)))

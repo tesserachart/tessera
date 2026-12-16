@@ -1,0 +1,41 @@
+{
+  "commit": "0bb0b9a",
+  "date": "2026-12-16",
+  "setup": {
+    "instrument": "NQ",
+    "tf": "5m",
+    "layers": [
+      {
+        "kind": "volume_profile",
+        "params": {
+          "inputs": {
+            "period": "composite",
+            "compositePeriod": "session",
+            "length": 5
+          }
+        }
+      }
+    ],
+    "feed": {
+      "requestMs": 1200,
+      "printsPerSecond": 9000
+    },
+    "fillDays": 8,
+    "runs": 3,
+    "timeoutS": 300
+  },
+  "sheet": {
+    "cold": {
+      "bars": {
+        "drawn": 6003,
+        "settled": 6003,
+        "refines": 0
+      },
+      "vp": {
+        "drawn": 23428,
+        "settled": 24578,
+        "refines": 1
+      }
+    }
+  }
+}

@@ -81,6 +81,7 @@ registerFlowView('volume_profile', (model, ctx) => {
   let feed: ProfileFeed | null = null;
   let period: ProfilePeriod | null = null;
   let length = 1;
+  let composite: { period: ProfilePeriod; hours: 'all' | 'rth' } | null = null;
   return {
     layers: [layer],
     apply(settings, _m, c) {
@@ -88,6 +89,10 @@ registerFlowView('volume_profile', (model, ctx) => {
       layer.setOptions(options, styleOf(settings));
       period = periodOf(options.period);
       length = options.length;
+      composite =
+        options.period === 'composite'
+          ? { period: options.compositePeriod, hours: options.hours === 'rth' ? 'rth' : 'all' }
+          : null;
       levels = c.levels;
       feed?.setLevels(levels);
     },
@@ -103,6 +108,7 @@ registerFlowView('volume_profile', (model, ctx) => {
       const fp = readsFootprints(settings) ? flow.useFootprints(c.tf!, days) : null;
       layer.setFootprints(fp?.feed.store ?? null);
       const want = () => {
+        if (composite) profiles.feed.composite(length, composite.period, composite.hours);
         if (layer.needFrom === null) return;
         if (period) profiles.feed.ensureFrom(period, layer.needFrom, length);
         if (fp) void fp.feed.ensureFrom(layer.needFrom);

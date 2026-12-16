@@ -65,4 +65,17 @@ valueAreaPercent?: number,
  * Sessions whose missing prints the call asks the connection for, the current one counting
  * as one (default 2, 1–60). Older ones are read from saved prints only.
  */
-daysToLoad?: number, };
+daysToLoad?: number, 
+/**
+ * While the prints are still loading (`filling`), wait up to this many milliseconds before
+ * answering, and answer as soon as one more profile is whole (no `gaps`) or loading ends
+ * (default 0: answer at once; at most 30,000). A caller that asks again after each `filling`
+ * answer then gets each profile the moment it is whole instead of on its next ask.
+ */
+waitMs?: number, 
+/**
+ * With `waitMs`: how many of the profiles asked the caller already holds whole from its last
+ * answer to this same question. The answer comes at once when more than that are whole (default:
+ * as many as are whole when the call starts).
+ */
+knownWhole?: number, };

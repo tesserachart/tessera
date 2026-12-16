@@ -582,7 +582,7 @@ async fn reach(
 ) {
     line::kept(pull(flow, router, disk, id, now)).await;
     if let Some(f) = flow.upgrade() {
-        f.filled.send_modify(|n| *n += 1);
+        f.fill_landed();
     }
 }
 
@@ -638,7 +638,7 @@ async fn pull(
                 f.reach.lock().mark(chunk);
                 if opens_its_session(disk.calendar, chunk) {
                     f.sessions_pulled.fetch_add(1, Ordering::Relaxed);
-                    f.filled.send_modify(|n| *n += 1);
+                    f.fill_landed();
                 }
             }
             Err(e) => {

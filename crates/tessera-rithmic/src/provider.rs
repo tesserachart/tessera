@@ -391,6 +391,7 @@ fn replay_failure(session: &Session, replay: &str, e: &RithmicError) -> MarketEr
 struct TickReply {
     rows: usize,
     cap: usize,
+    turn: Duration,
     reached_end: bool,
     trades: Vec<Trade>,
 }
@@ -401,12 +402,17 @@ async fn replay_ticks(
     key: &FeedKey,
     instrument: &InstrumentId,
     window: Window,
-    turn: Duration,
+    widened: bool,
 ) -> Result<TickReply, MarketError> {
     let (s, pace) = (Arc::clone(session), Arc::clone(pace));
     let (key, instrument) = (key.clone(), instrument.clone());
     session
         .with_history(move |h| async move {
+            let turn = if widened {
+                history::REPLY_STREAMS
+            } else {
+                line::priority().turn()
+            };
             let cap = pace.lock().reply_cap_within(turn);
             let req = TickBarReplayRequest::new()
                 .symbol(key.0.clone())
@@ -457,6 +463,7 @@ async fn replay_ticks(
             Ok(TickReply {
                 rows: ticks.len(),
                 cap,
+                turn,
                 reached_end,
                 trades,
             })
@@ -813,7 +820,7 @@ impl MarketDataProvider for RithmicMarket {
             end: to.0.div_euclid(NANOS_PER_SEC) + 1,
         };
         let mut pager = TickPager::new(window);
-        let mut turn = line::priority().turn();
+        let mut widened = false;
         let _pages = self.session.claim_history();
         while let Some(w) = pager.next_window() {
             let reply = replay_ticks(
@@ -822,7 +829,7 @@ impl MarketDataProvider for RithmicMarket {
                 &key,
                 &req.instrument,
                 w,
-                turn,
+                widened,
             )
             .await?;
             let mut seconds: Vec<i64> = reply.trades.iter().map(|t| t.ts.secs()).collect();
@@ -837,9 +844,9 @@ impl MarketDataProvider for RithmicMarket {
             let whole = match verdict {
                 TickVerdict::Whole => w,
                 TickVerdict::Complete(c) => c,
-                TickVerdict::Stuck if turn < history::REPLY_STREAMS => {
+                TickVerdict::Stuck if reply.turn < history::REPLY_STREAMS => {
                     pager.again(w);
-                    turn = history::REPLY_STREAMS;
+                    widened = true;
                     continue;
                 }
                 TickVerdict::Stuck => {

@@ -1,23 +1,19 @@
 use std::collections::HashMap;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 use parking_lot::Mutex;
 use tessera_core::market::Trade;
 use tessera_core::profile_minute::{ProfileMinute, minute_after, minute_of};
-use tessera_core::time::NANOS_PER_HOUR;
 use tessera_core::{InstrumentId, Timestamp};
 use tessera_store::ticks::{Span, holes};
 
 use super::disk::Disk;
 use super::gaps::session_parts;
-use super::{Flow, MarketHub, Pulls, Read, disk_of, once_served};
+use super::{Flows, MarketHub, Pulls, Read, disk_of, once_served};
 use crate::line::{self, Priority};
 use crate::provider::{MarketError, TradesRequest};
 use crate::router::MarketRouter;
 use crate::saved::{Contract, by_trade_date};
-
-pub const FIRST_MINUTE_ASK: i64 = 3 * NANOS_PER_HOUR;
-pub const MINUTE_ASK: i64 = 24 * NANOS_PER_HOUR;
 
 #[derive(Clone, Copy, Debug)]
 pub enum FlowPiece<'a> {
@@ -34,15 +30,33 @@ impl MinuteFills {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lane {
+    Studies,
+    Behind,
+}
+
+#[derive(Debug, Default)]
+struct Asking {
+    chunk: Option<Span>,
+    running: bool,
+}
+
+impl Asking {
+    fn start(&mut self) -> bool {
+        !std::mem::replace(&mut self.running, true)
+    }
+}
+
 #[derive(Debug, Default)]
 struct Fill {
     wanted: Vec<Span>,
     behind: Vec<Span>,
-    asking: Option<Span>,
+    studies: Asking,
+    back: Asking,
+    awaited: bool,
     by_ticks: Vec<Span>,
     through: Option<i64>,
-    running: bool,
-    asks: u32,
 }
 
 fn sorted_union(spans: impl IntoIterator<Item = Span>) -> Vec<Span> {
@@ -76,58 +90,76 @@ impl Fill {
         sorted_union(self.by_ticks.iter().copied().chain(after))
     }
 
-    fn want(&mut self, spans: &[Span], rank: Priority) -> bool {
-        let skip = sorted_union(self.ticks_only().into_iter().chain(self.asking));
+    fn asking(&mut self, lane: Lane) -> &mut Asking {
+        match lane {
+            Lane::Studies => &mut self.studies,
+            Lane::Behind => &mut self.back,
+        }
+    }
+
+    fn want(&mut self, spans: &[Span], rank: Priority) -> Option<Lane> {
+        let asked = self.studies.chunk.into_iter().chain(self.back.chunk);
+        let skip = sorted_union(self.ticks_only().into_iter().chain(asked));
         let fresh = minus(spans, &skip);
         if rank == Priority::Background {
             let fresh = minus(&fresh, &self.wanted);
             if fresh.is_empty() {
-                return false;
+                return None;
             }
             self.behind = sorted_union(self.behind.drain(..).chain(fresh));
-        } else {
-            if fresh.is_empty() {
-                return false;
-            }
-            self.behind = minus(&self.behind, &fresh);
-            self.wanted = sorted_union(self.wanted.drain(..).chain(fresh));
+            return self.back.start().then_some(Lane::Behind);
         }
-        let start = !self.running;
-        self.running = true;
-        start
+        if let Some(chunk) = self.back.chunk
+            && spans
+                .iter()
+                .any(|s| s.start < chunk.end && chunk.start < s.end)
+        {
+            self.awaited = true;
+        }
+        if fresh.is_empty() {
+            return None;
+        }
+        self.behind = minus(&self.behind, &fresh);
+        self.wanted = sorted_union(self.wanted.drain(..).chain(fresh));
+        self.studies.start().then_some(Lane::Studies)
+    }
+
+    fn rank(&self, lane: Lane) -> Priority {
+        if lane == Lane::Studies || self.awaited {
+            Priority::Foreground
+        } else {
+            Priority::Background
+        }
     }
 
     fn busy(&self) -> bool {
-        self.running
-            && (self.asking.is_some() || !self.wanted.is_empty() || !self.behind.is_empty())
+        let lane = |a: &Asking, left: &[Span]| a.running && (a.chunk.is_some() || !left.is_empty());
+        lane(&self.studies, &self.wanted) || lane(&self.back, &self.behind)
     }
 
     fn next(
         &mut self,
+        lane: Lane,
         calendar: tessera_core::session::SessionCalendar,
-    ) -> Option<(Span, Priority)> {
-        let newest = |spans: &[Span]| spans.iter().copied().max_by_key(|s| s.end);
-        let Some((newest, rank)) = newest(&self.wanted)
-            .map(|s| (s, Priority::Foreground))
-            .or_else(|| newest(&self.behind).map(|s| (s, Priority::Background)))
-        else {
-            self.running = false;
+    ) -> Option<Span> {
+        let pool = match lane {
+            Lane::Studies => &self.wanted,
+            Lane::Behind => &self.behind,
+        };
+        let Some(newest) = pool.iter().copied().max_by_key(|s| s.end) else {
+            self.asking(lane).running = false;
             return None;
         };
-        let size = if self.asks == 0 {
-            FIRST_MINUTE_ASK
-        } else {
-            MINUTE_ASK
-        };
-        let day = by_trade_date(calendar, newest)
+        let chunk = by_trade_date(calendar, newest)
             .last()
             .map_or(newest, |(_, part)| *part);
-        let chunk = Span::new(day.start.max(newest.end - size), newest.end);
         self.wanted = minus(&self.wanted, &[chunk]);
         self.behind = minus(&self.behind, &[chunk]);
-        self.asking = Some(chunk);
-        self.asks += 1;
-        Some((chunk, rank))
+        self.asking(lane).chunk = Some(chunk);
+        if lane == Lane::Behind {
+            self.awaited = false;
+        }
+        Some(chunk)
     }
 
     fn answered(&mut self, part: Span, covered_to: i64) {
@@ -135,8 +167,8 @@ impl Fill {
         self.by_ticks = sorted_union(self.by_ticks.drain(..).chain([uncovered]));
     }
 
-    fn done_asking(&mut self) {
-        self.asking = None;
+    fn done_asking(&mut self, lane: Lane) {
+        self.asking(lane).chunk = None;
     }
 
     fn published(&mut self, chunk: Span, minutes: &[ProfileMinute]) -> i64 {
@@ -309,9 +341,9 @@ impl MarketHub {
             .filter_map(|s| pulls.within(s))
             .collect();
         if !wanted.is_empty() {
-            let start = fill.lock().want(&wanted, line::priority());
-            if start {
-                self.spawn_minute_fill(disk, id.clone(), fill.clone());
+            let lane = fill.lock().want(&wanted, line::priority());
+            if let Some(lane) = lane {
+                self.spawn_minute_fill(disk, id.clone(), fill.clone(), lane);
             }
         }
         read.filling |= !read.gaps.is_empty() && fill.lock().busy();
@@ -345,12 +377,12 @@ impl MarketHub {
         self.minute_fills.of(&disk.contract)
     }
 
-    fn spawn_minute_fill(&self, disk: Disk, id: InstrumentId, fill: Arc<Mutex<Fill>>) {
+    fn spawn_minute_fill(&self, disk: Disk, id: InstrumentId, fill: Arc<Mutex<Fill>>, lane: Lane) {
         let router = Arc::clone(self.router());
-        let flow = self.recorded(&id).map(|f| Arc::downgrade(&f));
-        tokio::spawn(async move {
-            run_fill(&router, &disk, &id, &fill, flow.as_ref()).await;
-        });
+        let flows = Arc::clone(&self.flows);
+        tokio::spawn(line::kept(async move {
+            run_fill(&router, &disk, &id, (fill, lane), &flows).await;
+        }));
     }
 }
 
@@ -358,29 +390,23 @@ async fn run_fill(
     router: &Arc<MarketRouter>,
     disk: &Disk,
     id: &InstrumentId,
-    fill: &Mutex<Fill>,
-    flow: Option<&Weak<Flow>>,
+    (fill, lane): (Arc<Mutex<Fill>>, Lane),
+    flows: &Flows,
 ) {
-    let mut gates = None;
+    let _gates = (lane == Lane::Studies)
+        .then(|| (router.foreground().enter(), router.minute_fills().enter()));
     loop {
-        let next = fill.lock().next(disk.calendar);
-        let Some((chunk, rank)) = next else {
+        let next = fill.lock().next(lane, disk.calendar);
+        let Some(chunk) = next else {
             return;
         };
-        if rank == Priority::Background {
-            gates = None;
-        } else {
-            gates.get_or_insert_with(|| {
-                (router.foreground().enter(), router.minute_fills().enter())
-            });
-        }
         for part in unsaved_minutes(disk, chunk).await {
-            let covered_to = ask_minutes(router, disk, id, fill, part, rank).await;
+            let covered_to = ask_minutes(router, disk, id, (&fill, lane), part).await;
             fill.lock().answered(part, covered_to);
         }
-        fill.lock().done_asking();
-        if let Some(f) = flow.and_then(Weak::upgrade) {
-            f.filled.send_modify(|n| *n += 1);
+        fill.lock().done_asking(lane);
+        if let Some(f) = flows.lock().get(id) {
+            f.fill_landed();
         }
     }
 }
@@ -403,9 +429,8 @@ async fn ask_minutes(
     router: &Arc<MarketRouter>,
     disk: &Disk,
     id: &InstrumentId,
-    fill: &Mutex<Fill>,
+    (fill, lane): (&Arc<Mutex<Fill>>, Lane),
     part: Span,
-    rank: Priority,
 ) -> i64 {
     let req = TradesRequest {
         instrument: id.clone(),
@@ -417,7 +442,8 @@ async fn ask_minutes(
         let p = router.route_async(id).await?;
         p.replay_profile_minutes(req.clone()).await
     });
-    let answer = line::ranked(Arc::new(move || rank), ask).await;
+    let waiting = Arc::clone(fill);
+    let answer = line::ranked(Arc::new(move || waiting.lock().rank(lane)), ask).await;
     match answer {
         Ok(minutes) => {
             let covered_to = fill.lock().published(part, &minutes);
@@ -531,40 +557,70 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_span_wanted_from_behind_waits_for_every_span_a_study_wants() {
-        let mut fill = Fill::default();
-        let month = Span::new(
+    fn month() -> Span {
+        Span::new(
             at("2026-09-08T18:00:00-04:00").0,
             at("2026-10-02T17:00:00-04:00").0,
-        );
-        let today = Span::new(
+        )
+    }
+
+    fn today() -> Span {
+        Span::new(
             at("2026-10-06T18:00:00-04:00").0,
             at("2026-10-07T11:00:00-04:00").0,
+        )
+    }
+
+    #[test]
+    fn a_study_never_waits_behind_a_span_asked_from_behind() {
+        let mut fill = Fill::default();
+        assert_eq!(
+            fill.want(&[month()], Priority::Background),
+            Some(Lane::Behind)
         );
-        assert!(fill.want(&[month], Priority::Background));
-        assert!(!fill.want(&[today], Priority::Foreground));
-        let mut ranks = Vec::new();
-        while let Some((chunk, rank)) = fill.next(CAL) {
+        let behind = fill.next(Lane::Behind, CAL).unwrap();
+        assert_eq!(
+            fill.want(&[today()], Priority::Foreground),
+            Some(Lane::Studies),
+            "the studies' lane starts while the behind lane's ask still waits"
+        );
+        assert_eq!(fill.next(Lane::Studies, CAL), Some(today()));
+        assert_eq!(fill.rank(Lane::Studies), Priority::Foreground);
+        assert_eq!(fill.rank(Lane::Behind), Priority::Background);
+        assert!(month().contains(behind.start));
+        let mut asked = Vec::new();
+        while let Some(chunk) = fill.next(Lane::Behind, CAL) {
             fill.answered(chunk, chunk.end);
-            ranks.push((today.contains(chunk.start), rank));
+            fill.done_asking(Lane::Behind);
+            asked.push(chunk);
         }
-        let first_behind = ranks
-            .iter()
-            .position(|(_, r)| *r == Priority::Background)
-            .unwrap();
         assert!(
-            ranks[..first_behind]
-                .iter()
-                .all(|(t, r)| *t && *r == Priority::Foreground),
-            "{ranks:?}"
+            asked.iter().all(|c| !today().contains(c.start)),
+            "the behind lane leaves what the studies want: {asked:?}"
         );
-        assert!(
-            ranks[first_behind..]
-                .iter()
-                .all(|(t, r)| !*t && *r == Priority::Background),
-            "{ranks:?}"
+    }
+
+    #[test]
+    fn a_span_asked_from_behind_goes_as_a_studys_once_a_study_wants_it() {
+        let mut fill = Fill::default();
+        fill.want(&[month()], Priority::Background);
+        let behind = fill.next(Lane::Behind, CAL).unwrap();
+        fill.want(&[today()], Priority::Foreground);
+        assert_eq!(
+            fill.rank(Lane::Behind),
+            Priority::Background,
+            "a study wanting another span leaves it behind"
         );
+        assert_eq!(
+            fill.want(&[behind], Priority::Foreground),
+            None,
+            "the span is already being asked"
+        );
+        assert_eq!(fill.rank(Lane::Behind), Priority::Foreground);
+        fill.answered(behind, behind.end);
+        fill.done_asking(Lane::Behind);
+        fill.next(Lane::Behind, CAL);
+        assert_eq!(fill.rank(Lane::Behind), Priority::Background);
     }
 
     #[test]
@@ -576,27 +632,39 @@ mod tests {
         );
         fill.want(&[day], Priority::Background);
         fill.want(&[day], Priority::Foreground);
-        assert!(matches!(fill.next(CAL), Some((_, Priority::Foreground))));
-        assert!(
-            !fill.want(&[day], Priority::Background),
+        assert_eq!(fill.next(Lane::Behind, CAL), None);
+        assert!(fill.next(Lane::Studies, CAL).is_some());
+        assert_eq!(
+            fill.want(&[day], Priority::Background),
+            None,
             "already wanted in front"
         );
     }
 
     #[test]
-    fn the_fill_asks_newest_first_small_then_a_day_and_never_twice() {
+    fn the_fill_asks_each_trade_date_whole_newest_first_and_never_twice() {
         let mut fill = Fill::default();
         let open = at("2026-10-05T18:00:00-04:00").0;
+        let today = at("2026-10-06T18:00:00-04:00").0;
         let now = at("2026-10-07T11:00:00-04:00").0;
-        assert!(fill.want(&[Span::new(open, now)], Priority::Foreground));
-        assert!(
-            !fill.want(&[Span::new(open, now)], Priority::Foreground),
-            "one fill at a time"
+        assert_eq!(
+            fill.want(&[Span::new(open, now)], Priority::Foreground),
+            Some(Lane::Studies)
         );
-        let first = fill.next(CAL).unwrap().0;
-        assert_eq!(first, Span::new(now - FIRST_MINUTE_ASK, now));
-        assert!(
-            !fill.want(&[first], Priority::Foreground),
+        assert_eq!(
+            fill.want(&[Span::new(open, now)], Priority::Foreground),
+            None,
+            "one fill a lane at a time"
+        );
+        let first = fill.next(Lane::Studies, CAL).unwrap();
+        assert_eq!(
+            first,
+            Span::new(today, now),
+            "today's session in one ask, so its profile needs one answer"
+        );
+        assert_eq!(
+            fill.want(&[first], Priority::Foreground),
+            None,
             "a span being asked is not wanted again"
         );
         let minutes = [ProfileMinute {
@@ -611,11 +679,12 @@ mod tests {
             "the minutes not yet published stay for prints"
         );
         fill.answered(first, covered_to);
-        let second = fill.next(CAL).unwrap().0;
+        fill.done_asking(Lane::Studies);
+        let second = fill.next(Lane::Studies, CAL).unwrap();
         assert_eq!(
             second,
-            Span::new(at("2026-10-06T18:00:00-04:00").0, first.start),
-            "then the rest of that trade date"
+            Span::new(open, today),
+            "then the trade date before, whole"
         );
         assert_eq!(
             fill.published(second, &[]),
@@ -623,17 +692,12 @@ mod tests {
             "older than what was published"
         );
         fill.answered(second, second.end);
-        let third = fill.next(CAL).unwrap().0;
-        assert_eq!(
-            third,
-            Span::new(open, second.start),
-            "then the trade date before"
-        );
-        fill.answered(third, third.end);
-        assert_eq!(fill.next(CAL), None);
+        fill.done_asking(Lane::Studies);
+        assert_eq!(fill.next(Lane::Studies, CAL), None);
         assert!(!fill.busy());
-        assert!(
-            !fill.want(&[Span::new(now - M, now)], Priority::Foreground),
+        assert_eq!(
+            fill.want(&[Span::new(now - M, now)], Priority::Foreground),
+            None,
             "published-after is prints"
         );
         assert_eq!(fill.ticks_only(), vec![Span::new(now - M, i64::MAX)]);

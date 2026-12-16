@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use tessera_core::market::{Aggressor, AggressorSource};
@@ -216,6 +217,61 @@ async fn a_chart_replay_waits_for_at_most_one_small_background_reply() {
         assert!(
             waited_behind <= 1,
             "the chart waited behind {waited_behind} download replies: {:?}",
+            seen.asked
+        );
+    }
+    market.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replay_promoted_while_it_waits_asks_the_reply_of_its_new_rank() {
+    let feed = streaming(800, 20_000.0);
+    let gw = Gateway::start(feed.clone()).await;
+    let market = gw.market();
+    market.reconnect().await.unwrap();
+    let download = {
+        let m = Arc::clone(&market);
+        tokio::spawn(line::behind(
+            async move { m.replay_trades(ask("ESZ6")).await },
+        ))
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let studied = Arc::new(AtomicBool::new(false));
+    let rank: line::Rank = {
+        let studied = Arc::clone(&studied);
+        Arc::new(move || {
+            if studied.load(Ordering::SeqCst) {
+                line::Priority::Foreground
+            } else {
+                line::Priority::Background
+            }
+        })
+    };
+    let edge = {
+        let m = Arc::clone(&market);
+        tokio::spawn(line::ranked(rank, async move {
+            m.replay_trades(TradesRequest {
+                to: Some(Timestamp::from_secs(START + 2)),
+                ..ask("NQZ6")
+            })
+            .await
+        }))
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    studied.store(true, Ordering::SeqCst);
+    let got = edge.await.unwrap().unwrap();
+    download.abort();
+    assert_eq!(got.len(), feed.prints_between(START, START + 2).len());
+    let foreground = TickPace::default().reply_cap_within(line::FOREGROUND_TURN);
+    {
+        let seen = gw.seen.lock();
+        let edge_asks: Vec<_> = seen.asked.iter().filter(|a| a.to - a.from <= 3).collect();
+        assert!(!edge_asks.is_empty(), "{:?}", seen.asked);
+        assert!(
+            edge_asks
+                .iter()
+                .all(|a| a.max_count == i32::try_from(foreground).ok()),
+            "a replay promoted before its turn asks a foreground reply: {:?}",
             seen.asked
         );
     }
