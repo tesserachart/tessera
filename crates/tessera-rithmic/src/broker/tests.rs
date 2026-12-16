@@ -41,6 +41,29 @@ fn broker(system: &str) -> RithmicBroker {
 }
 
 fn broker_at(system: &str, gateway_url: &str, connect_timeout: Duration) -> RithmicBroker {
+    let b = awaiting_snapshot(system, gateway_url, connect_timeout);
+    b.inner
+        .on_pnl_message(&account_snapshot(SNAPSHOT_SSBOE), None);
+    b
+}
+
+const SNAPSHOT_SSBOE: i32 = 1_791_390_000;
+
+fn account_snapshot(ssboe: i32) -> RithmicMessage {
+    RithmicMessage::AccountPnLPositionUpdate(msg!(AccountPnLPositionUpdate {
+        is_snapshot: Some(true),
+        account_id: Some(ACCOUNT.into()),
+        account_balance: Some("25000.00".into()),
+        cash_on_hand: Some("25000.00".into()),
+        open_position_pnl: Some("0.00".into()),
+        day_pnl: Some("0.00".into()),
+        available_buying_power: Some(String::new()),
+        min_account_balance: Some("24000.00".into()),
+        ssboe: Some(ssboe),
+    }))
+}
+
+fn awaiting_snapshot(system: &str, gateway_url: &str, connect_timeout: Duration) -> RithmicBroker {
     let login = RithmicLogin {
         user: "someone".into(),
         password: "not-a-password".into(),
@@ -80,19 +103,6 @@ fn broker_at(system: &str, gateway_url: &str, connect_timeout: Duration) -> Rith
                 max_order_quantity: Some(8),
             }
         ))]);
-    b.inner.on_pnl_message(
-        &RithmicMessage::AccountPnLPositionUpdate(msg!(AccountPnLPositionUpdate {
-            is_snapshot: Some(true),
-            account_id: Some(ACCOUNT.into()),
-            account_balance: Some("25000.00".into()),
-            cash_on_hand: Some("25000.00".into()),
-            open_position_pnl: Some("0.00".into()),
-            day_pnl: Some("0.00".into()),
-            available_buying_power: Some(String::new()),
-            min_account_balance: Some("24000.00".into()),
-        })),
-        None,
-    );
     b.inner.link.lock().assume(ConnectionPhase::Live);
     b
 }
@@ -667,4 +677,111 @@ async fn events_leave_in_the_order_their_changes_were_made() {
         seen.push(reason.parse::<usize>().unwrap());
     }
     assert_eq!(seen, (0..THREADS * CHANGES).collect::<Vec<_>>());
+}
+
+fn es_position(net: i32, ssboe: i32, snapshot: bool) -> RithmicMessage {
+    RithmicMessage::InstrumentPnLPositionUpdate(msg!(InstrumentPnLPositionUpdate {
+        is_snapshot: snapshot.then_some(true),
+        account_id: Some(ACCOUNT.into()),
+        symbol: Some("ESZ6".into()),
+        exchange: Some("CME".into()),
+        net_quantity: Some(net),
+        avg_open_fill_price: Some(6700.25),
+        ssboe: Some(ssboe),
+    }))
+}
+
+fn es_buy(fill_id: &str) -> RithmicMessage {
+    RithmicMessage::ExchangeOrderNotification(msg!(ExchangeOrderNotification {
+        account_id: Some(ACCOUNT.into()),
+        notify_type: Some(5),
+        fill_id: Some(fill_id.into()),
+        symbol: Some("ESZ6".into()),
+        exchange: Some("CME".into()),
+        transaction_type: Some(1),
+        fill_price: Some(6700.25),
+        fill_size: Some(1),
+        source_ssboe: Some(SNAPSHOT_SSBOE + 5),
+    }))
+}
+
+async fn es_held(b: &RithmicBroker) -> Option<Qty> {
+    let a = account_id(b);
+    b.positions(&a)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.instrument == es())
+        .map(|p| p.qty)
+}
+
+#[tokio::test]
+async fn an_account_shows_once_its_snapshot_lands_with_the_newer_updates_that_came_first() {
+    let b = awaiting_snapshot("Apex", "wss://gateway.invalid:443", Duration::from_secs(20));
+    let a = account_id(&b);
+    b.inner.on_pnl_message(
+        &RithmicMessage::AccountPnLPositionUpdate(msg!(AccountPnLPositionUpdate {
+            account_id: Some(ACCOUNT.into()),
+            open_position_pnl: Some("-12.50".into()),
+            ssboe: Some(SNAPSHOT_SSBOE + 1),
+        })),
+        None,
+    );
+    assert!(
+        b.summary(&a).await.is_err(),
+        "an update alone is not the account"
+    );
+
+    b.inner
+        .on_pnl_message(&account_snapshot(SNAPSHOT_SSBOE), None);
+    let s = b.summary(&a).await.unwrap();
+    assert_eq!(s.balance.amount, Decimal::from(25_000));
+    assert_eq!(s.open_pnl.amount, Decimal::from_str("-12.50").unwrap());
+    assert_eq!(s.net_liq.amount, Decimal::from_str("24987.50").unwrap());
+
+    b.inner.on_pnl_message(
+        &RithmicMessage::AccountPnLPositionUpdate(msg!(AccountPnLPositionUpdate {
+            account_id: Some(ACCOUNT.into()),
+            account_balance: Some("1.00".into()),
+            open_position_pnl: Some("-500.00".into()),
+            ssboe: Some(SNAPSHOT_SSBOE - 1),
+        })),
+        None,
+    );
+    assert_eq!(b.summary(&a).await.unwrap(), s);
+}
+
+#[tokio::test]
+async fn a_position_update_older_than_the_snapshot_moves_nothing_and_swallows_no_fill() {
+    let b = broker("Apex");
+    b.inner
+        .on_pnl_message(&es_position(2, SNAPSHOT_SSBOE, true), None);
+    assert_eq!(es_held(&b).await, Some(Qty::from(2)));
+
+    b.inner
+        .on_pnl_message(&es_position(1, SNAPSHOT_SSBOE - 1, false), None);
+    assert_eq!(es_held(&b).await, Some(Qty::from(2)));
+
+    b.inner.on_order_message(&es_buy("F1"), None);
+    assert_eq!(es_held(&b).await, Some(Qty::from(3)));
+}
+
+#[tokio::test]
+async fn a_position_update_before_the_snapshot_is_owed_no_later_fill() {
+    let b = awaiting_snapshot("Apex", "wss://gateway.invalid:443", Duration::from_secs(20));
+    b.inner
+        .on_pnl_message(&es_position(1, SNAPSHOT_SSBOE + 1, false), None);
+    b.inner.on_order_message(&es_buy("F1"), None);
+    b.inner
+        .on_pnl_message(&account_snapshot(SNAPSHOT_SSBOE), None);
+    b.inner
+        .on_pnl_message(&es_position(1, SNAPSHOT_SSBOE, true), None);
+    assert_eq!(es_held(&b).await, Some(Qty::from(1)));
+
+    b.inner.on_order_message(&es_buy("F2"), None);
+    assert_eq!(
+        es_held(&b).await,
+        Some(Qty::from(2)),
+        "the buy after the snapshot counts until the P&L shows it"
+    );
 }

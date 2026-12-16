@@ -9,7 +9,10 @@ use futures::StreamExt;
 use futures::stream::BoxStream;
 use parking_lot::{Mutex, RwLock};
 use rithmic_rs::rti::messages::RithmicMessage;
-use rithmic_rs::rti::{ExchangeOrderNotification, ResponseShowFillHistory};
+use rithmic_rs::rti::{
+    AccountPnLPositionUpdate, ExchangeOrderNotification, InstrumentPnLPositionUpdate,
+    ResponseShowFillHistory,
+};
 use rithmic_rs::{
     ConnectStrategy, FillHistoryRange, RithmicAccount, RithmicBracketLevelAdjustment,
     RithmicCancelOrder, RithmicError, RithmicModifyOrder, RithmicOrderPlant,
@@ -103,6 +106,7 @@ struct Entry {
     pnl: AccountPnl,
     pnl_seen: bool,
     positions: BTreeMap<InstrumentId, Position>,
+    positions_as_of: HashMap<InstrumentId, Timestamp>,
     unshown: HashMap<InstrumentId, Unshown>,
     told: HashMap<InstrumentId, Decimal>,
     orders: HashMap<OrderId, Order>,
@@ -129,6 +133,7 @@ impl Entry {
             pnl: AccountPnl::default(),
             pnl_seen: false,
             positions: BTreeMap::new(),
+            positions_as_of: HashMap::new(),
             unshown: HashMap::new(),
             told: HashMap::new(),
             orders: HashMap::new(),
@@ -219,6 +224,62 @@ impl Entry {
         }
         self.told.insert(instrument.clone(), qty);
         out.push(BrokerEvent::Position(self.position_at(instrument, qty)));
+    }
+
+    fn on_account_pnl(
+        &mut self,
+        p: &AccountPnLPositionUpdate,
+        now: Timestamp,
+        out: &mut Vec<BrokerEvent>,
+    ) {
+        if !self.pnl.merge(p) {
+            return;
+        }
+        self.pnl_seen |= p.is_snapshot == Some(true);
+        if self.pnl_seen {
+            out.push(BrokerEvent::Account(account::summary(
+                &self.info.id,
+                self.info.currency,
+                &self.pnl,
+                now,
+            )));
+        }
+    }
+
+    fn on_instrument_pnl(
+        &mut self,
+        p: &InstrumentPnLPositionUpdate,
+        now: Timestamp,
+        out: &mut Vec<BrokerEvent>,
+    ) {
+        let (Some(symbol), Some(exchange)) = (&p.symbol, &p.exchange) else {
+            return;
+        };
+        let key = crate::symbols::instrument_id(symbol, exchange);
+        let at = account::pnl_time(p.ssboe, p.usecs);
+        if account::superseded(self.positions_as_of.get(&key).copied(), at) {
+            return;
+        }
+        if let Some(at) = at {
+            self.positions_as_of.insert(key.clone(), at);
+        }
+        let prev = self.positions.get(&key);
+        let Some(pos) = account::position(&self.info.id, p, prev, self.info.currency, now) else {
+            return;
+        };
+        let was = prev.map_or(Decimal::ZERO, |x| x.qty.0);
+        let changed = prev != Some(&pos);
+        let read = if p.is_snapshot == Some(true) || !self.pnl_seen {
+            Read::Snapshot
+        } else {
+            Read::Update
+        };
+        self.unshown
+            .entry(key.clone())
+            .or_default()
+            .shown(pos.qty.0 - was, now, read);
+        self.positions.insert(key.clone(), pos);
+        self.tell_position(&key, changed, out);
     }
 
     fn on_live_fill(&mut self, f: &Fill, now: Timestamp, out: &mut Vec<BrokerEvent>) {
@@ -1524,10 +1585,10 @@ impl Inner {
             self.note("today's fills", r);
 
             let p = &plants.pnls[id];
-            let r = self.read(PNL_SNAPSHOT, p.get_pnl_position_snapshot()).await;
-            self.note_frame("P&L snapshot", r);
             let r = self.read(PNL_UPDATES, p.subscribe_pnl_updates()).await;
             self.note_frame("P&L updates", r);
+            let r = self.read(PNL_SNAPSHOT, p.get_pnl_position_snapshot()).await;
+            self.note_frame("P&L snapshot", r);
         }
         // Rithmic delivers the P&L snapshot as updates, not in the reply.
         let deadline = tokio::time::Instant::now() + SNAPSHOT_WAIT;
@@ -1541,7 +1602,7 @@ impl Inner {
                     }
                     Err(RecvError::Lagged(_)) => {
                         self.coverage_lost(Timestamp::now());
-                        self.resync(&opened.plants);
+                        self.reload_orders(&opened.plants);
                     }
                 },
                 r = opened.pnl_rx.recv() => match r {
@@ -1549,7 +1610,7 @@ impl Inner {
                     Err(RecvError::Closed) => {
                         opened.ended = Some(End::Lost("the PnL plant stopped".into()));
                     }
-                    Err(RecvError::Lagged(_)) => self.resync(&opened.plants),
+                    Err(RecvError::Lagged(n)) => opened.ended = Some(self.pnl_fell_behind(n)),
                 },
             }
         }
@@ -1786,41 +1847,12 @@ impl Inner {
         self.change(|state, out| match message {
             RithmicMessage::AccountPnLPositionUpdate(p) => {
                 if let Some(e) = state.by_rithmic(p.account_id.as_deref()) {
-                    e.pnl.merge(p);
-                    e.pnl_seen = true;
-                    out.push(BrokerEvent::Account(account::summary(
-                        &e.info.id,
-                        e.info.currency,
-                        &e.pnl,
-                        now,
-                    )));
+                    e.on_account_pnl(p, now, out);
                 }
             }
             RithmicMessage::InstrumentPnLPositionUpdate(p) => {
                 if let Some(e) = state.by_rithmic(p.account_id.as_deref()) {
-                    let key = match (&p.symbol, &p.exchange) {
-                        (Some(s), Some(x)) => Some(crate::symbols::instrument_id(s, x)),
-                        _ => None,
-                    };
-                    let prev = key.as_ref().and_then(|k| e.positions.get(k));
-                    if let Some(pos) = account::position(&e.info.id, p, prev, e.info.currency, now)
-                    {
-                        let was = prev.map_or(Decimal::ZERO, |x| x.qty.0);
-                        let changed = prev != Some(&pos);
-                        let instrument = pos.instrument.clone();
-                        let read = if p.is_snapshot == Some(true) {
-                            Read::Snapshot
-                        } else {
-                            Read::Update
-                        };
-                        e.unshown.entry(instrument.clone()).or_default().shown(
-                            pos.qty.0 - was,
-                            now,
-                            read,
-                        );
-                        e.positions.insert(instrument.clone(), pos);
-                        e.tell_position(&instrument, changed, out);
-                    }
+                    e.on_instrument_pnl(p, now, out);
                 }
             }
             _ => {}
@@ -1889,18 +1921,14 @@ impl Inner {
                     Err(RecvError::Lagged(n)) => {
                         warn!(provider = %self.provider_id(), missed = n, "rithmic order updates missed; reloading");
                         self.coverage_lost(Timestamp::now());
-                        self.resync(&opened.plants);
+                        self.reload_orders(&opened.plants);
                         None
                     }
                     Err(RecvError::Closed) => Some(End::Lost("the order plant stopped".into())),
                 },
                 r = opened.pnl_rx.recv() => match r {
                     Ok(u) => self.on_pnl(u),
-                    Err(RecvError::Lagged(n)) => {
-                        warn!(provider = %self.provider_id(), missed = n, "rithmic P&L updates missed; reloading");
-                        self.resync(&opened.plants);
-                        None
-                    }
+                    Err(RecvError::Lagged(n)) => Some(self.pnl_fell_behind(n)),
                     Err(RecvError::Closed) => Some(End::Lost("the PnL plant stopped".into())),
                 },
                 _ = tokio::time::sleep(Duration::from_secs(1)) => None,
@@ -1913,27 +1941,20 @@ impl Inner {
         }
     }
 
-    fn resync(&self, plants: &Arc<Plants>) {
+    fn pnl_fell_behind(&self, missed: u64) -> End {
+        warn!(provider = %self.provider_id(), missed, "rithmic P&L updates missed; starting a new P&L session");
+        End::Lost("P&L updates fell behind".into())
+    }
+
+    fn reload_orders(&self, plants: &Arc<Plants>) {
         let plants = Arc::clone(plants);
         let session = Arc::clone(&self.session);
         self.session.runtime().spawn(async move {
-            for (id, p) in &plants.pnls {
+            for h in plants.orders.values() {
                 if session
                     .gate
-                    .allow(Template::AccountRead(PNL_SNAPSHOT))
+                    .allow(Template::AccountRead(SHOW_ORDERS))
                     .is_ok()
-                {
-                    let _ = tokio::time::timeout(
-                        session.opts.request_timeout,
-                        p.get_pnl_position_snapshot(),
-                    )
-                    .await;
-                }
-                if let Some(h) = plants.orders.get(id)
-                    && session
-                        .gate
-                        .allow(Template::AccountRead(SHOW_ORDERS))
-                        .is_ok()
                 {
                     let _ =
                         tokio::time::timeout(session.opts.request_timeout, h.reads().show_orders())

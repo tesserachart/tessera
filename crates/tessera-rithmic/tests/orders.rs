@@ -48,6 +48,11 @@ use tokio_tungstenite::tungstenite::Message;
 const ACCOUNT: &str = "TEST-000001-01";
 const FCM: &str = "TestFcm";
 const IB: &str = "TestIb";
+const SNAPSHOT_SSBOE: i32 = 1_791_390_000;
+const PNL_PLANT: i32 = 4;
+const HEARTBEAT: i32 = 18;
+const SUBSCRIBE: i32 = 400;
+const SNAPSHOT: i32 = 402;
 
 fn frame(m: &impl rithmic_rs::prost::Message) -> Message {
     let body = m.encode_to_vec();
@@ -136,7 +141,8 @@ struct Gateway {
     in_flight: Arc<AtomicU32>,
     most_in_flight: Arc<AtomicU32>,
     created: Arc<Mutex<Option<i64>>>,
-    pnl_snapshots: Arc<AtomicU32>,
+    pnl_requests: Arc<Mutex<Vec<i32>>>,
+    after_subscribe: Arc<Mutex<Vec<Message>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -186,7 +192,8 @@ impl Gateway {
             in_flight: Arc::default(),
             most_in_flight: Arc::default(),
             created: Arc::default(),
-            pnl_snapshots: Arc::default(),
+            pnl_requests: Arc::default(),
+            after_subscribe: Arc::default(),
         };
         let me = gw.clone();
         tokio::spawn(async move {
@@ -343,6 +350,18 @@ impl Gateway {
         *self.net.lock()
     }
 
+    fn pnl_requests(&self) -> Vec<i32> {
+        self.pnl_requests.lock().clone()
+    }
+
+    fn between_subscribe_and_snapshot(&self, m: Message) {
+        self.after_subscribe.lock().push(m);
+    }
+
+    fn push_pnl(&self, m: Message) {
+        let _ = self.pnl.send(m);
+    }
+
     fn report_day_pnl(&self, day: &str) {
         let _ = self.pnl.send(frame(&msg!(AccountPnLPositionUpdate {
             template_id: 451,
@@ -379,7 +398,7 @@ impl Gateway {
             net_quantity: said.then_some(net),
             avg_open_fill_price: said.then_some(20_000.0),
             day_closed_pnl: Some(0.0),
-            ssboe: Some(1_791_390_000),
+            ssboe: Some(SNAPSHOT_SSBOE),
         }))
     }
 
@@ -479,6 +498,7 @@ impl Gateway {
         let mut pushes = self.pnl.subscribe();
         let mut fills = self.fills.subscribe();
         let mut pnl = false;
+        let mut pnl_plant = false;
         let mut orders = false;
         let (later_tx, mut later) = mpsc::unbounded_channel::<Vec<Message>>();
         loop {
@@ -521,8 +541,12 @@ impl Gateway {
             };
             let um = head.user_msg.clone();
             let mut out: Vec<Message> = Vec::new();
+            if pnl_plant && head.template_id != HEARTBEAT {
+                self.pnl_requests.lock().push(head.template_id);
+            }
             match head.template_id {
                 10 => {
+                    pnl_plant = head.infra_type == Some(PNL_PLANT);
                     if head.infra_type == Some(2) {
                         self.order_logins.fetch_add(1, Ordering::SeqCst);
                         orders = true;
@@ -674,7 +698,6 @@ impl Gateway {
                     out.extend(self.replayed(um, &r));
                 }
                 402 => {
-                    self.pnl_snapshots.fetch_add(1, Ordering::SeqCst);
                     out.push(frame(&msg!(ResponsePnLPositionSnapshot {
                         template_id: 403,
                         user_msg: um,
@@ -691,6 +714,7 @@ impl Gateway {
                         cash_on_hand: Some("25000.00".into()),
                         open_position_pnl: Some("0.00".into()),
                         day_pnl: Some("0.00".into()),
+                        ssboe: Some(SNAPSHOT_SSBOE),
                     })));
                 }
                 400 => {
@@ -700,6 +724,7 @@ impl Gateway {
                         user_msg: um,
                         rp_code: ok(),
                     })));
+                    out.append(&mut self.after_subscribe.lock());
                 }
                 312 => {
                     self.orders.lock().push(312);
@@ -2587,13 +2612,70 @@ async fn a_position_reads_flat_when_rithmic_leaves_out_the_flat_quantity() {
     d.shutdown().await;
 }
 
+fn account_pnl(ssboe: i32, open: Option<&str>, day: Option<&str>) -> Message {
+    frame(&msg!(AccountPnLPositionUpdate {
+        template_id: 451,
+        fcm_id: Some(FCM.into()),
+        ib_id: Some(IB.into()),
+        account_id: Some(ACCOUNT.into()),
+        open_position_pnl: open.map(Into::into),
+        day_pnl: day.map(Into::into),
+        ssboe: Some(ssboe),
+    }))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_pnl_plant_subscribes_takes_one_snapshot_and_then_only_applies_newer_updates() {
+    let gw = Gateway::start().await;
+    gw.between_subscribe_and_snapshot(account_pnl(SNAPSHOT_SSBOE + 1, Some("-12.50"), None));
+    let d = desk(&gw).await;
+    assert_eq!(gw.pnl_requests(), [SUBSCRIBE, SNAPSHOT]);
+
+    let s = d.broker.summary(&d.account).await.unwrap();
+    assert_eq!(s.balance.amount, Decimal::new(25_000, 0));
+    assert_eq!(
+        s.open_pnl.amount,
+        Decimal::new(-1250, 2),
+        "the update that landed before the snapshot is newer than it"
+    );
+    assert_eq!(s.net_liq.amount, Decimal::new(2_498_750, 2));
+    assert_eq!(s.day_pnl.amount, Decimal::ZERO);
+
+    gw.push_pnl(account_pnl(
+        SNAPSHOT_SSBOE - 1,
+        Some("-500.00"),
+        Some("-999.00"),
+    ));
+    gw.push_pnl(account_pnl(SNAPSHOT_SSBOE + 2, None, Some("-40.00")));
+    let s = settle_async(
+        "the newer day P&L",
+        || async { d.broker.summary(&d.account).await.unwrap() },
+        |s| s.day_pnl.amount == Decimal::new(-40, 0),
+    )
+    .await;
+    assert_eq!(
+        s.open_pnl.amount,
+        Decimal::new(-1250, 2),
+        "an update older than the snapshot counts for nothing"
+    );
+    assert_eq!(s.net_liq.amount, Decimal::new(2_498_750, 2));
+
+    d.turn_on();
+    d.filled(d.market(Side::Buy, 1, "in")).await;
+    d.position_settles(Some(1)).await;
+    d.filled(d.market(Side::Sell, 1, "out")).await;
+    d.position_settles(None).await;
+    assert_eq!(gw.pnl_requests(), [SUBSCRIBE, SNAPSHOT]);
+    d.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn exits_are_sized_from_the_fills_and_never_ask_rithmic_for_another_pnl_snapshot() {
     use tessera_broker::orders::io::AccountScopeInput;
     let gw = Gateway::start().await;
     let d = desk(&gw).await;
     d.turn_on();
-    assert_eq!(gw.pnl_snapshots.load(Ordering::SeqCst), 1, "one at login");
+    assert_eq!(gw.pnl_requests(), [SUBSCRIBE, SNAPSHOT]);
 
     d.filled(d.market(Side::Buy, 3, "in")).await;
     d.position_settles(Some(3)).await;
@@ -2625,8 +2707,8 @@ async fn exits_are_sized_from_the_fills_and_never_ask_rithmic_for_another_pnl_sn
     assert_eq!(gw.net(), 0);
 
     assert_eq!(
-        gw.pnl_snapshots.load(Ordering::SeqCst),
-        1,
+        gw.pnl_requests(),
+        [SUBSCRIBE, SNAPSHOT],
         "exits read the position Tessera already holds; Rithmic sends updates"
     );
     d.shutdown().await;

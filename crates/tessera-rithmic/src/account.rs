@@ -193,55 +193,86 @@ impl RmsLive {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stamped<T> {
+    value: Option<T>,
+    at: Option<Timestamp>,
+}
+
+impl<T: Copy> Stamped<T> {
+    fn offer(&mut self, value: Option<T>, at: Option<Timestamp>) -> bool {
+        if value.is_none() || superseded(self.at, at) {
+            return false;
+        }
+        self.value = value;
+        self.at = at.or(self.at);
+        true
+    }
+
+    pub fn get(&self) -> Option<T> {
+        self.value
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AccountPnl {
-    pub account_balance: Option<Decimal>,
-    pub cash_on_hand: Option<Decimal>,
-    pub open_position_pnl: Option<Decimal>,
-    pub closed_position_pnl: Option<Decimal>,
-    pub day_pnl: Option<Decimal>,
-    pub day_open_pnl: Option<Decimal>,
-    pub day_closed_pnl: Option<Decimal>,
-    pub available_buying_power: Option<Decimal>,
-    pub min_account_balance: Option<Decimal>,
-    pub commission: Option<Decimal>,
-    pub net_quantity: Option<i32>,
+    pub account_balance: Stamped<Decimal>,
+    pub cash_on_hand: Stamped<Decimal>,
+    pub open_position_pnl: Stamped<Decimal>,
+    pub closed_position_pnl: Stamped<Decimal>,
+    pub day_pnl: Stamped<Decimal>,
+    pub day_open_pnl: Stamped<Decimal>,
+    pub day_closed_pnl: Stamped<Decimal>,
+    pub available_buying_power: Stamped<Decimal>,
+    pub min_account_balance: Stamped<Decimal>,
+    pub commission: Stamped<Decimal>,
+    pub net_quantity: Stamped<i32>,
     pub as_of: Option<Timestamp>,
 }
 
+pub fn pnl_time(ssboe: Option<i32>, usecs: Option<i32>) -> Option<Timestamp> {
+    message_time((None, None, None), (ssboe, usecs))
+}
+
+pub fn superseded(held: Option<Timestamp>, at: Option<Timestamp>) -> bool {
+    matches!((held, at), (Some(held), Some(at)) if at < held)
+}
+
 impl AccountPnl {
-    pub fn merge(&mut self, u: &AccountPnLPositionUpdate) {
-        let set = |slot: &mut Option<Decimal>, v: &Option<String>| {
-            if let Some(d) = dec(v.as_deref()) {
-                *slot = Some(d);
-            }
-        };
-        set(&mut self.account_balance, &u.account_balance);
-        set(&mut self.cash_on_hand, &u.cash_on_hand);
-        set(&mut self.open_position_pnl, &u.open_position_pnl);
-        set(&mut self.closed_position_pnl, &u.closed_position_pnl);
-        set(&mut self.day_pnl, &u.day_pnl);
-        set(&mut self.day_open_pnl, &u.day_open_pnl);
-        set(&mut self.day_closed_pnl, &u.day_closed_pnl);
-        set(&mut self.available_buying_power, &u.available_buying_power);
-        set(&mut self.min_account_balance, &u.min_account_balance);
-        set(&mut self.commission, &u.rms_account_commission);
-        if u.net_quantity.is_some() {
-            self.net_quantity = u.net_quantity;
+    pub fn merge(&mut self, u: &AccountPnLPositionUpdate) -> bool {
+        let at = pnl_time(u.ssboe, u.usecs);
+        let offered = [
+            (&mut self.account_balance, &u.account_balance),
+            (&mut self.cash_on_hand, &u.cash_on_hand),
+            (&mut self.open_position_pnl, &u.open_position_pnl),
+            (&mut self.closed_position_pnl, &u.closed_position_pnl),
+            (&mut self.day_pnl, &u.day_pnl),
+            (&mut self.day_open_pnl, &u.day_open_pnl),
+            (&mut self.day_closed_pnl, &u.day_closed_pnl),
+            (&mut self.available_buying_power, &u.available_buying_power),
+            (&mut self.min_account_balance, &u.min_account_balance),
+            (&mut self.commission, &u.rms_account_commission),
+        ];
+        let mut changed = false;
+        for (slot, v) in offered {
+            changed |= slot.offer(dec(v.as_deref()), at);
         }
-        if let Some(ts) = message_time((None, None, None), (u.ssboe, u.usecs)) {
-            self.as_of = Some(ts);
+        changed |= self.net_quantity.offer(u.net_quantity, at);
+        if changed {
+            self.as_of = self.as_of.max(at);
         }
+        changed
     }
 
     fn balance(&self) -> Decimal {
         self.account_balance
-            .or(self.cash_on_hand)
+            .get()
+            .or(self.cash_on_hand.get())
             .unwrap_or_default()
     }
 
     fn open(&self) -> Decimal {
-        self.open_position_pnl.unwrap_or_default()
+        self.open_position_pnl.get().unwrap_or_default()
     }
 
     pub fn net_liq(&self) -> Decimal {
@@ -249,8 +280,9 @@ impl AccountPnl {
     }
 
     fn day(&self) -> Decimal {
-        self.day_pnl.unwrap_or_else(|| {
-            self.day_open_pnl.unwrap_or_default() + self.day_closed_pnl.unwrap_or_default()
+        self.day_pnl.get().unwrap_or_else(|| {
+            self.day_open_pnl.get().unwrap_or_default()
+                + self.day_closed_pnl.get().unwrap_or_default()
         })
     }
 }
@@ -268,11 +300,14 @@ pub fn summary(
         balance: m(pnl.balance()),
         net_liq: m(pnl.net_liq()),
         day_pnl: m(pnl.day()),
-        realized_today: m(pnl.day_closed_pnl.unwrap_or_default()),
-        fees_today: m(pnl.commission.unwrap_or_default()),
-        unrealized_today: m(pnl.day_open_pnl.unwrap_or_default()),
+        realized_today: m(pnl.day_closed_pnl.get().unwrap_or_default()),
+        fees_today: m(pnl.commission.get().unwrap_or_default()),
+        unrealized_today: m(pnl.day_open_pnl.get().unwrap_or_default()),
         open_pnl: m(pnl.open()),
-        buying_power: m(pnl.available_buying_power.unwrap_or_else(|| pnl.net_liq())),
+        buying_power: m(pnl
+            .available_buying_power
+            .get()
+            .unwrap_or_else(|| pnl.net_liq())),
         as_of: pnl.as_of.unwrap_or(now),
     }
 }
@@ -290,7 +325,7 @@ pub fn risk(
         min_balance_checked
             .then(|| {
                 rms.and_then(|r| r.min_account_balance)
-                    .or(pnl.min_account_balance)
+                    .or(pnl.min_account_balance.get())
             })
             .flatten()
     });
@@ -772,8 +807,54 @@ mod tests {
             open_position_pnl: Some("12.50".into()),
             account_balance: Some(String::new()),
         }));
-        assert_eq!(p.account_balance, Some(d("25000")));
-        assert_eq!(p.open_position_pnl, Some(d("12.5")));
+        assert_eq!(p.account_balance.get(), Some(d("25000")));
+        assert_eq!(p.open_position_pnl.get(), Some(d("12.5")));
+    }
+
+    #[test]
+    fn an_update_older_than_what_is_held_changes_nothing() {
+        let mut p = pnl("25000.00", "-150.50", "-150.50");
+        let held = p.clone();
+        assert!(!p.merge(&msg!(AccountPnLPositionUpdate {
+            account_balance: Some("24000.00".into()),
+            open_position_pnl: Some("-75.00".into()),
+            day_pnl: Some("-1000.00".into()),
+            ssboe: Some(1_791_390_486),
+            usecs: Some(999_999),
+        })));
+        assert_eq!(p, held);
+
+        assert!(p.merge(&msg!(AccountPnLPositionUpdate {
+            open_position_pnl: Some("-75.00".into()),
+            ssboe: Some(1_791_390_487),
+        })));
+        assert_eq!(p.open_position_pnl.get(), Some(d("-75")));
+
+        assert!(p.merge(&msg!(AccountPnLPositionUpdate {
+            day_pnl: Some("-75.00".into()),
+        })));
+        assert_eq!(p.day_pnl.get(), Some(d("-75")));
+        assert_eq!(p.as_of, Some(Timestamp::from_secs(1_791_390_487)));
+    }
+
+    #[test]
+    fn a_snapshot_older_than_an_update_fills_only_what_the_update_left_out() {
+        let mut p = AccountPnl::default();
+        assert!(p.merge(&msg!(AccountPnLPositionUpdate {
+            open_position_pnl: Some("-75.00".into()),
+            ssboe: Some(1_791_390_488),
+        })));
+        assert!(p.merge(&msg!(AccountPnLPositionUpdate {
+            is_snapshot: Some(true),
+            account_balance: Some("25000.00".into()),
+            open_position_pnl: Some("-150.50".into()),
+            day_pnl: Some("-150.50".into()),
+            ssboe: Some(1_791_390_487),
+        })));
+        assert_eq!(p.account_balance.get(), Some(d("25000")));
+        assert_eq!(p.open_position_pnl.get(), Some(d("-75")));
+        assert_eq!(p.day_pnl.get(), Some(d("-150.5")));
+        assert_eq!(p.as_of, Some(Timestamp::from_secs(1_791_390_488)));
     }
 
     #[test]
