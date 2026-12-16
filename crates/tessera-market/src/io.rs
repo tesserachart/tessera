@@ -67,6 +67,11 @@ pub struct GetCandlesInput {
     /// from the bars kept on this machine and says so with keptOnly.
     #[serde(default)]
     pub warm: Option<bool>,
+    /// Bars older than a chart shows, read ahead for scrolling back: the connection serves them
+    /// behind what is on screen (the charts' bars and their studies). A chart that reaches them
+    /// before they land asks again without it, which lifts this read; no minute is asked twice.
+    #[serde(default)]
+    pub scrollback: Option<bool>,
 }
 
 /// A stretch of bars that came from one contract.

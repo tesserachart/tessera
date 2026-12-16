@@ -37,6 +37,7 @@ export interface ChartApi {
   layers(): LayerInfo[];
   setViewport(update: ViewportUpdate): void;
   getViewport(): ViewportState;
+  barsShown(): number | null;
   setOptions(options: Partial<ChartOptions>): void;
   readonly theme: ChartTheme;
   on<K extends ChartEventName>(event: K, cb: (payload: ChartEventMap[K]) => void): () => void;
@@ -151,6 +152,7 @@ function wrap(engine: ChartEngine, onResize: (w?: number, h?: number) => void, o
       engine.setViewport(u);
     },
     getViewport: () => engine.getViewport(),
+    barsShown: () => engine.barsShown(),
     setOptions: (o) => {
       engine.setOptions(o);
     },

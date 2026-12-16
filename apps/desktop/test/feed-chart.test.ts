@@ -216,6 +216,69 @@ describe('ChartFeed with the real chart engine', () => {
       h.chart.destroy();
     });
 
+    it('asks for the bars on screen first, then reads the rest of the snapshot behind them, no bar asked twice', async () => {
+      const h = setup({ from: Infinity });
+      h.feed.load('QQQ', '5m', spec);
+      await vi.waitFor(() => expect(h.meta).toHaveBeenCalledTimes(1));
+      const asked = () => h.calls.filter((c) => !c.cachedOnly);
+      const onScreen = Math.floor(150 * 1.5) + 1;
+      expect(asked()[0]).toEqual({ instrument: 'QQQ', tf: '5m', limit: onScreen });
+      await vi.waitFor(() => expect(h.chart.getSeries()!.length).toBe(SNAPSHOT_BARS));
+      const behind = asked()[1]!;
+      expect(behind).toEqual({
+        instrument: 'QQQ',
+        tf: '5m',
+        to: (t(ALL.bars.length - onScreen) - 1) * 1e6,
+        limit: SNAPSHOT_BARS - onScreen,
+        scrollback: true,
+      });
+      expect(h.chart.getViewport().following).toBe(true);
+      await pause();
+      expect(asked()).toHaveLength(2);
+      h.feed.dispose();
+      h.chart.destroy();
+    });
+
+    it('asks again in front for the bars behind when the view moves left before they land, and keeps the view', async () => {
+      const calls: GetCandlesInput[] = [];
+      const answer = candles({ from: Infinity }, calls);
+      const rt = fakeRuntime();
+      const answerAllButScrollback = () => {
+        for (const c of rt.toolCalls('market.get_candles')) {
+          const input = c.input as GetCandlesInput;
+          if (!c.settled && !input.scrollback) c.ok(answer(input));
+        }
+      };
+      const chart = createHeadlessChart({
+        width: 1200,
+        height: 700,
+        createCanvas: (w, h) => createCanvas(w, h),
+        now: () => t(ALL.bars.length - 1),
+        initialBars: 150,
+      });
+      const feed = new ChartFeed(chart, { sources: new BarSources({ keepMs: 0 }) });
+      feed.load('QQQ', '5m', spec);
+      const behind = await vi.waitFor(() => {
+        answerAllButScrollback();
+        const read = rt.toolCalls('market.get_candles').find((c) => (c.input as GetCandlesInput).scrollback);
+        expect(read).toBeDefined();
+        return read!.input as GetCandlesInput;
+      });
+      const s = chart.getSeries()!;
+      chart.setViewport({ range: { from: s.time[20]!, to: s.time[s.length - 1]! } });
+      const shown = chart.getViewport();
+      await vi.waitFor(() => {
+        answerAllButScrollback();
+        expect(chart.getSeries()!.length).toBeGreaterThanOrEqual(SNAPSHOT_BARS);
+      });
+      const again = calls.find((c) => !c.cachedOnly && c.to === behind.to)!;
+      expect(again).toEqual({ instrument: 'QQQ', tf: '5m', to: behind.to, limit: behind.limit });
+      expect(chart.getViewport().fromTime).toBe(shown.fromTime);
+      expect(chart.getViewport().toTime).toBe(shown.toTime);
+      feed.dispose();
+      chart.destroy();
+    });
+
     it("never mixes the last market's bars into the next one", async () => {
       const kept = { from: Infinity };
       const h = setup(kept);

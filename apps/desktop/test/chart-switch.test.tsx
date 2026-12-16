@@ -104,7 +104,7 @@ describe('a chart switched to another symbol', () => {
     const snapshot = (instrument: string) =>
       vi.waitFor(() => {
         const read = rt.pending('market.get_candles');
-        expect(read.input as GetCandlesInput).toEqual({ instrument, tf: '1m', limit: 1500 });
+        expect(read.input as GetCandlesInput).toEqual({ instrument, tf: '1m', limit: 226 });
         return read;
       });
     const closes = () => {

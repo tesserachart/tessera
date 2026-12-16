@@ -82,27 +82,27 @@ async function resubscribed(rt: FakeRuntime, old: FakeSubscription): Promise<Fak
 }
 
 describe('a study source', () => {
-  it('subscribes at once without waiting for the chart’s bars, and from their first bar once the chart has them', async () => {
+  it('waits for the chart’s first bar and is measured from it, never from a guess before the chart holds one', async () => {
     const rt = fakeRuntime();
     const bars = new BarSources({ keepMs: 0 });
     const studies = new StudySources({ bars });
     const ema = studies.acquire(EMA);
+    const read = await vi.waitFor(() => {
+      const read = rt.pending('market.get_candles');
+      expect((read.input as GetCandlesInput).cachedOnly).toBeUndefined();
+      return read;
+    });
+    await pause();
+    expect(seriesSubs(rt), 'nothing is measured before the chart holds a bar').toHaveLength(0);
+    read.ok(candles(0, 9));
     const sub = await vi.waitFor(() => rt.sub('indicators.series'));
     expect(sub.params).toEqual({
       indicator: 'ema',
       inputs: { length: 9, source: 'close' },
       instrument: 'QQQ',
       tf: '5m',
+      from: ns(at(0)),
     } satisfies SeriesParams);
-    const read = await vi.waitFor(() => {
-      const read = rt.pending('market.get_candles');
-      expect((read.input as GetCandlesInput).cachedOnly).toBeUndefined();
-      return read;
-    });
-    expect(read.settled).toBe(false);
-    read.ok(candles(0, 9));
-    const chart = bars.acquire('QQQ', '5m');
-    await vi.waitFor(() => expect(chart.source.series.time[0]).toBe(at(0)));
     const rsi = studies.acquire({ ...EMA, indicator: 'rsi', inputs: { length: 14 } });
     const second = await vi.waitFor(() => {
       const s = openSeries(rt).find((s) => (s.params as SeriesParams).indicator === 'rsi');
@@ -111,7 +111,7 @@ describe('a study source', () => {
     });
     expect(second.params).toMatchObject({ from: ns(at(0)) });
     expect(rt.toolCalls('indicators.reach')).toHaveLength(0);
-    for (const s of [ema, rsi, chart]) s.release();
+    for (const s of [ema, rsi]) s.release();
   });
 
   it('is measured over the regular-hours bars of a chart on regular hours: its series, its bars and its reach', async () => {
@@ -128,13 +128,6 @@ describe('a study source', () => {
     const all = studies.acquire({ ...ask, session: undefined });
     const rth = studies.acquire(ask);
     expect(rth.source, 'a regular-hours study is its own series').not.toBe(all.source);
-    const sub = await vi.waitFor(() => {
-      const s = openSeries(rt).find((x) => (x.params as SeriesParams).session === 'rth');
-      if (!s) throw new Error('not subscribed yet');
-      return s;
-    });
-    expect(sub.params).toMatchObject({ indicator: 'vwap', instrument: 'QQQ', tf: '5m', session: 'rth' });
-    sub.event(seriesSnapshot(1, [5, 6, 7, 8, 9].map(at), { vwap: [5, 6, 7, 8, 9] }));
     const read = await vi.waitFor(() => {
       const r = rt
         .toolCalls('market.get_candles')
@@ -146,6 +139,19 @@ describe('a study source', () => {
       return r;
     });
     read.ok(candles(0, 9));
+    const sub = await vi.waitFor(() => {
+      const s = openSeries(rt).find((x) => (x.params as SeriesParams).session === 'rth');
+      if (!s) throw new Error('not subscribed yet');
+      return s;
+    });
+    expect(sub.params).toMatchObject({
+      indicator: 'vwap',
+      instrument: 'QQQ',
+      tf: '5m',
+      session: 'rth',
+      from: ns(at(0)),
+    });
+    sub.event(seriesSnapshot(1, [5, 6, 7, 8, 9].map(at), { vwap: [5, 6, 7, 8, 9] }));
     await vi.waitFor(() => expect(rt.toolCalls('indicators.reach')).toHaveLength(1));
     expect(rt.toolCalls('indicators.reach')[0]!.input).toEqual({
       instrument: 'QQQ',
@@ -161,16 +167,16 @@ describe('a study source', () => {
     const rt = fakeRuntime({ answers: { 'indicators.reach': (input: ReachInput) => ({ from: input.from }) } });
     const studies = new StudySources({ bars: new BarSources({ keepMs: 0 }) });
     const { source, release } = studies.acquire(EMA);
-    const sub = await vi.waitFor(() => rt.sub('indicators.series'));
-    sub.event(seriesSnapshot(1, [5, 6, 7, 8, 9].map(at), { ma: [5, 6, 7, 8, 9] }));
-    await pause();
-    expect(rt.toolCalls('indicators.reach')).toHaveLength(0);
     const read = await vi.waitFor(() => {
       const read = rt.pending('market.get_candles');
       expect((read.input as GetCandlesInput).cachedOnly).toBeUndefined();
       return read;
     });
     read.ok(candles(0, 9));
+    const sub = await vi.waitFor(() => rt.sub('indicators.series'));
+    await pause();
+    expect(rt.toolCalls('indicators.reach')).toHaveLength(0);
+    sub.event(seriesSnapshot(1, [5, 6, 7, 8, 9].map(at), { ma: [5, 6, 7, 8, 9] }));
     await vi.waitFor(() => expect(rt.toolCalls('indicators.reach')).toHaveLength(1));
     expect(rt.toolCalls('indicators.reach')[0]!.input).toEqual({ instrument: 'QQQ', tf: '5m', from: ns(at(0)) });
     sub.event(seriesSpan(2, [at(0), at(4)], [0, 1, 2, 3, 4].map(at), { ma: [0, 1, 2, 3, 4] }));
@@ -181,7 +187,7 @@ describe('a study source', () => {
   });
 
   it('is reading until its first update, empty or not, and not once it is refused', async () => {
-    const rt = fakeRuntime();
+    const rt = fakeRuntime({ answers: { 'market.get_candles': page } });
     const studies = new StudySources({ bars: new BarSources({ keepMs: 0 }) });
     const first = studies.acquire(EMA);
     const sub = await vi.waitFor(() => rt.sub('indicators.series'));
@@ -307,7 +313,7 @@ describe('a study source', () => {
 
   it('is one subscription for asks that are the same, kept warm a while after the last of them lets go', async () => {
     const timers = manualTimers();
-    const rt = fakeRuntime();
+    const rt = fakeRuntime({ answers: { 'market.get_candles': page } });
     const bars = new BarSources({ keepMs: 0 });
     const studies = new StudySources({ bars, keepMs: 60_000, maxIdle: 1, timers });
     const a = studies.acquire(EMA);
@@ -341,7 +347,7 @@ describe('a study source', () => {
   });
 
   it('is one computation for CVD on NQ 1m across a tab switch, a reconnect and a second chart, and never blanks', async () => {
-    const rt = fakeRuntime();
+    const rt = fakeRuntime({ answers: { 'market.get_candles': page } });
     const studies = new StudySources({ bars: new BarSources({ keepMs: 0 }) });
     const cvd = studyAsk({ instrument: 'NQ', tf: '1m' }, { indicator: 'delta', inputs: { reset: 'session' } })!;
     const minute = (k: number) => T0 + k * 60_000;

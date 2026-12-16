@@ -50,4 +50,10 @@ frontMonths?: boolean,
  * it once the charts on screen have what they are loading. When that takes too long, it answers
  * from the bars kept on this machine and says so with keptOnly.
  */
-warm?: boolean, };
+warm?: boolean, 
+/**
+ * Bars older than a chart shows, read ahead for scrolling back: the connection serves them
+ * behind what is on screen (the charts' bars and their studies). A chart that reaches them
+ * before they land asks again without it, which lifts this read; no minute is asked twice.
+ */
+scrollback?: boolean, };

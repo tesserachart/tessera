@@ -22,11 +22,12 @@ import { printBarSources } from '../market/printBars.ts';
 import { onDisplayZone } from '../state/timeZone.ts';
 import { OLDER_HISTORY_REFUSED, refusedByFeed } from '../shell/deskWords.ts';
 
-type FeedSource = Pick<BarSource, 'head' | 'series' | 'settled' | 'bars' | 'attach' | 'pageOlder' | 'reload'>;
+type FeedSource = Pick<BarSource, 'head' | 'series' | 'settled' | 'bars' | 'attach' | 'pageOlder' | 'reload'> &
+  Partial<Pick<BarSource, 'lookBack'>>;
 
 type FeedState = 'loading' | 'replacing' | 'failed' | 'drawn';
 
-export type FeedChart = Pick<ChartApi, 'setData' | 'prepend' | 'update' | 'setOptions' | 'on'>;
+export type FeedChart = Pick<ChartApi, 'setData' | 'prepend' | 'update' | 'setOptions' | 'on' | 'barsShown'>;
 
 export interface FeedMeta {
   instrument: string;
@@ -64,6 +65,7 @@ export class ChartFeed {
   private warmed: { key: string; release: () => void } | null = null;
   private state: FeedState = 'loading';
   private failure: Error | null = null;
+  private firstSeen: number | null = null;
   private readonly offViewport: () => void;
   private readonly offZone: () => void;
 
@@ -71,9 +73,12 @@ export class ChartFeed {
     this.chart = chart;
     this.opts = options;
     this.offViewport = chart.on('viewport', (v) => {
-      if (v.from < 0 || this.opts.newest !== undefined) return;
-      const screen = Math.max(1, v.to - v.from);
-      if (v.from <= screen * PAGE_AHEAD_SCREENS) this.bound?.source.pageOlder();
+      const shown = v.shown;
+      if (!shown || v.fromTime === null || this.opts.newest !== undefined) return;
+      if (this.firstSeen === null) this.firstSeen = v.fromTime;
+      else if (v.fromTime < this.firstSeen) this.bound?.source.lookBack?.();
+      const screen = shown.to - shown.from + 1;
+      if (shown.from <= screen * PAGE_AHEAD_SCREENS) this.bound?.source.pageOlder();
     });
     this.offZone = onDisplayZone(() => {
       this.refreshOptions();
@@ -98,13 +103,14 @@ export class ChartFeed {
     }
     this.unbind();
     this.failure = null;
+    this.firstSeen = null;
     this.opts.onHistoryStop?.(null);
     this.opts.onHistoryEnd?.(null);
     const sameMarket = cur?.instrument === instrument;
     if (!sameMarket) this.unwarm();
     const { source, release }: { source: FeedSource; release: () => void } = printBars
       ? printBarSources().acquire(instrument, printBars)
-      : (this.opts.sources ?? barSources()).acquire(instrument, tf, session);
+      : (this.opts.sources ?? barSources()).acquire(instrument, tf, session, false, this.barsFirst());
     if (sameMarket && this.state === 'drawn' && source.settled) {
       this.state = 'replacing';
     } else {
@@ -130,6 +136,12 @@ export class ChartFeed {
 
   reload(): void {
     this.bound?.source.reload();
+  }
+
+  private barsFirst(): number | null {
+    if (this.opts.newest !== undefined) return this.opts.newest;
+    const shown = this.chart.barsShown();
+    return shown === null ? null : Math.floor(shown * (1 + PAGE_AHEAD_SCREENS)) + 1;
   }
 
   private enter(state: FeedState): void {

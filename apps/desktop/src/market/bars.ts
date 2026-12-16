@@ -141,7 +141,8 @@ export class BarSource {
   private fetching = false;
   private fetchingWarm = false;
   private fetchAgain = false;
-  private reading = false;
+  private olderReads = 0;
+  private scrollingBack: { first: number; limit: number } | null = null;
   private exhausted = false;
   private pageRetryAt = 0;
   private started = false;
@@ -155,6 +156,8 @@ export class BarSource {
   private charts = 0;
   private readAheads = 0;
   private keptOnly = false;
+  private firstAsk: number | null = null;
+  private snapshotShort = false;
 
   constructor(instrument: string, tf: Timeframe, reader: BarsReader = runtimeReader, session: SessionFilter = 'all') {
     this.instrument = instrument;
@@ -164,7 +167,8 @@ export class BarSource {
     this.rth = session === 'rth' ? new RegularHours() : null;
   }
 
-  hold(ahead: boolean): () => void {
+  hold(ahead: boolean, first: number | null = null): () => void {
+    if (!ahead && first !== null) this.firstAsk = Math.max(this.firstAsk ?? 0, first);
     if (ahead) this.readAheads++;
     else if (this.charts++ === 0 && (this.keptOnly || this.fetchingWarm)) this.askAsChart();
     let held = true;
@@ -182,7 +186,14 @@ export class BarSource {
     if (this.rth) this.readHours();
     this.follow();
     if (this.tf !== '1s') this.readKeptFirst();
-    this.fetch();
+    this.fetch(this.firstLimit());
+  }
+
+  private firstLimit(): number {
+    const first = this.firstAsk;
+    if (first === null || first >= SNAPSHOT_BARS) return SNAPSHOT_BARS;
+    this.snapshotShort = true;
+    return Math.max(1, first);
   }
 
   rest(): void {
@@ -247,10 +258,19 @@ export class BarSource {
 
   pageOlder(): void {
     const first = this.firstHeld();
-    if (first === null || !this.live || this.reading || this.exhausted) return;
+    if (first === null || !this.live || this.exhausted) return;
+    if (this.lookBack() || this.reading) return;
     if (this.series.length >= CHART_MAX_BARS) return this.end('cap');
     if (Date.now() < this.pageRetryAt) return;
     this.older(first, { limit: Math.min(PAGE_BARS, CHART_MAX_BARS - this.series.length), cachedOnly: false });
+  }
+
+  lookBack(): boolean {
+    const behind = this.scrollingBack;
+    if (behind?.first !== this.firstHeld()) return false;
+    this.scrollingBack = null;
+    this.older(behind.first, { limit: behind.limit, cachedOnly: false });
+    return true;
   }
 
   private each(fn: (sink: BarsSink) => void): void {
@@ -373,6 +393,7 @@ export class BarSource {
         this.apply(out);
         fetched();
         if (this.keptOnly && this.charts > 0 && !this.fetching) this.fetch();
+        else this.fillSnapshot();
       },
       fetched,
     );
@@ -479,6 +500,21 @@ export class BarSource {
     );
   }
 
+  private fillSnapshot(): void {
+    if (!this.snapshotShort) return;
+    const first = this.firstHeld();
+    if (this.exhausted || first === null || this.series.length >= SNAPSHOT_BARS) {
+      this.snapshotShort = false;
+      return;
+    }
+    if (!this.live || this.reading) return;
+    this.older(first, { limit: SNAPSHOT_BARS - this.series.length, cachedOnly: false, scrollback: true });
+  }
+
+  private get reading(): boolean {
+    return this.olderReads > 0;
+  }
+
   private firstHeld(): number | null {
     return this.series.length > 0 ? this.series.time[0]! : null;
   }
@@ -493,10 +529,12 @@ export class BarSource {
     this.older(first, { limit: CHART_MAX_BARS - this.series.length, cachedOnly: true });
   }
 
-  private older(first: number, ask: { limit: number; cachedOnly: boolean }): void {
-    this.reading = true;
+  private older(first: number, ask: { limit: number; cachedOnly: boolean; scrollback?: boolean }): void {
+    this.olderReads++;
+    if (ask.scrollback) this.scrollingBack = { first, limit: ask.limit };
     const done = this.market.hold(() => {
-      this.reading = false;
+      this.olderReads--;
+      if (this.scrollingBack?.first === first) this.scrollingBack = null;
     });
     this.market.run(
       () =>
@@ -505,9 +543,11 @@ export class BarSource {
           to: msToNs(first - 1),
           limit: ask.limit,
           ...(ask.cachedOnly ? { cachedOnly: true } : {}),
+          ...(ask.scrollback ? { scrollback: true } : {}),
         }),
       (out) => {
         done();
+        if (this.firstHeld() !== first) return this.fillSnapshot();
         const bars = out.bars.map(toBarTuple);
         const added = this.series.prepend(bars);
         if (added === 0 && !ask.cachedOnly) this.end('start');
@@ -521,10 +561,11 @@ export class BarSource {
           }
           this.readKept();
         }
+        this.fillSnapshot();
       },
       (err) => {
         done();
-        if (ask.cachedOnly) return;
+        if (ask.cachedOnly || this.firstHeld() !== first) return this.fillSnapshot();
         const code = toolCode(err);
         if (refusedByFeed(err)) {
           const refused = err as Error;
@@ -585,9 +626,10 @@ export class BarSources {
     tf: Timeframe,
     session: SessionFilter = 'all',
     ahead = false,
+    first: number | null = null,
   ): { source: BarSource; release: () => void } {
     const { value, release } = this.pool.acquire(keyOf(instrument, tf, session));
-    const unhold = value.hold(ahead);
+    const unhold = value.hold(ahead, first);
     value.start();
     if (!this.sight.get()) value.rest();
     return {

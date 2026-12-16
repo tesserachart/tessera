@@ -705,6 +705,15 @@ export class ChartEngine {
     return this.settleTimer !== null || (this.drag !== null && this.drag.kind !== 'layer');
   }
 
+  barsShown(): number | null {
+    const ask = this.asked;
+    if (ask) return 'lastBars' in ask ? ask.lastBars : null;
+    if (!this.viewInitialised || this.store.length === 0) return this.initialBars;
+    this.time.setWidth(this.plotWidth());
+    const shown = this.shownIndexRange();
+    return shown ? shown.to - shown.from + 1 : this.initialBars;
+  }
+
   getViewport(): ViewportState {
     const { from, to } = this.visibleIndexRange();
     const empty = to < from;

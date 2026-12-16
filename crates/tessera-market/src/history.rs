@@ -231,34 +231,102 @@ fn label_time(cal: SessionCalendar, day: chrono::NaiveDate) -> Timestamp {
     tessera_core::time::local_to_timestamp(cal.tz(), day, 0, 0)
 }
 
-#[derive(Debug, Default)]
-pub struct SeriesLock {
-    held: tokio::sync::Mutex<()>,
-    charts_waiting: Arc<AtomicUsize>,
+#[derive(Debug)]
+struct Waiter {
+    id: u64,
+    priority: line::Priority,
+    want: Vec<Span>,
 }
 
-impl SeriesLock {
-    pub async fn take(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        if line::priority() == line::Priority::Background {
-            return self.held.lock().await;
+#[derive(Debug, Default)]
+pub struct InFlight {
+    spans: Mutex<Vec<(u64, Span)>>,
+    waiters: Arc<Mutex<Vec<Waiter>>>,
+    claimed: AtomicU64,
+    landed: Notify,
+}
+
+impl InFlight {
+    pub async fn claim(&self, want: &[Span]) -> Claimed<'_> {
+        let mut waiting = None;
+        loop {
+            let landed = self.landed.notified();
+            tokio::pin!(landed);
+            landed.as_mut().enable();
+            {
+                let mut spans = self.spans.lock();
+                let busy = spans
+                    .iter()
+                    .any(|(_, s)| want.iter().any(|w| overlap(*s, *w)));
+                if !busy {
+                    let ids = want
+                        .iter()
+                        .map(|w| {
+                            let id = self.next();
+                            spans.push((id, *w));
+                            id
+                        })
+                        .collect();
+                    return Claimed { flight: self, ids };
+                }
+            }
+            if waiting.is_none() {
+                let id = self.next();
+                self.waiters.lock().push(Waiter {
+                    id,
+                    priority: line::priority(),
+                    want: want.to_vec(),
+                });
+                let waiters = Arc::clone(&self.waiters);
+                waiting = Some(OnDrop(move || waiters.lock().retain(|w| w.id != id)));
+            }
+            landed.await;
         }
-        self.charts_waiting.fetch_add(1, Ordering::SeqCst);
-        let _waited = OnDrop(|| {
-            self.charts_waiting.fetch_sub(1, Ordering::SeqCst);
-        });
-        self.held.lock().await
     }
 
-    pub fn rank(&self) -> line::Rank {
-        let waiting = Arc::clone(&self.charts_waiting);
-        Arc::new(move || {
-            if waiting.load(Ordering::SeqCst) > 0 {
-                line::Priority::Bars
-            } else {
-                line::Priority::Background
-            }
+    pub fn lifted(&self, mine: line::Rank, fetching: &[Span]) -> line::Rank {
+        let waiters = Arc::clone(&self.waiters);
+        let fetching = fetching.to_vec();
+        line::lifted(mine, move || {
+            waiters
+                .lock()
+                .iter()
+                .filter(|w| {
+                    w.want
+                        .iter()
+                        .any(|w| fetching.iter().any(|f| overlap(*w, *f)))
+                })
+                .map(|w| w.priority)
+                .min_by_key(|p| p.rank())
         })
     }
+
+    fn next(&self) -> u64 {
+        self.claimed.fetch_add(1, Ordering::Relaxed)
+    }
+}
+
+#[derive(Debug)]
+pub struct Claimed<'a> {
+    flight: &'a InFlight,
+    ids: Vec<u64>,
+}
+
+impl Drop for Claimed<'_> {
+    fn drop(&mut self) {
+        if self.ids.is_empty() {
+            return;
+        }
+        self.flight
+            .spans
+            .lock()
+            .retain(|(id, _)| !self.ids.contains(id));
+        self.flight.landed.notify_waiters();
+    }
+}
+
+fn overlap(a: Span, b: Span) -> bool {
+    a.start < b.end && b.start < a.end
 }
 
 pub(crate) struct OnDrop<F: FnMut()>(pub(crate) F);
@@ -328,7 +396,7 @@ struct Fill {
 pub struct BarCache {
     archive: Arc<dyn BarArchive>,
     clock: SharedClock,
-    locks: Mutex<HashMap<Series, Arc<SeriesLock>>>,
+    in_flight: Mutex<HashMap<Series, Arc<InFlight>>>,
     tails: Mutex<HashMap<Series, Tail>>,
     tail_locks: Mutex<HashMap<Series, Arc<tokio::sync::Mutex<()>>>>,
     fills: Mutex<HashMap<InstrumentId, Fill>>,
@@ -351,7 +419,7 @@ impl BarCache {
         Arc::new(Self {
             archive,
             clock,
-            locks: Mutex::new(HashMap::new()),
+            in_flight: Mutex::new(HashMap::new()),
             tails: Mutex::new(HashMap::new()),
             tail_locks: Mutex::new(HashMap::new()),
             fills: Mutex::new(HashMap::new()),
@@ -434,8 +502,8 @@ impl BarCache {
         .await
     }
 
-    fn lock(&self, s: &Series) -> Arc<SeriesLock> {
-        Arc::clone(self.locks.lock().entry(s.clone()).or_default())
+    fn in_flight(&self, s: &Series) -> Arc<InFlight> {
+        Arc::clone(self.in_flight.lock().entry(s.clone()).or_default())
     }
 
     fn tail_lock(&self, s: &Series) -> Arc<tokio::sync::Mutex<()>> {
@@ -579,22 +647,31 @@ impl BarCache {
                 return Ok(None);
             }
             if !missing.is_empty() {
-                let lock = self.lock(s);
-                let _one = lock.take().await;
-                for hole in self.missing(s, cal, &asked, want).await? {
-                    for chunk in chunks(s.base, hole) {
-                        match self.fetch(conn, s, cal, chunk).await {
-                            Ok(_) => {}
-                            Err(Failure::Market(
-                                MarketError::Unsupported(why) | MarketError::Expired(why),
-                            )) => {
-                                info!(instrument = %s.instrument, %why, "older bars were refused; answering with the bars found");
-                                return Ok(found);
+                let flight = self.in_flight(s);
+                let _claimed = flight.claim(&missing).await;
+                let rank = flight.lifted(line::rank(), &missing);
+                let holes = self.missing(s, cal, &asked, want).await?;
+                let refused = line::kept(async {
+                    for hole in holes {
+                        for chunk in chunks(s.base, hole) {
+                            match line::ranked(Arc::clone(&rank), self.fetch(conn, s, cal, chunk))
+                                .await
+                            {
+                                Ok(_) => {}
+                                Err(Failure::Market(
+                                    MarketError::Unsupported(why) | MarketError::Expired(why),
+                                )) => return Ok(Some(why)),
+                                Err(e) => return Err(e),
                             }
-                            Err(e) => return Err(e),
                         }
+                        asked.push(hole);
                     }
-                    asked.push(hole);
+                    Ok(None)
+                })
+                .await?;
+                if let Some(why) = refused {
+                    info!(instrument = %s.instrument, %why, "older bars were refused; answering with the bars found");
+                    return Ok(found);
                 }
             }
             let tail = match tail_bars.take() {
@@ -1037,8 +1114,7 @@ impl BarCache {
             };
         }
         router.foreground().idle().await;
-        let lock = self.lock(&s);
-        let _one = lock.take().await;
+        let flight = self.in_flight(&s);
         let now = self.clock.now();
         let settled = Base::Minute.settled_before(cal, now);
         let mut start = cal
@@ -1066,7 +1142,20 @@ impl BarCache {
                 .max(hole.start),
             hole.end,
         );
-        let found = match line::ranked(lock.rank(), self.fetch(&conn, &s, cal, chunk)).await {
+        let _claimed = flight.claim(&[chunk]).await;
+        known = self.covered(&s).await?;
+        known.extend(run.asked.iter().copied());
+        known.sort();
+        let Some(chunk) = self
+            .trading_holes(&s, cal, &known, chunk)
+            .await?
+            .last()
+            .copied()
+        else {
+            return Ok(Step::Fetched);
+        };
+        let rank = flight.lifted(Arc::new(|| line::Priority::Background), &[chunk]);
+        let found = match line::ranked(rank, self.fetch(&conn, &s, cal, chunk)).await {
             Ok(n) => n,
             Err(Failure::Market(MarketError::Unsupported(why) | MarketError::Expired(why))) => {
                 info!(instrument = %id, from = %Timestamp(chunk.start), %why, "background history fill: the connection refused older bars");
@@ -1456,24 +1545,88 @@ mod tests {
         assert!(cache.fills.lock().is_empty(), "the last want gone ends it");
     }
 
+    fn minutes(from: i64, to: i64) -> Span {
+        Span::new(from * NANOS_PER_MINUTE, to * NANOS_PER_MINUTE)
+    }
+
     #[tokio::test]
-    async fn a_background_fill_holding_a_series_a_chart_waits_for_takes_the_charts_rank() {
-        let lock = Arc::new(SeriesLock::default());
-        let rank = lock.rank();
-        let held = line::behind(lock.take()).await;
+    async fn a_background_fetch_a_chart_waits_for_takes_the_charts_rank() {
+        let flight = Arc::new(InFlight::default());
+        let rank = flight.lifted(Arc::new(|| line::Priority::Background), &[minutes(0, 60)]);
+        let held = line::behind(flight.claim(&[minutes(0, 60)])).await;
         assert_eq!(rank(), line::Priority::Background);
-        let l = Arc::clone(&lock);
-        let chart = tokio::spawn(async move { drop(l.take().await) });
+        let f = Arc::clone(&flight);
+        let bars = Arc::new(|| line::Priority::Bars);
+        let chart = tokio::spawn(line::ranked(bars, async move {
+            drop(f.claim(&[minutes(30, 90)]).await);
+        }));
         tokio::time::timeout(Duration::from_secs(1), async {
             while rank() != line::Priority::Bars {
                 tokio::task::yield_now().await;
             }
         })
         .await
-        .expect("the chart's wait lifts the fill");
+        .expect("the chart's wait lifts the fetch");
         drop(held);
         chart.await.unwrap();
         assert_eq!(rank(), line::Priority::Background);
+    }
+
+    #[tokio::test]
+    async fn a_chart_lifts_only_the_fetch_of_the_minutes_it_waits_for() {
+        let flight = Arc::new(InFlight::default());
+        let background = || Arc::new(|| line::Priority::Background);
+        let wanted = flight.lifted(background(), &[minutes(0, 60)]);
+        let other = flight.lifted(background(), &[minutes(100, 200)]);
+        let held = line::behind(flight.claim(&[minutes(0, 60)])).await;
+        let _other = line::behind(flight.claim(&[minutes(100, 200)])).await;
+        let f = Arc::clone(&flight);
+        let chart = tokio::spawn(line::ranked(
+            Arc::new(|| line::Priority::Bars),
+            async move {
+                drop(f.claim(&[minutes(30, 90)]).await);
+            },
+        ));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while wanted() != line::Priority::Bars {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the chart's wait lifts the fetch of its minutes");
+        assert_eq!(other(), line::Priority::Background);
+        drop(held);
+        chart.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_read_of_other_minutes_never_waits_for_a_fetch_in_flight() {
+        let flight = InFlight::default();
+        let _held = line::behind(flight.claim(&[minutes(0, 60)])).await;
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            flight.claim(&[minutes(60, 120), minutes(200, 300)]),
+        )
+        .await
+        .expect("minutes no one is fetching are claimed at once");
+    }
+
+    #[tokio::test]
+    async fn a_read_of_minutes_in_flight_waits_until_they_land() {
+        let flight = Arc::new(InFlight::default());
+        let held = flight.claim(&[minutes(0, 60)]).await;
+        let f = Arc::clone(&flight);
+        let second = tokio::spawn(async move { drop(f.claim(&[minutes(59, 61)]).await) });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !second.is_finished(),
+            "the same minutes are not asked twice at once"
+        );
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(1), second)
+            .await
+            .expect("the wait ends when the minutes land")
+            .unwrap();
     }
 
     #[tokio::test]

@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,6 +34,41 @@ pub const PROVIDER_ID: &str = "tessera-concepts";
 pub const REFRESH: Duration = Duration::from_secs(60);
 pub const PROFILE_REFRESH: Duration = Duration::from_secs(5);
 const SNAPSHOT_WAIT: Duration = Duration::from_millis(1500);
+const PRIOR_DAY_SHARED_FOR: Duration = Duration::from_secs(5);
+
+type PriorDay = (Timestamp, Vec<Level>);
+type Slot<T> = Arc<tokio::sync::Mutex<Option<(tokio::time::Instant, T)>>>;
+
+struct Shared<T> {
+    slots: parking_lot::Mutex<HashMap<InstrumentId, Slot<T>>>,
+    lasts: Duration,
+}
+
+impl<T: Clone> Shared<T> {
+    fn new(lasts: Duration) -> Self {
+        Self {
+            slots: parking_lot::Mutex::new(HashMap::new()),
+            lasts,
+        }
+    }
+
+    async fn read<E, F: Future<Output = Result<T, E>>>(
+        &self,
+        instrument: &InstrumentId,
+        read: impl FnOnce() -> F,
+    ) -> Result<T, E> {
+        let slot = Arc::clone(self.slots.lock().entry(instrument.clone()).or_default());
+        let mut shared = slot.lock().await;
+        if let Some((at, value)) = shared.as_ref()
+            && at.elapsed() < self.lasts
+        {
+            return Ok(value.clone());
+        }
+        let value = read().await?;
+        *shared = Some((tokio::time::Instant::now(), value.clone()));
+        Ok(value)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -47,6 +84,7 @@ pub struct ConceptLevels {
     profiles: VolumeProfileLevels,
     clock: Arc<dyn Clock>,
     initial_balance_minutes: InitialBalanceMinutes,
+    prior_days: Shared<PriorDay>,
 }
 
 impl std::fmt::Debug for ConceptLevels {
@@ -89,10 +127,13 @@ impl Parts {
 }
 
 impl ConceptLevels {
-    async fn prior_day(
-        &self,
-        instrument: &InstrumentId,
-    ) -> Result<(tessera_core::Timestamp, Vec<tessera_core::levels::Level>), MarketError> {
+    async fn prior_day(&self, instrument: &InstrumentId) -> Result<PriorDay, MarketError> {
+        self.prior_days
+            .read(instrument, || self.read_prior_day(instrument))
+            .await
+    }
+
+    async fn read_prior_day(&self, instrument: &InstrumentId) -> Result<PriorDay, MarketError> {
         let provider = self.market.route_async(instrument).await?;
         let series = provider
             .get_bars(BarsRequest::latest(instrument.clone(), Timeframe::D1, 3))
@@ -224,6 +265,7 @@ impl ConceptsModule {
                 profiles: VolumeProfileLevels::new(hub, Arc::clone(&clock)),
                 clock,
                 initial_balance_minutes,
+                prior_days: Shared::new(PRIOR_DAY_SHARED_FOR),
             }),
             bus,
             pumps: Arc::new(Pumps::new()),
@@ -413,6 +455,33 @@ mod tests {
     fn read_at(t: &str, high: f64) -> (tessera_core::Timestamp, Vec<tessera_core::levels::Level>) {
         let nq = InstrumentId::new("NQ").unwrap();
         prior_day_levels(&nq, &[bar(t, 10.0, high, 9.0, 11.0, 100.0)], false).unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn charts_asking_together_share_one_prior_day_read_until_it_ages() {
+        let shared = Shared::new(PRIOR_DAY_SHARED_FOR);
+        let nq = InstrumentId::new("NQ").unwrap();
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let read = || async {
+            let n = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            Ok::<_, ()>(n)
+        };
+        let (a, b) = tokio::join!(shared.read(&nq, read), shared.read(&nq, read));
+        assert_eq!((a, b), (Ok(0), Ok(0)));
+        tokio::time::advance(PRIOR_DAY_SHARED_FOR).await;
+        assert_eq!(shared.read(&nq, read).await, Ok(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_prior_day_read_is_not_shared() {
+        let shared = Shared::<u8>::new(PRIOR_DAY_SHARED_FOR);
+        let nq = InstrumentId::new("NQ").unwrap();
+        assert_eq!(
+            shared.read(&nq, || async { Err("down") }).await,
+            Err("down")
+        );
+        assert_eq!(shared.read(&nq, || async { Ok::<_, &str>(7) }).await, Ok(7));
     }
 
     #[test]

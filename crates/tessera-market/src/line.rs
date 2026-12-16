@@ -15,6 +15,7 @@ pub const BACKGROUND_TURN: Duration = Duration::from_secs(1);
 pub enum Priority {
     Bars,
     Foreground,
+    Scrollback,
     Prints,
     Background,
 }
@@ -22,7 +23,7 @@ pub enum Priority {
 impl Priority {
     pub fn turn(self) -> Duration {
         match self {
-            Priority::Bars | Priority::Foreground => FOREGROUND_TURN,
+            Priority::Bars | Priority::Foreground | Priority::Scrollback => FOREGROUND_TURN,
             Priority::Prints => PRINTS_TURN,
             Priority::Background => BACKGROUND_TURN,
         }
@@ -32,14 +33,25 @@ impl Priority {
         self.rank() < other.rank()
     }
 
-    fn rank(self) -> u8 {
+    pub(crate) fn rank(self) -> u8 {
         match self {
             Priority::Bars => 0,
             Priority::Foreground => 1,
-            Priority::Prints => 2,
-            Priority::Background => 3,
+            Priority::Scrollback => 2,
+            Priority::Prints => 3,
+            Priority::Background => 4,
         }
     }
+}
+
+pub fn lifted(mine: Rank, waiting: impl Fn() -> Option<Priority> + Send + Sync + 'static) -> Rank {
+    Arc::new(move || {
+        let own = mine();
+        match waiting() {
+            Some(w) if w.served_before(own) => w,
+            _ => own,
+        }
+    })
 }
 
 pub type Rank = Arc<dyn Fn() -> Priority + Send + Sync>;
@@ -50,6 +62,10 @@ tokio::task_local! {
 
 pub fn priority() -> Priority {
     RANK.try_with(|rank| rank()).unwrap_or(Priority::Foreground)
+}
+
+pub fn rank() -> Rank {
+    RANK.try_with(Arc::clone).unwrap_or_else(|_| foreground())
 }
 
 pub async fn behind<F: Future>(work: F) -> F::Output {
@@ -455,7 +471,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn bars_go_first_then_studies_then_big_trades_prints_then_background() {
+    async fn bars_go_first_then_studies_then_scrollback_then_big_trades_prints_then_background() {
         let line = Line::default();
         let held = line.turn_as(Priority::Foreground).await;
         let order = Arc::new(Mutex::new(Vec::new()));
@@ -469,21 +485,29 @@ mod tests {
         let asks = [
             ask("download", Priority::Background),
             ask("model", Priority::Prints),
+            ask("older bars", Priority::Scrollback),
             ask("ticks", Priority::Foreground),
             ask("minutes", Priority::Foreground),
             ask("bars", Priority::Bars),
         ];
-        for _ in 0..5 {
+        for _ in 0..6 {
             tokio::task::yield_now().await;
         }
-        assert_eq!(line.waiting(), (4, 1));
+        assert_eq!(line.waiting(), (5, 1));
         drop(held);
         for a in asks {
             a.await.unwrap();
         }
         assert_eq!(
             *order.lock(),
-            ["bars", "ticks", "minutes", "model", "download"]
+            [
+                "bars",
+                "ticks",
+                "minutes",
+                "older bars",
+                "model",
+                "download"
+            ]
         );
     }
 

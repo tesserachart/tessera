@@ -212,7 +212,7 @@ export class StudySource {
   private subscribe(): void {
     const { indicator, version, inputs, instrument, tf, printBars, session } = this.ask;
     const from = this.chart.firstBar();
-    if (from === null && printBars) return;
+    if (from === null) return;
     this.series.end();
     this.following = true;
     this.from = from;
@@ -226,7 +226,7 @@ export class StudySource {
         inputs,
         instrument,
         tf,
-        ...(from === null ? {} : { from: msToNs(from) }),
+        from: msToNs(from),
         ...(printBars ? { printBars } : {}),
         ...(session ? { session } : {}),
       },

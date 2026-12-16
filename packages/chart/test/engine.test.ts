@@ -870,6 +870,29 @@ describe('ChartEngine (headless)', () => {
       chart.destroy();
     });
 
+    it('says how many bars it shows: the first view before bars, the asked last bars, what is on screen, and nothing for a fit or a range', () => {
+      const chart = headless({ initialBars: 150 });
+      expect(chart.barsShown()).toBe(150);
+      chart.setViewport({ lastBars: 400 });
+      expect(chart.barsShown()).toBe(400);
+      chart.setViewport({ fitAll: true });
+      expect(chart.barsShown()).toBeNull();
+      const free = headless({ initialBars: 150 });
+      const bars = continuousBars(1000);
+      free.setData('main', bars);
+      free.render(true);
+      expect(free.barsShown()).toBe(shownBars(free));
+      const first = shownBars(free);
+      free.setViewport({ barSpacing: 3 });
+      free.render(true);
+      expect(shownBars(free)).toBeGreaterThan(first);
+      expect(free.barsShown()).toBe(shownBars(free));
+      free.setViewport({ range: { from: bars[100]!.t, to: bars[399]!.t } });
+      expect(free.barsShown()).toBeNull();
+      chart.destroy();
+      free.destroy();
+    });
+
     it('fits every bar it holds, older pages included, and does not fall back to the first view', () => {
       const bars = continuousBars(1500);
       const chart = headless({ width: 0, height: 0 });

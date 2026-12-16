@@ -41,6 +41,7 @@ const chartSpy = () =>
     setOptions: vi.fn(),
     prepend: vi.fn(() => 0),
     on: vi.fn(() => () => undefined),
+    barsShown: vi.fn((): number | null => null),
   }) satisfies FeedChart;
 
 function rows(bars: unknown): unknown[] {

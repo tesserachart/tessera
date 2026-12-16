@@ -295,6 +295,12 @@ impl Tool for GetCandles {
                 Ok(read) => (read, None),
                 Err(_) => (candles(&self.0, ask, Read::Kept, ctx.now).await, Some(true)),
             }
+        } else if input.scrollback == Some(true) && read == Read::Through {
+            let behind_studies = Arc::new(|| line::Priority::Scrollback);
+            (
+                line::ranked(behind_studies, candles(&self.0, ask, read, ctx.now)).await,
+                None,
+            )
         } else {
             (candles(&self.0, ask, read, ctx.now).await, None)
         };

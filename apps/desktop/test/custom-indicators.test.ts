@@ -234,6 +234,7 @@ describe('custom indicators from the runtime', () => {
       inputs: { length: 20 },
       instrument: 'QQQ',
       tf: '5m',
+      from: T(1) * NS,
     });
     const catalog = rt.sub('indicators.catalog');
     const asia: IndicatorObjects = {

@@ -126,7 +126,7 @@ describe('a chart asked for more than it holds', () => {
 
   it('reads older pages until it shows the bars asked for', async () => {
     const c = charted();
-    await vi.waitFor(() => expect(c.chart.getSeries()!.length).toBe(PAGE));
+    await vi.waitFor(() => expect(c.chart.getSeries()!.length).toBeGreaterThan(0));
     c.chart.setViewport({ lastBars: 450 });
     await vi.waitFor(() => expect(c.outcome()).toEqual({ kind: 'met' }));
     expect(c.shown()).toBe(450);
@@ -136,7 +136,7 @@ describe('a chart asked for more than it holds', () => {
 
   it('shows every bar it could read and says why it has no more', async () => {
     const c = charted();
-    await vi.waitFor(() => expect(c.chart.getSeries()!.length).toBe(PAGE));
+    await vi.waitFor(() => expect(c.chart.getSeries()!.length).toBeGreaterThan(0));
     c.chart.setViewport({ lastBars: 900 });
     await vi.waitFor(() =>
       expect(c.outcome()).toEqual({ kind: 'short', short: { kind: 'bars', asked: 900, shown: HELD, end: 'start' } }),
