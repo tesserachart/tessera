@@ -174,9 +174,10 @@ impl VolumeProfileLevels {
                 .await?
         };
         let mut olders = Vec::with_capacity(older.len());
-        for s in older {
+        for s in older.iter().rev() {
             olders.push(self.whole(provider.id(), id, spec.tick_size, s).await?);
         }
+        olders.reverse();
         let as_of = if current_whole {
             current.close
         } else {
@@ -222,7 +223,7 @@ impl VolumeProfileLevels {
                     builder: ProfileBuilder::new(spec.tick_size),
                     partial: false,
                 };
-                for piece in &span.pieces {
+                for piece in span.pieces.iter().rev() {
                     let Some(s) = calendar.session(calendar.trade_date(piece.from)) else {
                         continue;
                     };

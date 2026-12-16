@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::num::NonZeroU32;
 use std::time::Duration;
 
@@ -7,21 +8,33 @@ use tessera_market::line::{self, Priority};
 pub struct Line {
     prints_per_second: NonZeroU32,
     first_answer: Duration,
+    reply_stop: Option<NonZeroU32>,
     turns: line::Line,
 }
 
 impl Line {
-    pub fn new(prints_per_second: NonZeroU32, first_answer: Duration) -> Self {
+    pub fn new(
+        prints_per_second: NonZeroU32,
+        first_answer: Duration,
+        reply_stop: Option<NonZeroU32>,
+    ) -> Self {
         Self {
             prints_per_second,
             first_answer,
+            reply_stop,
             turns: line::Line::default(),
         }
     }
 
     pub fn reply_cap(&self, priority: Priority) -> usize {
         let fits = f64::from(self.prints_per_second.get()) * priority.turn().as_secs_f64();
-        (fits as usize).max(1)
+        let stop = self.reply_stop.map_or(usize::MAX, |s| s.get() as usize);
+        (fits as usize).min(stop).max(1)
+    }
+
+    pub async fn silent(&self, deadline: Duration) {
+        let _turn = self.turns.turn().await;
+        tokio::time::sleep(deadline).await;
     }
 
     pub fn claim(&self) -> line::Claim {
@@ -48,6 +61,43 @@ impl Line {
         tokio::time::sleep(self.first_answer + self.streams(rows)).await;
     }
 
+    pub async fn serve<T>(
+        &self,
+        work: impl Future<Output = T>,
+        rows: impl FnOnce(&T) -> usize,
+    ) -> T {
+        let turn = self.turns.turn().await;
+        let began = tokio::time::Instant::now();
+        let out = work.await;
+        tokio::time::sleep_until(began + self.first_answer + self.streams(rows(&out))).await;
+        drop(turn);
+        out
+    }
+
+    pub async fn serve_replies<T>(
+        &self,
+        work: impl Future<Output = T>,
+        prints: impl FnOnce(&T) -> usize,
+    ) -> T {
+        let _pages = self.claim();
+        let mut left = 0;
+        let out = self
+            .serve(work, |out| {
+                let all = prints(out);
+                let first = all.min(self.reply_cap(line::priority()));
+                left = all - first;
+                first
+            })
+            .await;
+        while left > 0 {
+            let _turn = self.turns.turn().await;
+            let reply = left.min(self.reply_cap(line::priority()));
+            self.answer(reply).await;
+            left -= reply;
+        }
+        out
+    }
+
     fn streams(&self, rows: usize) -> Duration {
         Duration::from_secs_f64(rows as f64 / f64::from(self.prints_per_second.get()))
     }
@@ -64,6 +114,7 @@ mod tests {
         Line::new(
             NonZeroU32::new(10_000).expect("10,000 is not zero"),
             Duration::from_secs(1),
+            None,
         )
     }
 

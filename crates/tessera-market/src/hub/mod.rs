@@ -165,6 +165,12 @@ impl Flow {
         self.past.lock().owed_hole(&cut)
     }
 
+    fn replaying_first(&self) -> Option<Span> {
+        let t = self.tape.lock();
+        let cut = t.cut();
+        self.past.lock().replaying_first(&cut)
+    }
+
     fn pulling(&self) -> bool {
         self.pulls_waiting.load(Ordering::Relaxed) > 0 || self.reach.lock().is_pulling()
     }
@@ -1216,6 +1222,26 @@ where
     }
 }
 
+async fn once_logged_in<T, F, Fut>(
+    router: &MarketRouter,
+    id: &InstrumentId,
+    mut ask: F,
+) -> Result<T, MarketError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, MarketError>>,
+{
+    loop {
+        match ask().await {
+            Err(MarketError::Unavailable(why)) if !serving(router, id) => {
+                tracing::debug!(%id, %why, "waiting for the connection to log in");
+                until_serving(router, id).await;
+            }
+            other => return other,
+        }
+    }
+}
+
 async fn spec_once_served(
     router: &MarketRouter,
     id: &InstrumentId,
@@ -1266,6 +1292,10 @@ async fn fill_session(
     };
     let join_at = join_at.min(session.close).0;
     let join_at = join_at - join_at.rem_euclid(NANOS_PER_MICRO);
+    if let Some(f) = flow.upgrade() {
+        let first = Span::new(session.open.0.max(join_at - FILL_SPAN), join_at);
+        f.past.lock().first_step(generation, first);
+    }
     let mut foreground = None;
     let mut steps = 0u32;
     loop {

@@ -141,6 +141,7 @@ pub(crate) struct Past {
     fill: Option<(u64, Run)>,
     evicted: Evicted,
     filling: Option<u64>,
+    first_step: Option<(u64, Span)>,
 }
 
 impl Past {
@@ -230,6 +231,22 @@ impl Past {
         if self.active {
             self.filling = Some(generation);
         }
+    }
+
+    pub(crate) fn first_step(&mut self, generation: u64, span: Span) {
+        if self.active && !span.is_empty() {
+            self.first_step = Some((generation, span));
+        }
+    }
+
+    pub(crate) fn replaying_first(&self, cut: &Cut) -> Option<Span> {
+        let (generation, _) = cut.recording?;
+        if self.filling != Some(generation) {
+            return None;
+        }
+        self.first_step
+            .filter(|(g, _)| *g == generation)
+            .map(|(_, span)| span)
     }
 
     pub(crate) fn end_fill(&mut self, generation: u64) {
@@ -579,6 +596,24 @@ mod tests {
             known.from,
             Some(Timestamp(0)),
             "whole again from the session's open"
+        );
+    }
+
+    #[test]
+    fn the_first_step_of_a_session_read_is_replaying_only_while_the_read_runs() {
+        let mut d = Desk::new(10);
+        let g = d.begin();
+        d.record(500..505);
+        d.past.first_step(g, Span::new(470, 500));
+        assert_eq!(
+            d.past.replaying_first(&d.tape.cut()),
+            Some(Span::new(470, 500))
+        );
+        d.past.end_fill(g);
+        assert_eq!(
+            d.past.replaying_first(&d.tape.cut()),
+            None,
+            "a read that ended leaves the span to what it held"
         );
     }
 

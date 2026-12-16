@@ -46,6 +46,22 @@ fn profile_minutes_served() -> bool {
     !std::env::var("TESSERA_TEST_PROFILE_MINUTES").is_ok_and(|v| v == "off")
 }
 
+fn minutes_in_progress() -> rithmic::MinutesInProgress {
+    match std::env::var("TESSERA_TEST_MINUTES_TODAY").as_deref() {
+        Ok("silent") => rithmic::MinutesInProgress::Silent,
+        Ok("refused") => rithmic::MinutesInProgress::Refused,
+        _ => rithmic::MinutesInProgress::Served,
+    }
+}
+
+fn reply_stop() -> Option<std::num::NonZeroU32> {
+    let var = "TESSERA_TEST_REPLY_STOP";
+    std::env::var(var).ok().map(|v| {
+        v.parse()
+            .unwrap_or_else(|e| panic!("{var}: {v:?} is not a positive whole number: {e}"))
+    })
+}
+
 fn replays_refused() -> bool {
     std::env::var("TESSERA_TEST_REPLAY").is_ok_and(|v| v == "refuse")
 }
@@ -168,6 +184,8 @@ fn main() -> ExitCode {
                     refuses_replays: replays_refused(),
                     prints_per_second: prints_per_second(),
                     profile_minutes: profile_minutes_served(),
+                    minutes_in_progress: minutes_in_progress(),
+                    reply_stop: reply_stop(),
                     ..rithmic::Serves::default()
                 }),
                 rithmic_after_login(),

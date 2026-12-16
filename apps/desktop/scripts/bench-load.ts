@@ -19,6 +19,8 @@ interface Scene {
   layers: readonly SceneLayer[];
   baseline: string;
   vpLabel?: string;
+  now?: string;
+  quirks?: Quirks;
 }
 
 const kinds = (...k: string[]): SceneLayer[] => k.map((kind) => ({ kind }));
@@ -54,6 +56,14 @@ const SCENES = {
     baseline: 'load-baseline.composite-5m.json',
     vpLabel: 'VP 5 days',
   },
+  'rollover-5m': {
+    tf: '5m',
+    template: null,
+    layers: kinds('vwap', 'volume_profile', 'delta', 'footprint', 'big_trades'),
+    baseline: 'load-baseline.rollover-5m.json',
+    now: '2026-12-10T23:04:30Z',
+    quirks: { minutesToday: 'silent', replyStop: 10_000 },
+  },
 } as const satisfies Record<string, Scene>;
 type SceneName = keyof typeof SCENES;
 
@@ -70,6 +80,7 @@ const { values: args } = parseArgs({
     shots: { type: 'string' },
     save: { type: 'boolean' },
     json: { type: 'boolean' },
+    trace: { type: 'boolean' },
   },
 });
 
@@ -86,6 +97,10 @@ const baselinePath = join(repo, 'apps/desktop/bench', scene.baseline);
 // One live Rithmic connection (Apex, NQ, 26 Nov 2026, #606) answers a tick replay after about 1.2 s, then sends
 // about 9,000 prints a second, shared by every replay running at once.
 const LIVE_FEED = { requestMs: 1_200, printsPerSecond: 9_000 };
+interface Quirks {
+  minutesToday?: 'silent' | 'refused';
+  replyStop?: number;
+}
 const LOGIN = { system: 'Tessera Test', gateway: 'Chicago Area', user: 'trader', password: 'demo' };
 const TILE = { layoutId: 'default', tileId: 'chart-1' };
 const INSTRUMENT = 'NQ';
@@ -123,6 +138,7 @@ const BUSY_AFTER_MS = 15_000;
 
 interface Timing {
   drawn: number | null;
+  whole?: number | null;
   settled: number | null;
   refines: number;
 }
@@ -159,6 +175,8 @@ interface Setup {
   template?: string;
   layers?: readonly (string | SceneLayer)[];
   feed: typeof LIVE_FEED;
+  now?: string;
+  quirks?: Quirks;
   fillDays: number;
   runs: number;
   timeoutS: number;
@@ -169,6 +187,8 @@ const setup: Setup = {
   tf: args.tf ?? scene.tf,
   ...(scene.template ? { template: scene.template } : { layers: scene.layers.map((l) => (l.params ? l : l.kind)) }),
   feed: LIVE_FEED,
+  ...('now' in scene ? { now: scene.now } : {}),
+  ...('quirks' in scene ? { quirks: scene.quirks } : {}),
   fillDays: Number(args.fill),
   runs: Number(args.runs),
   timeoutS: Number(args.timeout),
@@ -201,6 +221,9 @@ class Sim {
         TESSERA_TEST_MARKET: 'rithmic',
         TESSERA_TEST_HISTORY_MS: String(LIVE_FEED.requestMs),
         TESSERA_TEST_PRINTS_PER_SECOND: String(LIVE_FEED.printsPerSecond),
+        ...(setup.now ? { TESSERA_TEST_NOW: setup.now } : {}),
+        ...(setup.quirks?.minutesToday ? { TESSERA_TEST_MINUTES_TODAY: setup.quirks.minutesToday } : {}),
+        ...(setup.quirks?.replyStop ? { TESSERA_TEST_REPLY_STOP: String(setup.quirks.replyStop) } : {}),
       },
     });
     const ready = await new Promise<{ port: number; token: string; ticket: string }>((done, fail) => {
@@ -343,7 +366,7 @@ class Watch {
   private readonly last = new Map<StudyKey, { print: string; data: number }>();
   private readonly loading = new Map<StudyKey, boolean>();
   readonly timings = Object.fromEntries(
-    ALL_STUDIES.map((s) => [s.key, { drawn: null, settled: null, refines: 0 }]),
+    ALL_STUDIES.map((s) => [s.key, { drawn: null, whole: null, settled: null, refines: 0 }]),
   ) as Record<StudyKey, Timing>;
   lastChange = 0;
   barsSeen = false;
@@ -376,24 +399,29 @@ class Watch {
         0,
       );
       this.loading.set('bars', false);
+      this.timings.bars.whole ??= this.timings.bars.drawn;
     }
-    const byStudy = new Map<StudyKey, { ops: number; print: string; data: number; loading: boolean }>();
+    const byStudy = new Map<StudyKey, { ops: number; print: string; data: number; loading: boolean; notice: string }>();
     for (const l of frame.layers) {
       const key = this.studyOf(l.id);
       if (!key) continue;
       if (frame.bars.count === 0) this.furniture.set(l.id, Math.max(this.furniture.get(l.id) ?? 0, l.ops));
       const drew = l.ops > (this.furniture.get(l.id) ?? 0) && (this.furniture.has(l.id) || l.data > 0);
-      const s = byStudy.get(key) ?? { ops: 0, print: '', data: 0, loading: false };
+      const s = byStudy.get(key) ?? { ops: 0, print: '', data: 0, loading: false, notice: '' };
       byStudy.set(key, {
         ops: s.ops + (drew ? l.ops : 0),
         print: `${s.print}${l.id}:${drew ? String(l.print) : '-'};`,
         data: s.data + l.data,
         loading: s.loading || l.reading || (l.notice?.startsWith('Loading') ?? false),
+        notice: s.notice || (l.notice ?? (l.reading ? 'reading' : '')),
       });
     }
     for (const [key, s] of byStudy) {
       this.loading.set(key, s.loading);
       if (s.ops > 0) this.saw(key, frame.at, s.print, s.data);
+      const t = this.timings[key];
+      if (t.drawn !== null && !s.loading) t.whole ??= frame.at;
+      this.trace(key, frame.at, s.notice);
     }
   }
 
@@ -409,11 +437,23 @@ class Watch {
       const from = since[s.key] ?? 0;
       out[s.key] = {
         drawn: t.drawn === null ? null : t.drawn - from,
+        whole: t.whole === null || t.whole === undefined ? null : t.whole - from,
         settled: t.settled === null || this.loading.get(s.key) !== false ? null : t.settled - from,
         refines: t.refines,
       };
     }
     return out;
+  }
+
+  private readonly traced = new Map<StudyKey, string>();
+
+  private trace(key: StudyKey, at: number, notice: string): void {
+    if (!args.trace) return;
+    const t = this.timings[key];
+    const state = `${t.drawn === null ? 'not drawn' : `drawn, ${String(t.refines)} refines`}${notice ? ` · ${notice}` : ''}`;
+    if (this.traced.get(key) === state) return;
+    this.traced.set(key, state);
+    console.info(`[trace] ${(at / 1000).toFixed(1).padStart(7)} s  ${key.padEnd(10)} ${state}`);
   }
 
   private saw(key: StudyKey, at: number, print: string, data: number): void {
@@ -574,9 +614,10 @@ function medianSheet(runs: readonly Run[]): Sheet {
     const row: Partial<Record<StudyKey, Timing>> = {};
     for (const s of STUDIES) {
       if (runs.every((r) => r.sheet[mode]?.[s.key] === undefined)) continue;
-      const ts = runs.map((r) => r.sheet[mode]?.[s.key] ?? { drawn: null, settled: null, refines: 0 });
+      const ts = runs.map((r) => r.sheet[mode]?.[s.key] ?? { drawn: null, whole: null, settled: null, refines: 0 });
       row[s.key] = {
         drawn: median(ts.map((t) => t.drawn)),
+        whole: median(ts.map((t) => t.whole ?? null)),
         settled: median(ts.map((t) => t.settled)),
         refines: median(ts.map((t) => t.refines)) ?? 0,
       };
@@ -635,8 +676,15 @@ function report(sheet: Sheet, runs: readonly Run[], baseline: Baseline | null): 
     `chart load: ${INSTRUMENT} ${setup.tf} with ${studies} on the default desk, sim on the fake Rithmic login ` +
       `at the live pace (${feed}), ${String(setup.fillDays)} days of history filling, median of ${String(runs.length)}`,
   );
+  if (setup.now) console.info(`the clock stands at ${setup.now}`);
+  if (setup.quirks?.minutesToday)
+    console.info(
+      `the feed leaves the volume-profile minutes of the trade date in progress ${setup.quirks.minutesToday}`,
+    );
+  if (setup.quirks?.replyStop)
+    console.info(`the feed stops each tick reply at ${setup.quirks.replyStop.toLocaleString('en-US')} prints`);
   console.info(
-    'seconds from opening the app to each study drawn (its first picture, partial or not) and settled (its last refine, done loading);',
+    'seconds from opening the app to each study drawn (its first picture, partial or not), whole (its first picture of every session it reads, not loading) and settled (its last refine, done loading);',
   );
   console.info('cold: an empty data directory; warm: the same directory opened again right after the cold measure');
   if (MODES.includes('busy'))
@@ -648,12 +696,12 @@ function report(sheet: Sheet, runs: readonly Run[], baseline: Baseline | null): 
       'added: an empty data directory, the chart open with bars only, then each study added in turn once the one before drew; seconds from its add',
     );
   const pad = (s: string, n: number) => s.padStart(n);
-  const head = (base: boolean) => MODES.map((m) => m.padEnd(base ? 34 : 24)).join('  ');
+  const head = (base: boolean) => MODES.map((m) => m.padEnd(base ? 47 : 31)).join('  ');
   const sub = (base: boolean) =>
     MODES.map(() =>
       base
-        ? `${pad('drawn', 7)}${pad('Δ', 6)}${pad('settled', 9)}${pad('Δ', 6)}${pad('refines', 8)}`
-        : `${pad('drawn', 7)}${pad('settled', 9)}${pad('refines', 8)}`,
+        ? `${pad('drawn', 7)}${pad('Δ', 6)}${pad('whole', 7)}${pad('Δ', 6)}${pad('settled', 9)}${pad('Δ', 6)}${pad('refines', 8)}`
+        : `${pad('drawn', 7)}${pad('whole', 7)}${pad('settled', 9)}${pad('refines', 8)}`,
     ).join('  ');
   const b = baseline?.sheet ?? null;
   console.info(`\n${''.padEnd(12)}${head(b !== null)}`);
@@ -662,10 +710,10 @@ function report(sheet: Sheet, runs: readonly Run[], baseline: Baseline | null): 
     const cells = MODES.map((m) => {
       const t = sheet[m]?.[s.key];
       const was = b?.[m]?.[s.key];
-      if (!t) return ''.padEnd(was ? 34 : 24);
+      if (!t) return ''.padEnd(was ? 47 : 31);
       return was
-        ? `${pad(seconds(t.drawn), 7)}${pad(delta(t.drawn, was.drawn), 6)}${pad(seconds(t.settled), 9)}${pad(delta(t.settled, was.settled), 6)}${pad(String(t.refines), 8)}`
-        : `${pad(seconds(t.drawn), 7)}${pad(seconds(t.settled), 9)}${pad(String(t.refines), 8)}`;
+        ? `${pad(seconds(t.drawn), 7)}${pad(delta(t.drawn, was.drawn), 6)}${pad(seconds(t.whole ?? null), 7)}${pad(delta(t.whole ?? null, was.whole ?? null), 6)}${pad(seconds(t.settled), 9)}${pad(delta(t.settled, was.settled), 6)}${pad(String(t.refines), 8)}`
+        : `${pad(seconds(t.drawn), 7)}${pad(seconds(t.whole ?? null), 7)}${pad(seconds(t.settled), 9)}${pad(String(t.refines), 8)}`;
     });
     console.info(`${s.label.padEnd(12)}${cells.join('  ')}`);
   }

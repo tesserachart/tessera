@@ -9,7 +9,7 @@ use tessera_store::ticks::{Span, holes};
 
 use super::disk::Disk;
 use super::gaps::session_parts;
-use super::{Flows, MarketHub, Pulls, Read, disk_of, once_served};
+use super::{Flow, Flows, MarketHub, Pulls, Read, disk_of, once_logged_in};
 use crate::line::{self, Priority};
 use crate::provider::{MarketError, TradesRequest};
 use crate::router::MarketRouter;
@@ -85,6 +85,21 @@ fn within(spans: &[Span], part: Span) -> Vec<Span> {
 }
 
 impl Fill {
+    fn unanswered(&mut self, part: Span, calendar: tessera_core::session::SessionCalendar) {
+        for (date, piece) in by_trade_date(calendar, part) {
+            let day = calendar
+                .session(date)
+                .map_or(piece, |s| Span::new(s.open.0, s.close.0));
+            self.by_ticks = sorted_union(self.by_ticks.drain(..).chain([day]));
+            self.unwant(day);
+        }
+    }
+
+    fn unwant(&mut self, span: Span) {
+        self.wanted = minus(&self.wanted, &[span]);
+        self.behind = minus(&self.behind, &[span]);
+    }
+
     fn ticks_only(&self) -> Vec<Span> {
         let after = self.through.map(|t| Span::new(t, i64::MAX));
         sorted_union(self.by_ticks.iter().copied().chain(after))
@@ -210,6 +225,18 @@ fn whole_minutes_of(spans: &[Span]) -> Vec<Span> {
         .collect()
 }
 
+fn replaying_minutes(flow: &Flow) -> Option<Span> {
+    flow.replaying_first().and_then(from_its_first_whole_minute)
+}
+
+fn from_its_first_whole_minute(s: Span) -> Option<Span> {
+    Some(Span::new(
+        minute_after(Timestamp(s.start)).0.min(s.end),
+        s.end,
+    ))
+    .filter(|s| !s.is_empty())
+}
+
 fn plan(
     from: Timestamp,
     to: Timestamp,
@@ -280,8 +307,16 @@ impl MarketHub {
             .and_then(Result::ok)
             .unwrap_or_default()
         };
-        let owed = self.recorded(id).and_then(|f| f.owed_hole());
-        let ticks_only = sorted_union(fill.lock().ticks_only().into_iter().chain(owed));
+        let recorded = self.recorded(id);
+        let replaying = recorded.as_deref().and_then(replaying_minutes);
+        let owed = recorded.and_then(|f| f.owed_hole());
+        let ticks_only = sorted_union(
+            fill.lock()
+                .ticks_only()
+                .into_iter()
+                .chain(owed)
+                .chain(replaying),
+        );
         let pieces = plan(
             from,
             to,
@@ -396,6 +431,10 @@ async fn run_fill(
     let _gates = (lane == Lane::Studies)
         .then(|| (router.foreground().enter(), router.minute_fills().enter()));
     loop {
+        let replaying = flows.lock().get(id).and_then(|f| replaying_minutes(f));
+        if let Some(first) = replaying {
+            fill.lock().unwant(first);
+        }
         let next = fill.lock().next(lane, disk.calendar);
         let Some(chunk) = next else {
             return;
@@ -438,7 +477,7 @@ async fn ask_minutes(
         to: Some(Timestamp(part.end)),
         limit: None,
     };
-    let ask = once_served(router, id, || async {
+    let ask = once_logged_in(router, id, || async {
         let p = router.route_async(id).await?;
         p.replay_profile_minutes(req.clone()).await
     });
@@ -467,7 +506,8 @@ async fn ask_minutes(
             }
         }
         Err(e) => {
-            tracing::info!(%id, error = %e, "the connection gave no volume-profile minutes; prints stand in");
+            tracing::info!(%id, error = %e, "the connection gave no volume-profile minutes; that trade date reads from prints");
+            fill.lock().unanswered(part, disk.calendar);
             part.start
         }
     }
@@ -638,6 +678,58 @@ mod tests {
             fill.want(&[day], Priority::Background),
             None,
             "already wanted in front"
+        );
+    }
+
+    #[test]
+    fn an_unanswered_trade_date_reads_from_prints_and_is_not_asked_again() {
+        let mut fill = Fill::default();
+        let open = at("2026-10-06T18:00:00-04:00").0;
+        let close = at("2026-10-07T17:00:00-04:00").0;
+        let now = today().end;
+        fill.want(&[Span::new(open, now - 30 * M)], Priority::Foreground);
+        let first = fill.next(Lane::Studies, CAL).unwrap();
+        fill.unanswered(first, CAL);
+        fill.answered(first, first.start);
+        fill.done_asking(Lane::Studies);
+        assert_eq!(fill.ticks_only(), vec![Span::new(open, close)]);
+        assert_eq!(fill.next(Lane::Studies, CAL), None);
+        assert_eq!(
+            fill.want(&[Span::new(now - 5 * M, now)], Priority::Foreground),
+            None,
+            "the rest of the trade date stays with prints"
+        );
+    }
+
+    #[test]
+    fn a_span_the_session_fill_is_replaying_is_not_asked_as_minutes() {
+        let mut fill = Fill::default();
+        let open = at("2026-10-06T18:00:00-04:00").0;
+        let replayed = Span::new(open, open + 4 * M);
+        assert_eq!(
+            fill.want(&[replayed], Priority::Foreground),
+            Some(Lane::Studies)
+        );
+        fill.unwant(replayed);
+        assert_eq!(fill.next(Lane::Studies, CAL), None);
+        assert_eq!(
+            fill.want(&[replayed], Priority::Foreground),
+            Some(Lane::Studies),
+            "a replay that gave nothing leaves the span to minutes"
+        );
+    }
+
+    #[test]
+    fn minutes_reach_into_a_replay_that_starts_inside_a_minute() {
+        let minute = at("2026-10-07T10:30:00-04:00").0;
+        let replay = Span::new(minute + 1_000, minute + 30 * M);
+        assert_eq!(
+            from_its_first_whole_minute(replay),
+            Some(Span::new(minute + M, minute + 30 * M))
+        );
+        assert_eq!(
+            from_its_first_whole_minute(Span::new(minute + 1_000, minute + 2_000)),
+            None
         );
     }
 

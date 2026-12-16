@@ -192,23 +192,24 @@ typecheck, eslint, knip, vitest, perf, cargo-test, shell and smoke. `e2e-agent` 
   reply at a time, the 10,000-row cap unless `resume_bars` lifts it). For NQ RTH and two NQ sessions it prints the
   seconds, the requests, the prints against one full pull, the rows streamed, the longest reply and the floor the feed
   allows. A change to tick pulls cites it before and after.
-- **The chart load bench** (`apps/desktop/scripts/bench-load.ts`) times the production build on the release sim
-  runtime, served by the fake Rithmic login at the pace of one live connection (`TESSERA_TEST_PRINTS_PER_SECOND`, §9),
-  which like live Rithmic answers one history request at a time, bars and ticks alike, a background reply streaming
-  about a second and a chart's up to ten: NQ with the `Order flow` template on the default desk, a history fill of the 8
-  trade dates before it running. For
-  bars, footprint, VP, CVD and big trades it prints when each is first drawn and when it settled (its last refine, no
-  longer loading), cold (an empty data directory) and warm (the same directory, the runtime started again), and the
-  change against `apps/desktop/bench/load-baseline.json`. The chart engine reports each layer's painted frames to
-  `globalThis.__TESSERA_PAINT_HOOK__` when a page sets it (`packages/chart/src/paintProbe.ts`), so a study counts as
-  drawn when it paints, partial or not, and each later picture that new data changes is a refine. `--setup
-order-flow-5m` measures NQ 5m with VWAP, the volume profile, Delta and CVD and the footprint against its own
-  baseline; `--scenes cold,warm,added` adds each study in turn to a cold chart; `busy` opens the desk on an empty data directory
-  15 s after the fill started, while it streams; `--calls` lists the desk's slow tool
-  calls by tool. `--save` writes the baseline; a pull request that claims a loading time cites the bench before and
-  after. The fake login answers volume-profile minutes at their live wire size (#623: 150 bytes a minute and 41 a
-  price, against 175 a print), paced on the same line; `TESSERA_TEST_PROFILE_MINUTES=off` measures the same build on
-  ticks alone.
+- **The chart load bench** (`apps/desktop/scripts/bench-load.ts`) times the production build on the release sim runtime,
+  served by the fake Rithmic login at the pace of one live connection (`TESSERA_TEST_PRINTS_PER_SECOND`, §9), which like
+  live Rithmic answers one history request at a time, bars and ticks alike, a background reply streaming about a second
+  and a chart's up to ten: NQ with the `Order flow` template on the default desk, a history fill of the 8 trade dates
+  before it running. For bars, footprint, VP, CVD and big trades it prints when each is first drawn, when it is whole
+  (every session it reads, no longer loading) and when it settled (its last refine), cold (an empty data directory) and
+  warm (the same directory, the runtime started again), and the change against `apps/desktop/bench/load-baseline.json`.
+  The chart engine reports each layer's painted frames to `globalThis.__TESSERA_PAINT_HOOK__` when a page sets it
+  (`packages/chart/src/paintProbe.ts`), so a study counts as drawn when it paints, partial or not, and each later
+  picture that new data changes is a refine. `--setup order-flow-5m` measures NQ 5m with VWAP, the volume profile, Delta
+  and CVD and the footprint against its own baseline; `--setup rollover-5m` opens the same chart four and a half minutes
+  after the 23:00 UTC daily open, with the feed silent on the volume-profile minutes of the trade date in progress and
+  each tick reply stopped at 10,000 prints; `--trace` prints each study's loading words as they change;
+  `--scenes cold,warm,added` adds each study in turn to a cold chart; `busy` opens the desk on an empty data directory 15 s
+  after the fill started, while it streams; `--calls` lists the desk's slow tool calls by tool. `--save` writes the baseline;
+  a pull request that claims a loading time cites the bench before and after. The fake login answers volume-profile
+  minutes at their live wire size (#623: 150 bytes a minute and 41 a price, against 175 a print), paced on the same
+  line; `TESSERA_TEST_PROFILE_MINUTES=off` measures the same build on ticks alone.
 - **One target directory per checkout.** Checkouts that share a `CARGO_TARGET_DIR` get each other's builds. The
   launchers claim the directory for their checkout and check `build-info`; a runtime built from another checkout
   exits with status 4 (`TESSERA_EXPECT_CHECKOUT`).
@@ -327,6 +328,8 @@ The sim's knobs:
 | `TESSERA_TEST_HISTORY_MS=<ms>`                    | With `MARKET=rithmic`, each bar, tick or minutes reply of the fake login answers after that long. |
 | `TESSERA_TEST_PRINTS_PER_SECOND=<n>`              | With `MARKET=rithmic`, replies then send `n` rows a second, one request at a time.                |
 | `TESSERA_TEST_PROFILE_MINUTES=off`                | With `MARKET=rithmic`, the fake login serves no volume-profile minutes: history is ticks.         |
+| `TESSERA_TEST_MINUTES_TODAY=silent`, `=refused`   | With `MARKET=rithmic`, minutes of the trade date in progress go unanswered (45 s) or refused.     |
+| `TESSERA_TEST_REPLY_STOP=<n>`                     | With `MARKET=rithmic`, each tick reply stops at `n` prints.                                       |
 | `TESSERA_TEST_TRADES=replay`                      | No trade history; prints replay on request, as on Rithmic.                                        |
 | `TESSERA_TEST_NOW=<RFC 3339>`                     | Freeze the clock at that instant.                                                                 |
 | `TESSERA_TEST_STORED=<start>/<end>,…`             | Store the mock's prints of these spans before serving.                                            |

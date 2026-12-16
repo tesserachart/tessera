@@ -13,7 +13,7 @@ use tessera_protocol::tools::ToolErrorCode;
 use tessera_runtime::secrets::Secrets;
 use tessera_runtime::{Runtime, RuntimeConfig, RuntimeHandle};
 use tessera_store::ticks::{Span, TickRow, TickStore};
-use tessera_testkit::rithmic::{self, GOOD_PASSWORD, ReplayLog, SYSTEM, Serves};
+use tessera_testkit::rithmic::{self, GOOD_PASSWORD, MinutesInProgress, ReplayLog, SYSTEM, Serves};
 use tessera_testkit::{Fakes, frozen_clock};
 use tessera_tools::Invoker;
 
@@ -456,6 +456,36 @@ async fn footprints_profiles_and_cvd_from_profile_minutes_equal_the_ones_built_f
         fifteens.first().unwrap()["t"].as_i64().unwrap() < session_open,
         "the 15m footprint reaches into the session before today's"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_minutes_for_the_trade_date_in_progress_the_flow_equals_the_one_built_from_ticks() {
+    let (from_ticks, _) = flow_of(Serves {
+        replay_pause: Duration::ZERO,
+        profile_minutes: false,
+        ..Serves::default()
+    })
+    .await;
+    let (refused, log) = flow_of(Serves {
+        replay_pause: Duration::ZERO,
+        minutes_in_progress: MinutesInProgress::Refused,
+        ..Serves::default()
+    })
+    .await;
+    for ((tool, _), (ticks, minutes)) in flow_asks().iter().zip(from_ticks.iter().zip(&refused)) {
+        assert_eq!(
+            without_print_order(minutes.clone()),
+            without_print_order(ticks.clone()),
+            "{tool} without today's minutes equals the one from ticks"
+        );
+    }
+    let today_open = Timestamp::parse(TODAY_OPENED).unwrap().0;
+    let asked_today = log
+        .asked_minutes()
+        .iter()
+        .filter(|(_, _, to)| *to > today_open)
+        .count();
+    assert_eq!(asked_today, 1, "today's minutes are asked once");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

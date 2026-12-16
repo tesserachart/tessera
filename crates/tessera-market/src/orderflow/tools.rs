@@ -925,7 +925,7 @@ impl GetVolumeProfile {
         source: &mut Option<AggressorSource>,
     ) -> Result<Measured, ToolError> {
         let mut parts = Vec::with_capacity(w.pieces.len());
-        for p in &w.pieces {
+        for p in w.pieces.iter().rev() {
             parts.push(self.piece(s, *p, now, pulls, source).await?);
         }
         if parts.len() == 1 {

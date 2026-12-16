@@ -1,0 +1,99 @@
+{
+  "commit": "f1377d2",
+  "date": "2026-12-16",
+  "setup": {
+    "instrument": "NQ",
+    "tf": "5m",
+    "layers": ["vwap", "volume_profile", "delta", "footprint", "big_trades"],
+    "feed": {
+      "requestMs": 1200,
+      "printsPerSecond": 9000
+    },
+    "now": "2026-12-10T23:04:30Z",
+    "quirks": {
+      "minutesToday": "silent",
+      "replyStop": 10000
+    },
+    "fillDays": 8,
+    "runs": 3,
+    "timeoutS": 600
+  },
+  "sheet": {
+    "cold": {
+      "bars": {
+        "drawn": 3900,
+        "whole": 3900,
+        "settled": 13250,
+        "refines": 1
+      },
+      "footprint": {
+        "drawn": 3900,
+        "whole": 9929,
+        "settled": 9929,
+        "refines": 2
+      },
+      "vp": {
+        "drawn": 5161,
+        "whole": 8791,
+        "settled": 13250,
+        "refines": 3
+      },
+      "cvd": {
+        "drawn": 3900,
+        "whole": 8745,
+        "settled": 49908,
+        "refines": 3
+      },
+      "vwap": {
+        "drawn": 3900,
+        "whole": 3900,
+        "settled": 8745,
+        "refines": 2
+      },
+      "bigTrades": {
+        "drawn": 432167,
+        "whole": 571194,
+        "settled": 432167,
+        "refines": 0
+      }
+    },
+    "warm": {
+      "bars": {
+        "drawn": 2213,
+        "whole": 2213,
+        "settled": 2213,
+        "refines": 0
+      },
+      "footprint": {
+        "drawn": 2213,
+        "whole": 2891,
+        "settled": 2891,
+        "refines": 1
+      },
+      "vp": {
+        "drawn": 4323,
+        "whole": 4323,
+        "settled": 4607,
+        "refines": 1
+      },
+      "cvd": {
+        "drawn": 2213,
+        "whole": 4735,
+        "settled": 4735,
+        "refines": 1
+      },
+      "vwap": {
+        "drawn": 2213,
+        "whole": 2213,
+        "settled": 4735,
+        "refines": 1
+      },
+      "bigTrades": {
+        "drawn": 4641,
+        "whole": 4641,
+        "settled": 4641,
+        "refines": 0
+      }
+    }
+  }
+}
