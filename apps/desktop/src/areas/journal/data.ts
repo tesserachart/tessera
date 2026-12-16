@@ -1,11 +1,20 @@
 import type { ToolName, TradeFilter } from '@tessera/protocol';
 import { useMemo } from 'react';
+import { fromRithmic, journalShowsRithmic } from '../../accounts/rithmicData.ts';
 import { useClock } from '../../app/clock.ts';
-import { refreshTools, runTool, useHasTool, useTool, type ToolInput, type ToolOutput } from '../../app/tools.ts';
+import {
+  refreshTools,
+  runTool,
+  useHasTool,
+  useTool,
+  valueOf,
+  type ToolInput,
+  type ToolOutput,
+} from '../../app/tools.ts';
 import { useTopicEffect } from '../../app/useTopic.ts';
 import { todayIn } from './model/format.ts';
-import { scopedFilter } from './model/scope.ts';
-import { useJournalUi } from './store.ts';
+import { ALL_ACCOUNTS, scopedFilter } from './model/scope.ts';
+import { useJournalUi, type JournalSection } from './store.ts';
 import { useDisplayZone } from '../../state/timeZone.ts';
 
 const JOURNAL = 'journal.*';
@@ -67,4 +76,25 @@ export function useTrades(
 export function useCalendar(from: string, to: string, filter: TradeFilter) {
   const has = useHasTool('journal.get_calendar');
   return useTool('journal.get_calendar', has ? { from, to, filter } : null, { keepPrevious: true });
+}
+
+const ACCOUNT_SCOPED: ReadonlySet<JournalSection> = new Set(['overview', 'trades', 'reports', 'playbooks']);
+
+export function useRithmicShown(): boolean {
+  const section = useJournalUi((s) => s.section);
+  const account = useJournalUi((s) => s.scope.account);
+  const trade = useJournalUi((s) => (s.section === 'trades' ? s.trade : null));
+  const filter = useScopedFilter(true);
+  const hasTrade = useHasTool('journal.get_trade');
+  const open = valueOf(
+    useTool('journal.get_trade', hasTrade && trade ? { id: trade, filter } : null, {
+      keepFor: 15_000,
+      keepPrevious: true,
+    }),
+  );
+  const accounts = valueOf(useCatalog())?.accounts ?? [];
+  if (trade) return open?.trade.id === trade && fromRithmic(open.trade.source);
+  if (section === 'days') return journalShowsRithmic(accounts, null);
+  if (!ACCOUNT_SCOPED.has(section)) return false;
+  return journalShowsRithmic(accounts, account === ALL_ACCOUNTS ? null : account);
 }

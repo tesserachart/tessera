@@ -11,10 +11,10 @@ use tessera_core::accounts::{
 };
 use tessera_core::capabilities::BrokerCapabilities;
 use tessera_core::health::{ConnectionPhase, HealthStatus, ProviderHealth, ProviderKind};
-use tessera_core::ids::{AccountId, BrokerId, ConnectionId, DraftId, OrderId};
+use tessera_core::ids::{AccountId, BrokerId, ConnectionId, DraftId, FillId, OrderId};
 use tessera_core::money::{Currency, Money};
-use tessera_core::orders::{Fill, Order, OrderPreview, OrderRequest, Position};
-use tessera_core::{SharedClock, Timestamp};
+use tessera_core::orders::{Fill, Order, OrderPreview, OrderRequest, Position, Side};
+use tessera_core::{InstrumentId, Price, Qty, SharedClock, Timestamp};
 use tessera_host::{ModuleContext, ModuleFactory, RuntimeModule};
 use tessera_market::mock::MOCK_PROVIDER_ID;
 use tessera_rithmic::firms;
@@ -152,6 +152,7 @@ pub struct FirmBroker {
     clock: SharedClock,
     link: Link,
     order_entry_switch: bool,
+    fills: Vec<Fill>,
 }
 
 impl FirmBroker {
@@ -163,6 +164,7 @@ impl FirmBroker {
             clock,
             link: Link::new(HealthStatus::Ok),
             order_entry_switch: false,
+            fills: Vec::new(),
         }
     }
 
@@ -180,7 +182,18 @@ impl FirmBroker {
             clock,
             link,
             order_entry_switch: true,
+            fills: Vec::new(),
         }
+    }
+
+    pub fn traded_today(mut self, source: &str) -> Self {
+        let now = self.clock.now();
+        self.fills = self
+            .all()
+            .iter()
+            .flat_map(|a| todays_fills(&a.id, now, source))
+            .collect();
+        self
     }
 
     fn system_environment(&self) -> Environment {
@@ -215,6 +228,45 @@ impl FirmBroker {
             .map(|a| self.account(a))
             .collect()
     }
+}
+
+const TRADED: &str = "NQZ6.CME";
+const ROUND_TRIPS: [(i64, Side, i64, &str, i64, &str); 2] = [
+    (275, Side::Buy, 2, "20612.25", 262, "20631.50"),
+    (95, Side::Sell, 1, "20658.75", 71, "20644.00"),
+];
+
+fn todays_fills(account: &AccountId, now: Timestamp, source: &str) -> Vec<Fill> {
+    let minutes_ago = |m: i64| now.add_nanos(-m * 60_000_000_000);
+    let fill = |n: usize, side: Side, qty: i64, price: &str, minutes: i64| Fill {
+        id: FillId::new(format!("{account}-fill-{n}")),
+        broker_fill_id: Some(format!("{n}")),
+        order_id: None,
+        account_id: account.clone(),
+        instrument: InstrumentId::new(TRADED).expect("a dated contract"),
+        side,
+        qty: Qty(Decimal::from(qty)),
+        price: Price(price.parse().expect("a price")),
+        ts: minutes_ago(minutes),
+        fee: usd(0),
+        realized_pnl: None,
+        source: source.to_owned(),
+    };
+    ROUND_TRIPS
+        .iter()
+        .enumerate()
+        .flat_map(|(i, &(opened, side, qty, entry, closed, exit))| {
+            let out = if side == Side::Buy {
+                Side::Sell
+            } else {
+                Side::Buy
+            };
+            [
+                fill(2 * i, side, qty, entry, opened),
+                fill(2 * i + 1, out, qty, exit, closed),
+            ]
+        })
+        .collect()
 }
 
 fn usd(v: i64) -> Money {
@@ -298,8 +350,13 @@ impl BrokerProvider for FirmBroker {
         Ok(vec![])
     }
 
-    async fn fills(&self, _: &AccountId, _: Timestamp) -> Result<Vec<Fill>, BrokerError> {
-        Ok(vec![])
+    async fn fills(&self, account: &AccountId, since: Timestamp) -> Result<Vec<Fill>, BrokerError> {
+        Ok(self
+            .fills
+            .iter()
+            .filter(|f| &f.account_id == account && f.ts >= since)
+            .cloned()
+            .collect())
     }
 
     async fn preview(&self, _: &OrderRequest) -> Result<OrderPreview, BrokerError> {

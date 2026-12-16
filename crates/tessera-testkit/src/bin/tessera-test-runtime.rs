@@ -30,6 +30,14 @@ fn rithmic_after_login() -> rithmic::AfterLogin {
     }
 }
 
+fn rithmic_account_day() -> rithmic::AccountDay {
+    if std::env::var("TESSERA_TEST_RITHMIC").is_ok_and(|v| v == "traded") {
+        rithmic::AccountDay::Traded
+    } else {
+        rithmic::AccountDay::Quiet
+    }
+}
+
 fn trades_replayed() -> bool {
     std::env::var("TESSERA_TEST_TRADES").is_ok_and(|v| v == "replay")
 }
@@ -163,6 +171,7 @@ fn main() -> ExitCode {
                     ..rithmic::Serves::default()
                 }),
                 rithmic_after_login(),
+                rithmic_account_day(),
             )
         },
         level_http: || {

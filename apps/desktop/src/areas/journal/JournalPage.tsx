@@ -2,8 +2,9 @@ import type { ReactNode } from 'react';
 import type { JournalAccount } from '@tessera/protocol';
 import { Button, IconButton, Loaded, Segmented, Select, Tooltip } from '@tessera/ui';
 import { useHasTool, useTools, valueOf } from '../../app/tools.ts';
+import { RithmicAttribution } from '../../shell/RithmicMarks.tsx';
 import { askAboutPeriod } from './actions.ts';
-import { useCatalog, useJournalLive, useScopedFilter, useStats } from './data.ts';
+import { useCatalog, useJournalLive, useRithmicShown, useScopedFilter, useStats } from './data.ts';
 import { RANGES, type RangeKey } from './model/scope.ts';
 import { Analytics, AnalyticsSample } from './sections/Analytics.tsx';
 import { Dashboard, DashboardSample } from './sections/Dashboard.tsx';
@@ -40,6 +41,7 @@ export function JournalPage() {
           options={SECTIONS}
         />
         <ScopeControls />
+        <JournalMarks />
       </header>
       <div className="jr-body">
         <Loaded label="Loading the journal" sample={SECTION_SAMPLES[section]}>
@@ -48,6 +50,10 @@ export function JournalPage() {
       </div>
     </section>
   );
+}
+
+function JournalMarks() {
+  return useRithmicShown() ? <RithmicAttribution className="jr-marks" /> : null;
 }
 
 const SECTION_SAMPLES: Partial<Record<JournalSection, ReactNode>> = {

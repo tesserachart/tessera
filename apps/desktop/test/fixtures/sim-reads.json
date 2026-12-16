@@ -3925,6 +3925,7 @@
               "name": "Paper",
               "origin": "broker",
               "platform": null,
+              "sources": [],
               "trades": 0
             },
             {
@@ -3932,6 +3933,7 @@
               "name": "Paper 2",
               "origin": "broker",
               "platform": null,
+              "sources": [],
               "trades": 0
             },
             {
@@ -3939,6 +3941,7 @@
               "name": "Paper 3",
               "origin": "broker",
               "platform": null,
+              "sources": [],
               "trades": 0
             }
           ],

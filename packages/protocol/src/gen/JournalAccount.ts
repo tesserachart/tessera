@@ -23,6 +23,10 @@ origin: FillOrigin,
  */
 platform: Platform | null, 
 /**
+ * The sources of its trades' fills (`paper`, `rithmic`, `csv:projectx`), each once.
+ */
+sources: Array<string>, 
+/**
  * Trades.
  */
 trades: number, };

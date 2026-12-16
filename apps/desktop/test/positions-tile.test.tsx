@@ -7,7 +7,7 @@ import {
   type TradingAccount,
 } from '@tessera/protocol';
 import { TooltipProvider } from '@tessera/ui';
-import { act, cleanup, render, screen } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import type { IDockviewPanelProps } from 'dockview-react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { queryClient } from '../src/app/queries.ts';
@@ -190,5 +190,56 @@ describe('open positions, when their numbers are old', () => {
     expect(row().getAttribute('data-trust')).toBe('behind');
     act(() => behind.set(0));
     expect(row().getAttribute('data-trust')).toBeNull();
+  });
+});
+
+const RITHMIC_ACCOUNT = {
+  id: 'rithmic-apex-sim-ab12',
+  displayName: 'APEX-12',
+  environment: 'eval',
+  connectionId: 'rithmic-apex',
+} as TradingAccount;
+
+const MARKS = ['Trading Platform by Rithmic', 'Powered by OMNE'];
+
+async function marksWith(
+  fills: Fill[],
+  positions: Position[],
+  accounts: TradingAccount[] = [{ ...PAPER, connectionId: 'paper' }, RITHMIC_ACCOUNT],
+) {
+  const { client } = answeringClient({ 'portfolio.get_fills': () => ({ fills }) });
+  const feed = topicFeed({ positions: positions.map((position) => ({ position })) });
+  const live = { ...client, subscribe: feed.subscribe };
+  setTestServices(live);
+  seedTools(['portfolio.get_fills']);
+  render(
+    <TestRuntime client={live}>
+      <ShellDataContext.Provider value={{ ...DESK, accounts }}>
+        <PositionsTile {...tileProps} />
+      </ShellDataContext.Provider>
+    </TestRuntime>,
+  );
+  const loaded = () => [...document.querySelectorAll('.pz-table')].find((t) => !t.closest('[role="status"]'));
+  await waitFor(() =>
+    expect(loaded()?.textContent).toContain(fills.length ? `Fills today · ${String(fills.length)}` : 'Open'),
+  );
+  const group = screen.queryByRole('group', { name: 'Rithmic attribution' });
+  return group ? [...group.querySelectorAll('img')].map((i) => i.alt) : [];
+}
+
+describe('the Rithmic and OMNE marks on the Positions tile', () => {
+  const fromRithmic = (f: Fill): Fill => ({ ...f, accountId: RITHMIC_ACCOUNT.id, source: 'rithmic' });
+
+  it('show while it lists a fill from Rithmic beside paper ones', async () => {
+    expect(await marksWith([todaysFills(1)[0]!, fromRithmic(todaysFills(2)[1]!)], [longAt(20_000)])).toEqual(MARKS);
+  });
+
+  it('show while it holds a position on a Rithmic account', async () => {
+    expect(await marksWith([], [{ ...longAt(20_000), accountId: RITHMIC_ACCOUNT.id }])).toEqual(MARKS);
+  });
+
+  it('never show for paper fills, imported fills or paper positions', async () => {
+    const imported = todaysFills(1).map((f) => ({ ...f, source: 'csv:rithmic' }));
+    expect(await marksWith([...todaysFills(2), ...imported], [longAt(20_000)])).toEqual([]);
   });
 });

@@ -1235,3 +1235,51 @@ async fn a_trade_opened_while_fills_come_in_has_neighbours_from_one_list() {
         }
     }
 }
+
+#[test]
+fn each_account_names_where_its_fills_came_from() {
+    let j = service();
+    let at = "2026-11-02T15:00:00Z";
+    let rithmic = |n: u32, side: Side| Fill {
+        id: FillId::new(format!("rithmic-f{n}")),
+        account_id: AccountId::new("rithmic-apex-ab12"),
+        source: "rithmic".into(),
+        ..fill(n, side, 1, "20600", at)
+    };
+    j.add_fills(
+        vec![
+            NewFill::plain(rithmic(1, Side::Buy)),
+            NewFill::plain(rithmic(2, Side::Sell)),
+            NewFill::plain(fill(3, Side::Buy, 1, "20600", at)),
+            NewFill::plain(fill(4, Side::Sell, 1, "20610", at)),
+        ],
+        FillSource::Broker,
+    )
+    .unwrap();
+    j.import(
+        &ImportInput {
+            csv: fixture("rithmic-rtrader.csv"),
+            filename: Some("orders.csv".into()),
+            account: Some(ImportAccount {
+                id: None,
+                name: Some("Eval".into()),
+            }),
+            ..ImportInput::default()
+        },
+        true,
+    )
+    .unwrap();
+    let sources = j
+        .catalog()
+        .unwrap()
+        .accounts
+        .into_iter()
+        .map(|a| (a.name, a.sources))
+        .collect::<Vec<_>>();
+    assert!(sources.contains(&("rithmic-apex-ab12".into(), vec!["rithmic".into()])));
+    assert!(sources.contains(&("paper-main".into(), vec!["paper".into()])));
+    assert!(
+        sources.contains(&("Eval".into(), vec!["csv:rithmic".into()])),
+        "a Rithmic export brought in by hand is an import, not Rithmic's own data: {sources:?}"
+    );
+}

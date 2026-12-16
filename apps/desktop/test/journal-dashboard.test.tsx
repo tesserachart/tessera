@@ -165,7 +165,16 @@ function calendar(from: string, to: string, filter: TradeFilter): CalendarOutput
 
 function catalog(): JournalCatalog {
   return {
-    accounts: [{ id: 'paper-main', name: 'Paper', origin: 'broker', platform: null, trades: journal.trades.length }],
+    accounts: [
+      {
+        id: 'paper-main',
+        name: 'Paper',
+        origin: 'broker',
+        platform: null,
+        sources: ['paper'],
+        trades: journal.trades.length,
+      },
+    ],
     symbols: ['NQ'],
     tags: [],
     setups: [],

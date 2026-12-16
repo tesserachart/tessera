@@ -1106,6 +1106,8 @@ pub struct JournalAccount {
     pub origin: FillOrigin,
     /// The platform of an imported account.
     pub platform: Option<Platform>,
+    /// The sources of its trades' fills (`paper`, `rithmic`, `csv:projectx`), each once.
+    pub sources: Vec<String>,
     /// Trades.
     pub trades: u32,
 }

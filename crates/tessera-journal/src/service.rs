@@ -1231,6 +1231,7 @@ impl JournalService {
                         .platform
                         .as_deref()
                         .and_then(|p| serde_json::from_value(serde_json::json!(p)).ok()),
+                    sources: Vec::new(),
                     trades: 0,
                 },
             );
@@ -1239,16 +1240,20 @@ impl JournalService {
         let mut uses: HashMap<&str, (u32, f64)> = HashMap::new();
         for t in rows.iter() {
             symbols.insert(t.symbol.clone());
-            accounts
+            let account = accounts
                 .entry(t.account_id.clone())
                 .or_insert_with(|| JournalAccount {
                     id: t.account_id.clone(),
                     name: t.account_name.clone(),
                     origin: t.origin,
                     platform: None,
+                    sources: Vec::new(),
                     trades: 0,
-                })
-                .trades += 1;
+                });
+            account.trades += 1;
+            if !account.sources.contains(&t.source) {
+                account.sources.push(t.source.clone());
+            }
             for g in &t.tags {
                 let u = uses.entry(g.id.as_str()).or_default();
                 u.0 += 1;

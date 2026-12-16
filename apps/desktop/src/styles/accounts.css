@@ -382,6 +382,12 @@
   text-align: right;
 }
 
+.pz-host {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
 .positions-tile {
   display: flex;
   flex-direction: column;
@@ -471,6 +477,10 @@
 .pz-table tr:hover .pz-hover,
 .pz-table tr:focus-within .pz-hover {
   visibility: visible;
+}
+.pz-marks {
+  justify-content: flex-end;
+  padding: var(--sp-1) var(--sp-3);
 }
 .pz-flat {
   margin: auto;

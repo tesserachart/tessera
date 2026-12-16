@@ -150,12 +150,20 @@ impl Default for Serves {
 }
 
 pub fn factory(clock: SharedClock) -> Option<Arc<dyn RithmicFactory>> {
-    factory_with(clock, None, AfterLogin::Stays)
+    factory_with(clock, None, AfterLogin::Stays, AccountDay::Quiet)
 }
 
 pub fn factory_serving_mock(clock: SharedClock, serves: Serves) -> Option<Arc<dyn RithmicFactory>> {
-    factory_with(clock, Some(serves), AfterLogin::Stays)
+    factory_with(clock, Some(serves), AfterLogin::Stays, AccountDay::Quiet)
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccountDay {
+    Quiet,
+    Traded,
+}
+
+pub const FILL_SOURCE: &str = "rithmic";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AfterLogin {
@@ -169,11 +177,13 @@ pub fn factory_with(
     clock: SharedClock,
     serves: Option<Serves>,
     after_login: AfterLogin,
+    day: AccountDay,
 ) -> Option<Arc<dyn RithmicFactory>> {
     Some(Arc::new(FakeRithmic {
         clock,
         serves,
         after_login,
+        day,
         mock: OnceLock::new(),
     }))
 }
@@ -191,6 +201,7 @@ struct FakeRithmic {
     clock: SharedClock,
     serves: Option<Serves>,
     after_login: AfterLogin,
+    day: AccountDay,
     mock: OnceLock<MockMarket>,
 }
 
@@ -247,6 +258,10 @@ impl RithmicFactory for FakeRithmic {
             Arc::clone(&self.clock),
             link.clone(),
         );
+        let broker = match self.day {
+            AccountDay::Quiet => broker,
+            AccountDay::Traded => broker.traded_today(FILL_SOURCE),
+        };
         let market = self.market(options.provider_id, options.display_name, link.clone());
         Ok(Arc::new(FakeConnector {
             login,

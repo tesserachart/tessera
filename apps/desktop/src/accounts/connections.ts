@@ -10,6 +10,7 @@ import type {
 } from '@tessera/protocol';
 import { endSentence } from '../areas/settings/sentence.ts';
 import { connectionWords, screenWords } from '../shell/deskWords.ts';
+import { rithmicConnection } from './rithmicData.ts';
 
 export interface ConnectionRow {
   id: string;
@@ -31,7 +32,7 @@ export type RowAction = { kind: 'reconnect' | 'login'; label: string };
 const AGENT_KINDS = new Set<ProviderHealth['kind']>(['agent', 'mcp', 'runtime']);
 
 function isRithmic(p: Pick<ProviderHealth, 'providerId'>): boolean {
-  return /rithmic/i.test(p.providerId);
+  return rithmicConnection(p.providerId);
 }
 
 export function systemOf(displayName: string): string {
@@ -126,7 +127,7 @@ export function connectionRows(
       };
       continue;
     }
-    const rithmic = health ? isRithmic(health) : /rithmic/i.test(id);
+    const rithmic = health ? isRithmic(health) : rithmicConnection(id);
     const levelsOnly = (info?.intel ?? null) !== null || health?.kind === 'intelligence';
     if (levelsOnly && !info?.market && !info?.broker) continue;
     const name = info?.displayName ?? health?.displayName ?? id;

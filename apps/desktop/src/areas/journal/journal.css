@@ -30,6 +30,10 @@
   gap: var(--sp-2);
   min-width: 0;
 }
+.jr-marks {
+  border-left: 1px solid var(--line);
+  padding-left: var(--sp-3);
+}
 .jr-body {
   flex: 1;
   min-height: 0;

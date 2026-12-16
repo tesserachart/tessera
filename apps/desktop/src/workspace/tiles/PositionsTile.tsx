@@ -18,6 +18,7 @@ import {
 import type { IDockviewPanelHeaderProps, IDockviewPanelProps } from 'dockview-react';
 import { memo, useMemo, useState, type ReactNode } from 'react';
 import { useTodaysFills } from '../../accounts/fills.ts';
+import { showsRithmicData } from '../../accounts/rithmicData.ts';
 import { useHoldings, usePositions } from '../../app/portfolio.ts';
 import { restingPrice } from '../../chart/brackets.ts';
 import { displaySymbol, useInstrumentSpec } from '../../market/instruments.ts';
@@ -25,6 +26,7 @@ import { useQuoteSource } from '../../market/quotes.ts';
 import { pricesStale, streamStale, useFeeds, type Feeds, type Stale } from '../../shell/freshness.ts';
 import { useOrderEntry } from '../../shell/orderEntry.ts';
 import { useShellData } from '../../shell/shellData.ts';
+import { RithmicAttribution } from '../../shell/RithmicMarks.tsx';
 import { positionWord } from '../../shell/ticket.ts';
 import { cancelOrders, firstFailure, flatten } from '../../shell/tradeActions.ts';
 import { useTileEmpty } from '../dock/edgeRest.ts';
@@ -63,6 +65,21 @@ function useRows(account: string) {
 function useFillsNewestFirst(account: string): Fill[] | null {
   const fills = useTodaysFills();
   return useMemo(() => (fills ? onAccount(fills, account, (f) => f.accountId).reverse() : null), [fills, account]);
+}
+
+function useRithmicShown(positions: readonly Position[], orders: readonly Order[], fills: readonly Fill[] | null) {
+  const { accounts } = useShellData();
+  return useMemo(
+    () =>
+      showsRithmicData(
+        {
+          accountIds: [...positions.map((p) => p.accountId), ...orders.map((o) => o.request.accountId)],
+          fills: fills ?? [],
+        },
+        accounts,
+      ),
+    [positions, orders, fills, accounts],
+  );
 }
 
 function useAccountNames(): AccountNames {
@@ -305,6 +322,7 @@ function PositionsBody({ api }: IDockviewPanelProps) {
   const [settings] = useTileSettings<PositionsSettings>(api, { account: ALL });
   const { positions, orders, known } = useRows(settings.account);
   const fills = useFillsNewestFirst(settings.account);
+  const rithmic = useRithmicShown(positions, orders, fills);
   const names = useAccountNames();
   const feeds = useFeeds();
   const stream = streamStale(feeds);
@@ -352,6 +370,7 @@ function PositionsBody({ api }: IDockviewPanelProps) {
           {fills && fills.length > 0 ? <FillsToday fills={fills} names={names} /> : null}
         </Table>
       </ScrollArea>
+      {rithmic ? <RithmicAttribution className="pz-marks" /> : null}
     </div>
   );
 }
@@ -409,9 +428,11 @@ function PositionsSample() {
 
 export function PositionsTile(props: IDockviewPanelProps) {
   return (
-    <Loaded label="Loading positions" sample={<PositionsSample />}>
-      <PositionsBody {...props} />
-    </Loaded>
+    <div className="pz-host">
+      <Loaded label="Loading positions" sample={<PositionsSample />}>
+        <PositionsBody {...props} />
+      </Loaded>
+    </div>
   );
 }
 

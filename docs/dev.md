@@ -323,6 +323,7 @@ The sim's knobs:
 | `TESSERA_TEST_MARKET=busy`                        | The mock live and busy (ticks every 20 ms), for profiling.                                        |
 | `TESSERA_TEST_MARKET=rithmic`                     | No connection at start; the fake Rithmic login (`Tessera Test`, password `demo`) serves it.       |
 | `TESSERA_TEST_RITHMIC=dropped`                    | The fake Rithmic login logs in, then reads as dropped and reconnecting on its 2nd try.            |
+| `TESSERA_TEST_RITHMIC=traded`                     | The fake Rithmic login's account traded NQ today: four fills from Rithmic, two round trips.       |
 | `TESSERA_TEST_HISTORY_MS=<ms>`                    | With `MARKET=rithmic`, each bar, tick or minutes reply of the fake login answers after that long. |
 | `TESSERA_TEST_PRINTS_PER_SECOND=<n>`              | With `MARKET=rithmic`, replies then send `n` rows a second, one request at a time.                |
 | `TESSERA_TEST_PROFILE_MINUTES=off`                | With `MARKET=rithmic`, the fake login serves no volume-profile minutes: history is ticks.         |

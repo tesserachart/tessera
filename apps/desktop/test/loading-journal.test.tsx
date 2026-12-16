@@ -5,7 +5,6 @@ import type {
   DayEntry,
   JournalCatalog,
   JournalStats,
-  JournalTrade,
   ListTradesOutput,
   ToolDescriptor,
   TradeDetail as TradeDetailRead,
@@ -36,6 +35,7 @@ import {
   visibleText,
   type HeldReads,
 } from './support/loading.tsx';
+import { journalTrade } from './support/journal.ts';
 import type { FakeClient } from './support/runtime.tsx';
 
 vi.mock('@tessera/chart', async (original) => {
@@ -118,64 +118,11 @@ const TRADES_BUCKET = bucket({
   days: 2,
 });
 
-function trade(id: string, date: string, net: number, hour: number): JournalTrade {
-  const opened = Date.parse(`${date}T${String(hour)}:30:00-04:00`);
-  return {
-    id,
-    accountId: 'paper-main',
-    accountName: 'Paper',
-    instrument: 'NQZ6.CME',
-    symbol: 'NQ',
-    side: 'buy',
-    status: 'closed',
-    qty: 1,
-    maxQty: 1,
-    entryPrice: 20640,
-    exitPrice: 20640 + net / 20,
-    openedAt: opened * 1e6,
-    closedAt: (opened + 120_000) * 1e6,
-    tradeDate: date,
-    holdSecs: 120,
-    grossPnl: net,
-    fees: 0,
-    netPnl: net,
-    points: net / 20,
-    ticks: net / 5,
-    priceDecimals: 2,
-    outcome: net > 0 ? 'win' : 'loss',
-    result: 'manual',
-    stopPrice: null,
-    targetPrice: null,
-    planFrom: null,
-    risk: null,
-    rMultiple: null,
-    plannedRr: null,
-    mae: null,
-    mfe: null,
-    maePrice: null,
-    mfePrice: null,
-    setupId: 'orb',
-    setupName: 'Opening range',
-    tags: [],
-    rating: null,
-    reviewed: false,
-    emotion: null,
-    exitReason: null,
-    hasNotes: false,
-    attachments: 0,
-    origin: 'broker',
-    source: 'paper',
-    reportedPnl: null,
-    executions: 2,
-    activity: null,
-  };
-}
-
 const TRADES = [
-  trade('t1', TODAY, 80, 11),
-  trade('t2', TODAY, -50, 10),
-  trade('t3', YESTERDAY, 100, 11),
-  trade('t4', YESTERDAY, 60, 10),
+  journalTrade('t1', TODAY, 80, 11),
+  journalTrade('t2', TODAY, -50, 10),
+  journalTrade('t3', YESTERDAY, 100, 11),
+  journalTrade('t4', YESTERDAY, 60, 10),
 ];
 
 const SETUP = {
