@@ -4035,16 +4035,19 @@ name = "tessera-desktop"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "flate2",
  "objc2",
  "objc2-app-kit",
  "serde",
  "serde_json",
+ "tar",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
  "tauri-plugin-notification",
  "tauri-plugin-opener",
  "tauri-plugin-updater",
+ "tempfile",
  "tokio",
 ]
 

@@ -70,7 +70,7 @@ fn prints_one_ready_line_and_exits_when_stdin_closes() {
 }
 
 #[test]
-fn an_installed_update_is_heard_on_stdin_and_the_runtime_still_exits() {
+fn an_update_is_heard_on_stdin_and_the_runtime_says_what_it_handed_over() {
     let dir = tempfile::tempdir().unwrap();
     let config = tempfile::tempdir().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_tessera-runtime"))
@@ -89,7 +89,12 @@ fn an_installed_update_is_heard_on_stdin_and_the_runtime_still_exits() {
     let mut stdin = child.stdin.take().unwrap();
     std::io::Write::write_all(
         &mut stdin,
-        format!("{}\n", tessera_runtime::handover::UPDATED_LINE).as_bytes(),
+        format!(
+            "{}\n",
+            tessera_runtime::handover::Line::update(&config.path().join("tessera-runtime"))
+                .unwrap()
+        )
+        .as_bytes(),
     )
     .unwrap();
     drop(stdin);
@@ -97,10 +102,7 @@ fn an_installed_update_is_heard_on_stdin_and_the_runtime_still_exits() {
     assert!(status.success(), "{status}");
     let mut rest = String::new();
     std::io::Read::read_to_string(&mut stdout, &mut rest).unwrap();
-    assert!(
-        rest.is_empty(),
-        "stdout carries only the ready line, got {rest:?}"
-    );
+    assert_eq!(rest, "{\"event\":\"handed\",\"keys\":[]}\n");
 }
 
 #[cfg(unix)]

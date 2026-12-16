@@ -2,6 +2,15 @@ name: Mac keychain hand-over
 
 on:
   workflow_dispatch:
+  pull_request:
+    paths:
+      - crates/tessera-runtime/src/secrets.rs
+      - crates/tessera-runtime/src/handover.rs
+      - crates/tessera-runtime/src/cli.rs
+      - crates/tessera-runtime/tests/handover.rs
+      - apps/desktop/src-tauri/src/updates.rs
+      - apps/desktop/src-tauri/src/sidecar.rs
+      - .github/workflows/keychain.yml
 
 permissions:
   contents: read

@@ -1,6 +1,7 @@
 mod login_path;
 #[cfg(target_os = "macos")]
 mod mac_windows;
+mod next_build;
 mod placement;
 mod sidecar;
 mod updates;

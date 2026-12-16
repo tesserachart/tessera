@@ -1,11 +1,11 @@
 use std::io::{BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use clap::builder::FalseyValueParser;
 use clap::{Args, Parser, Subcommand};
+use parking_lot::Mutex;
 use tessera_broker::paper::{AccountSeed, default_seeds};
 use tessera_core::{SharedClock, SystemClock};
 use tessera_intel::source::http::HttpClient;
@@ -14,7 +14,7 @@ use crate::build_source::{self, EXIT_OTHER_CHECKOUT, EXPECT_CHECKOUT_ENV};
 use crate::connectors::{NO_RITHMIC_ENV, NoRithmic, RithmicFactory};
 use crate::from_install_dir::{DATA_DIR, MoveError, Moved, move_out_of_install_dir};
 use crate::from_nightly::{NIGHTLY_KEYRING_SERVICE, copy_nightly_data, nightly_data_dir};
-use crate::handover::UPDATED_LINE;
+use crate::handover::Line;
 use crate::lock::{DataDirLock, EXIT_DATA_DIR_LOCKED, LockError};
 use crate::secrets::{KeyringStore, Secrets};
 use crate::{
@@ -81,6 +81,18 @@ enum Command {
     /// Keep the saved logins the build before hands over at an update, as this build's own.
     #[command(hide = true)]
     AdoptSecrets,
+    /// Hand the saved logins named here to another build, as a running runtime does before an update replaces it.
+    #[command(hide = true)]
+    HandOver(HandOverArgs),
+}
+
+#[derive(Args, Debug)]
+struct HandOverArgs {
+    /// The other build's tessera-runtime, which keeps each login as its own.
+    #[arg(long)]
+    to: PathBuf,
+    /// The keys of the saved logins to hand over.
+    keys: Vec<String>,
 }
 
 #[derive(Args, Debug)]
@@ -193,6 +205,7 @@ pub fn main(launch: Launch) -> ExitCode {
         Command::Serve(args) => serve(args, launch),
         Command::McpStdio(args) => mcp_stdio(args),
         Command::AdoptSecrets => adopt_secrets(),
+        Command::HandOver(args) => hand_over(&args),
         Command::Ticks(TicksArgs {
             command: TicksCommand::Export(args),
         }) => ticks_export(args),
@@ -280,6 +293,33 @@ fn adopt_secrets() -> ExitCode {
             eprintln!("tessera-runtime adopt-secrets: {}", e.kind());
             ExitCode::FAILURE
         }
+    }
+}
+
+fn hand_over(args: &HandOverArgs) -> ExitCode {
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("tessera-runtime hand-over: tokio: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let secrets = Secrets::system().without_fallback();
+    for key in &args.keys {
+        secrets.note(&tessera_core::accounts::CredentialRef {
+            store: tessera_core::accounts::CredentialStore::Keyring,
+            key: key.clone(),
+        });
+    }
+    let out = rt.block_on(crate::handover::hand_over_to(&secrets, &args.to));
+    Line::announce_handed(&out);
+    if out.left.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 
@@ -460,12 +500,13 @@ fn serve(args: ServeArgs, launch: Launch) -> ExitCode {
         );
         shutdown.announce_ready(&runtime)?;
         runtime.state().tickets.announce_launch();
-        let updated = shutdown.updated();
+        let update = shutdown.update();
         runtime
             .run(async move {
                 shutdown.wait().await;
-                if updated.load(Ordering::SeqCst) {
-                    hand_over_to_update(&secrets).await;
+                let to = update.lock().take();
+                if let Some(to) = to {
+                    hand_over_to_update(&secrets, &to).await;
                 }
             })
             .await
@@ -485,7 +526,7 @@ fn serve(args: ServeArgs, launch: Launch) -> ExitCode {
 
 struct Shutdown {
     detached: bool,
-    updated: Arc<AtomicBool>,
+    update: Arc<Mutex<Option<PathBuf>>>,
     signals: Signals,
 }
 
@@ -493,7 +534,7 @@ impl Shutdown {
     fn install(detached: bool) -> std::io::Result<Self> {
         Ok(Self {
             detached,
-            updated: Arc::default(),
+            update: Arc::default(),
             signals: Signals::install()?,
         })
     }
@@ -504,13 +545,13 @@ impl Shutdown {
         out.flush()
     }
 
-    fn updated(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.updated)
+    fn update(&self) -> Arc<Mutex<Option<PathBuf>>> {
+        Arc::clone(&self.update)
     }
 
     async fn wait(self) {
         tokio::select! {
-            () = stdin_closed(self.detached, self.updated) => {},
+            () = stdin_closed(self.detached, self.update) => {},
             () = self.signals.recv() => tracing::info!("signal received"),
         }
     }
@@ -572,7 +613,7 @@ impl Signals {
 
 /// Not `spawn_blocking`: a blocking task stuck in `read` would keep the tokio runtime from
 /// dropping, so a signal-initiated shutdown would hang while the parent keeps the pipe open.
-async fn stdin_closed(detached: bool, updated: Arc<AtomicBool>) {
+async fn stdin_closed(detached: bool, update: Arc<Mutex<Option<PathBuf>>>) {
     if detached {
         std::future::pending::<()>().await;
     }
@@ -580,7 +621,7 @@ async fn stdin_closed(detached: bool, updated: Arc<AtomicBool>) {
     let watcher = std::thread::Builder::new()
         .name("stdin-watch".into())
         .spawn(move || {
-            watch_stdin(std::io::stdin().lock(), &updated);
+            watch_stdin(std::io::stdin().lock(), &update);
             let _ = tx.send(());
         });
     match watcher {
@@ -595,24 +636,20 @@ async fn stdin_closed(detached: bool, updated: Arc<AtomicBool>) {
     }
 }
 
-async fn hand_over_to_update(secrets: &crate::secrets::Secrets) {
-    match std::env::current_exe() {
-        Ok(program) => {
-            crate::handover::after_update(secrets, &program).await;
-        }
-        Err(e) => tracing::warn!(error = %e, "the update cannot take the saved logins over"),
-    }
+async fn hand_over_to_update(secrets: &Secrets, to: &Path) {
+    let out = crate::handover::hand_over_to(secrets, to).await;
+    Line::announce_handed(&out);
 }
 
-fn watch_stdin(mut input: impl BufRead, updated: &AtomicBool) {
+fn watch_stdin(mut input: impl BufRead, update: &Mutex<Option<PathBuf>>) {
     let mut line = Vec::new();
     loop {
         line.clear();
         match std::io::Read::take(&mut input, 4096).read_until(b'\n', &mut line) {
             Ok(0) | Err(_) => return,
             Ok(_) => {
-                if line.trim_ascii() == UPDATED_LINE.as_bytes() {
-                    updated.store(true, Ordering::SeqCst);
+                if let Some(to) = Line::heard_update(&line) {
+                    *update.lock() = Some(to);
                 }
             }
         }
@@ -624,20 +661,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stdin_says_when_an_update_was_installed_and_nothing_else_counts() {
+    fn stdin_names_the_build_an_update_brings_and_nothing_else_counts() {
         let heard = |input: &str| {
-            let updated = AtomicBool::new(false);
-            watch_stdin(input.as_bytes(), &updated);
-            updated.load(Ordering::SeqCst)
+            let update = Mutex::new(None);
+            watch_stdin(input.as_bytes(), &update);
+            update.into_inner()
         };
-        assert!(heard("{\"event\":\"updated\"}\n"));
-        assert!(heard("noise\r\n  {\"event\":\"updated\"}  \n"));
-        assert!(heard("{\"event\":\"updated\"}"));
-        assert!(!heard(""));
-        assert!(!heard("{\"event\":\"ready\"}\n"));
-        assert!(!heard(&format!(
-            "{}{{\"event\":\"updated\"}}\n",
-            "x".repeat(5000)
-        )));
+        let staged = if cfg!(windows) {
+            r"C:\staged\Tessera\tessera-runtime.exe"
+        } else {
+            "/staged/Tessera.app/Contents/MacOS/tessera-runtime"
+        };
+        let next = Some(PathBuf::from(staged));
+        let line = serde_json::json!({"event": "update", "to": staged}).to_string();
+        assert_eq!(heard(&format!("{line}\n")), next);
+        assert_eq!(heard(&format!("noise\r\n  {line}  \n")), next);
+        assert_eq!(heard(&line), next);
+        assert_eq!(heard(""), None);
+        assert_eq!(heard("{\"event\":\"updated\"}\n"), None);
+        assert_eq!(heard("{\"event\":\"ready\"}\n"), None);
+        assert_eq!(heard(r#"{"event":"update","to":"tessera-runtime"}"#), None);
+        assert_eq!(heard(&format!("{}{line}\n", "x".repeat(5000))), None);
+        assert_eq!(Line::update(Path::new(staged)), Some(line));
     }
 }

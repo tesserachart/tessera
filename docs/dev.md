@@ -461,8 +461,11 @@ session never starts without the account's daily loss limit, max position and ma
 - **In the app** (`apps/desktop/src/app/updates.ts`): a check a minute after opening, every thirty minutes and on
   focus. Only Restart and update downloads and installs, after warning about working orders and open positions.
   Tessera never restarts by itself.
-- **macOS keychain.** At an update the old runtime hands each saved secret to the new build
-  (`crates/tessera-runtime/src/handover.rs`), tested by `.github/workflows/keychain.yml`.
+- **macOS keychain.** A Mac build may use only the keychain items it saved itself, and a build whose bundle was
+  replaced may no longer use its own. So Restart and update unpacks the new bundle beside the installed one, has the
+  running runtime hand each saved secret to that new build (`crates/tessera-runtime/src/handover.rs`), and only then
+  swaps the bundles; if the swap fails, the new build hands them back. `.github/workflows/keychain.yml` proves it on a
+  Mac by swapping two ad-hoc signed bundles, on each pull request that touches the hand-over.
 - **CSP.** Release builds enforce `app.security.csp` in `tauri.conf.json`; debug builds have none.
 
 ## 15. Tessera Cloud

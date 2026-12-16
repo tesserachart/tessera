@@ -12,7 +12,21 @@ use tokio::sync::watch;
 
 pub const EXIT_DATA_DIR_LOCKED: i32 = 3;
 
-pub const UPDATED_LINE: &str = r#"{"event":"updated"}"#;
+const HANDED_WAIT: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "event", rename_all = "camelCase")]
+enum HandOverLine {
+    Update { to: PathBuf },
+    Handed { keys: Vec<String> },
+}
+
+fn parse_handed_line(line: &str) -> Option<Vec<String>> {
+    match serde_json::from_str(line.trim()) {
+        Ok(HandOverLine::Handed { keys }) => Some(keys),
+        _ => None,
+    }
+}
 
 #[cfg(windows)]
 fn without_console_window(command: &mut Command) {
@@ -95,6 +109,7 @@ impl Inner {
 pub struct Sidecar {
     config: SidecarConfig,
     status: watch::Sender<SidecarStatus>,
+    handed: watch::Sender<Option<Vec<String>>>,
     inner: Mutex<Inner>,
     stopping: AtomicBool,
     generation: AtomicU64,
@@ -105,6 +120,7 @@ impl Sidecar {
         let sidecar = Arc::new(Self {
             config,
             status: watch::channel(SidecarStatus::Starting).0,
+            handed: watch::channel(None).0,
             inner: Mutex::new(Inner::default()),
             stopping: AtomicBool::new(false),
             generation: AtomicU64::new(0),
@@ -117,6 +133,7 @@ impl Sidecar {
         Arc::new(Self {
             config,
             status: watch::channel(SidecarStatus::Failed(reason)).0,
+            handed: watch::channel(None).0,
             inner: Mutex::new(Inner::default()),
             stopping: AtomicBool::new(false),
             generation: AtomicU64::new(0),
@@ -204,6 +221,8 @@ impl Sidecar {
                         }
                         if let Some(conn) = parse_ready_line(&line) {
                             me.status.send_replace(SidecarStatus::Ready(conn));
+                        } else if let Some(keys) = parse_handed_line(&line) {
+                            me.handed.send_replace(Some(keys));
                         }
                     }
                 })
@@ -298,11 +317,85 @@ impl Sidecar {
         }
     }
 
-    pub fn stop_updated(&self, grace: Duration) {
-        if let Some(lifeline) = self.lock().lifeline.as_mut() {
-            let _ = writeln!(lifeline, "{UPDATED_LINE}").and_then(|()| lifeline.flush());
-        }
+    pub fn program(&self) -> &Path {
+        &self.config.program
+    }
+
+    pub fn hand_over_and_stop(&self, next: &Path, grace: Duration) -> Vec<String> {
+        self.handed.send_replace(None);
+        let line = serde_json::to_string(&HandOverLine::Update {
+            to: next.to_owned(),
+        });
+        let told = match (line, self.lock().lifeline.as_mut()) {
+            (Ok(line), Some(lifeline)) => writeln!(lifeline, "{line}")
+                .and_then(|()| lifeline.flush())
+                .is_ok(),
+            _ => false,
+        };
         self.stop(grace);
+        if !told {
+            return Vec::new();
+        }
+        let deadline = std::time::Instant::now() + HANDED_WAIT;
+        loop {
+            if let Some(keys) = self.handed.borrow().clone() {
+                return keys;
+            }
+            if std::time::Instant::now() >= deadline {
+                return Vec::new();
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn hand_back_command(&self, from: &Path, keys: &[String]) -> Command {
+        let mut command = Command::new(from);
+        command
+            .args(["hand-over", "--to"])
+            .arg(&self.config.program)
+            .args(keys)
+            .envs(self.config.env.iter().map(|(k, v)| (k, v)))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit());
+        without_console_window(&mut command);
+        command
+    }
+
+    pub fn hand_back(&self, from: &Path, keys: &[String], grace: Duration) {
+        let mut child = match self.hand_back_command(from, keys).spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                eprintln!("[tessera-desktop] the saved logins cannot be handed back: {err}");
+                return;
+            }
+        };
+        let deadline = std::time::Instant::now() + grace;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => return,
+                Ok(Some(status)) => {
+                    eprintln!(
+                        "[tessera-desktop] some saved logins were not handed back ({status})"
+                    );
+                    return;
+                }
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(25));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    eprintln!("[tessera-desktop] handing the saved logins back took too long");
+                    return;
+                }
+            }
+        }
+    }
+
+    pub fn resume(self: &Arc<Self>) {
+        self.stopping.store(false, Ordering::SeqCst);
+        self.spawn();
     }
 
     pub fn stop(&self, grace: Duration) {
@@ -475,19 +568,70 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn after_an_update_the_runtime_hears_it_before_stdin_closes() {
-        let heard =
-            std::env::temp_dir().join(format!("tessera-sidecar-heard-{}", std::process::id()));
+    async fn at_an_update_the_runtime_hears_the_next_build_and_says_what_it_handed_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let heard = dir.path().join("heard");
         let sidecar = Sidecar::start(sh(&format!(
-            r#"echo '{{"event":"ready","port":4242,"token":"t0k","version":"x"}}'; cat > '{}'"#,
+            r#"echo '{{"event":"ready","port":4242,"token":"t0k","version":"x"}}'; cat > '{}'; echo '{{"event":"handed","keys":["account.session"]}}'"#,
             heard.display()
         )));
         sidecar.connection(Duration::from_secs(5)).await.unwrap();
-        sidecar.stop_updated(Duration::from_secs(5));
+        let next = Path::new("/next/Tessera.app/Contents/MacOS/tessera-runtime");
+        let handed = sidecar.hand_over_and_stop(next, Duration::from_secs(5));
+        assert_eq!(handed, ["account.session"]);
         assert_eq!(sidecar.status(), SidecarStatus::Stopped);
-        let said = std::fs::read_to_string(&heard).unwrap();
-        let _ = std::fs::remove_file(&heard);
-        assert_eq!(said, format!("{UPDATED_LINE}\n"));
+        assert_eq!(
+            std::fs::read_to_string(&heard).unwrap(),
+            "{\"event\":\"update\",\"to\":\"/next/Tessera.app/Contents/MacOS/tessera-runtime\"}\n"
+        );
+
+        sidecar.resume();
+        sidecar.connection(Duration::from_secs(5)).await.unwrap();
+        sidecar.stop(Duration::from_secs(5));
+        assert_eq!(sidecar.status(), SidecarStatus::Stopped);
+    }
+
+    #[test]
+    fn a_runtime_that_hands_nothing_over_is_still_stopped() {
+        let sidecar = Sidecar::start(sh(
+            r#"echo '{"event":"ready","port":4242,"token":"t0k","version":"x"}'; cat > /dev/null"#,
+        ));
+        let handed =
+            sidecar.hand_over_and_stop(Path::new("/next/tessera-runtime"), Duration::from_secs(5));
+        assert!(handed.is_empty());
+        assert_eq!(sidecar.status(), SidecarStatus::Stopped);
+    }
+
+    #[test]
+    fn the_next_build_hands_the_logins_back_to_this_one_with_its_settings() {
+        let mut config = sh("true");
+        config.env = vec![("TESSERA_KEYRING_SERVICE".into(), "tessera-test".into())];
+        let sidecar = Sidecar::failed(config, "not started".into());
+        let keys = ["account.session".to_owned(), "rithmic.apex".to_owned()];
+        let command = sidecar.hand_back_command(Path::new("/next/tessera-runtime"), &keys);
+        assert_eq!(command.get_program(), "/next/tessera-runtime");
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            [
+                "hand-over",
+                "--to",
+                "/bin/sh",
+                "account.session",
+                "rithmic.apex"
+            ]
+        );
+        assert!(
+            command
+                .get_envs()
+                .any(|(k, v)| k == "TESSERA_KEYRING_SERVICE"
+                    && v == Some(OsStr::new("tessera-test")))
+        );
+        sidecar.hand_back(Path::new("/bin/sh"), &keys, Duration::from_secs(5));
+        sidecar.hand_back(
+            Path::new("/nonexistent/tessera-runtime"),
+            &keys,
+            Duration::from_secs(5),
+        );
     }
 
     #[tokio::test]

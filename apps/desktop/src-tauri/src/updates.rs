@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -6,10 +7,13 @@ use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
 use crate::Sidecar;
+use crate::next_build::{Staged, stage};
 
 pub const CHECK_MENU_ID: &str = "tessera.check-updates";
 
 pub const EVENT: &str = "tessera://update";
+
+const STOP_GRACE: Duration = Duration::from_secs(30);
 
 pub trait Versioned {
     fn version(&self) -> &str;
@@ -166,11 +170,75 @@ async fn download<R: Runtime>(app: &AppHandle<R>, pending: &Pending) -> Result<(
     pending.hold_downloaded(&version, bytes)
 }
 
-fn install<R: Runtime>(app: &AppHandle<R>, pending: &Pending) -> Result<(), String> {
-    pending.install_downloaded(|update, bytes| update.install(bytes).map_err(|e| e.to_string()))?;
-    if let Some(sidecar) = app.try_state::<Arc<Sidecar>>() {
-        sidecar.stop_updated(Duration::from_secs(30));
+trait RunningRuntime {
+    fn hand_over_and_stop(&self, next: &Path) -> Vec<String>;
+    fn hand_back(&self, from: &Path, keys: &[String]);
+    fn stop(&self);
+    fn resume(&self);
+}
+
+impl RunningRuntime for Arc<Sidecar> {
+    fn hand_over_and_stop(&self, next: &Path) -> Vec<String> {
+        Sidecar::hand_over_and_stop(self, next, STOP_GRACE)
     }
+
+    fn hand_back(&self, from: &Path, keys: &[String]) {
+        Sidecar::hand_back(self, from, keys, STOP_GRACE);
+    }
+
+    fn stop(&self) {
+        Sidecar::stop(self, STOP_GRACE);
+    }
+
+    fn resume(&self) {
+        Sidecar::resume(self);
+    }
+}
+
+fn install_keeping_logins(
+    runtime: &dyn RunningRuntime,
+    next: Option<&Path>,
+    install: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let Some(next) = next else {
+        install()?;
+        runtime.stop();
+        return Ok(());
+    };
+    let handed = runtime.hand_over_and_stop(next);
+    if let Err(e) = install() {
+        if !handed.is_empty() {
+            runtime.hand_back(next, &handed);
+        }
+        runtime.resume();
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn next_build(bytes: &[u8], runtime: &Path) -> Option<Staged> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    stage(bytes, runtime)
+        .inspect_err(|e| {
+            eprintln!("[tessera-desktop] the update is not unpacked beside this build: {e}")
+        })
+        .ok()
+}
+
+fn install<R: Runtime>(app: &AppHandle<R>, pending: &Pending) -> Result<(), String> {
+    let sidecar = app
+        .try_state::<Arc<Sidecar>>()
+        .map(|s| Arc::clone(s.inner()));
+    pending.install_downloaded(|update, bytes| {
+        let apply = || update.install(bytes).map_err(|e| e.to_string());
+        let Some(sidecar) = &sidecar else {
+            return apply();
+        };
+        let next = next_build(bytes, sidecar.program());
+        install_keeping_logins(sidecar, next.as_ref().map(Staged::runtime), apply)
+    })?;
     app.restart()
 }
 
@@ -248,6 +316,113 @@ mod tests {
         fn version(&self) -> &str {
             self.0
         }
+    }
+
+    #[derive(Default)]
+    struct Heard(Mutex<Vec<String>>);
+
+    impl Heard {
+        fn say(&self, what: String) {
+            self.0.lock().unwrap().push(what);
+        }
+
+        fn said(&self) -> Vec<String> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    struct Runtime<'a> {
+        heard: &'a Heard,
+        handed: Vec<String>,
+    }
+
+    impl RunningRuntime for Runtime<'_> {
+        fn hand_over_and_stop(&self, next: &Path) -> Vec<String> {
+            self.heard
+                .say(format!("hand over to {} and stop", next.display()));
+            self.handed.clone()
+        }
+        fn hand_back(&self, from: &Path, keys: &[String]) {
+            self.heard
+                .say(format!("{} hands back {keys:?}", from.display()));
+        }
+        fn stop(&self) {
+            self.heard.say("stop".into());
+        }
+        fn resume(&self) {
+            self.heard.say("resume".into());
+        }
+    }
+
+    fn update(heard: &Heard, handed: &[&str], next: Option<&str>, ok: bool) -> Vec<String> {
+        let runtime = Runtime {
+            heard,
+            handed: handed.iter().map(|k| (*k).to_owned()).collect(),
+        };
+        let result = install_keeping_logins(&runtime, next.map(Path::new), || {
+            heard.say("swap the bundle".into());
+            if ok {
+                Ok(())
+            } else {
+                Err("the disk is full".into())
+            }
+        });
+        assert_eq!(result.is_ok(), ok);
+        heard.said()
+    }
+
+    #[test]
+    fn the_logins_are_handed_to_the_next_build_before_its_bundle_replaces_this_one() {
+        assert_eq!(
+            update(
+                &Heard::default(),
+                &["account.session"],
+                Some("/next/tessera-runtime"),
+                true
+            ),
+            [
+                "hand over to /next/tessera-runtime and stop",
+                "swap the bundle"
+            ]
+        );
+    }
+
+    #[test]
+    fn when_the_bundle_cannot_be_swapped_the_next_build_hands_the_logins_back() {
+        assert_eq!(
+            update(
+                &Heard::default(),
+                &["account.session", "rithmic.apex"],
+                Some("/next/tessera-runtime"),
+                false
+            ),
+            [
+                "hand over to /next/tessera-runtime and stop",
+                "swap the bundle",
+                r#"/next/tessera-runtime hands back ["account.session", "rithmic.apex"]"#,
+                "resume",
+            ]
+        );
+        assert_eq!(
+            update(&Heard::default(), &[], Some("/next/tessera-runtime"), false),
+            [
+                "hand over to /next/tessera-runtime and stop",
+                "swap the bundle",
+                "resume"
+            ]
+        );
+    }
+
+    #[test]
+    fn without_a_next_build_to_hand_to_the_runtime_stops_after_the_install() {
+        assert_eq!(
+            update(&Heard::default(), &[], None, true),
+            ["swap the bundle", "stop"]
+        );
+        assert_eq!(
+            update(&Heard::default(), &[], None, false),
+            ["swap the bundle"]
+        );
     }
 
     #[test]

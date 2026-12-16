@@ -178,3 +178,191 @@ async fn on_the_macos_keychain_the_new_build_reads_what_was_handed_over_without_
         .output();
     assert_eq!(after, Ok(()), "the new build could not use its own item");
 }
+
+#[cfg(target_os = "macos")]
+mod mac_update {
+    use std::path::{Path, PathBuf};
+    use std::process::Stdio;
+
+    use tessera_runtime::handover::Child;
+    use tessera_runtime::secrets::{Adopter, KEYRING_SERVICE_ENV, NotKept, SECRET_STORE_ENV};
+    use tokio::process::Command;
+
+    use super::{LOGIN, RUNTIME};
+
+    const RITHMIC: &str = "rithmic.rithmic-test";
+    const SESSION: &str = "account.session";
+
+    struct Machine {
+        root: tempfile::TempDir,
+        service: String,
+    }
+
+    impl Machine {
+        fn new(test: &str) -> Self {
+            Self {
+                root: tempfile::tempdir().unwrap(),
+                service: format!("tessera-{test}-{}", std::process::id()),
+            }
+        }
+
+        fn installed(&self) -> PathBuf {
+            self.root.path().join("Applications/Tessera.app")
+        }
+
+        fn staged(&self) -> PathBuf {
+            self.root.path().join("tauri_updated_app/Tessera.app")
+        }
+
+        fn runtime(bundle: &Path) -> PathBuf {
+            bundle.join("Contents/MacOS/tessera-runtime")
+        }
+
+        fn build(&self, bundle: &Path, release: &str) {
+            let macos = bundle.join("Contents/MacOS");
+            std::fs::create_dir_all(&macos).unwrap();
+            std::fs::copy(RUNTIME, macos.join("Tessera")).unwrap();
+            std::fs::copy(RUNTIME, macos.join("tessera-runtime")).unwrap();
+            std::fs::write(
+                bundle.join("Contents/Info.plist"),
+                format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>Tessera</string>
+<key>CFBundleIdentifier</key><string>dev.tessera.handover-test</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>{release}</string>
+</dict></plist>
+"#
+                ),
+            )
+            .unwrap();
+            codesign(&[
+                "--identifier",
+                &format!("tessera-runtime-{release}"),
+                Self::runtime(bundle).to_str().unwrap(),
+            ]);
+            codesign(&[bundle.to_str().unwrap()]);
+        }
+
+        fn swap_in_the_staged_bundle(&self) {
+            let previous = self.root.path().join("tauri_current_app");
+            std::fs::rename(self.installed(), &previous).unwrap();
+            std::fs::rename(self.staged(), self.installed()).unwrap();
+            std::fs::remove_dir_all(&previous).unwrap();
+        }
+
+        fn command(&self, program: &Path) -> Command {
+            let mut c = Command::new(program);
+            c.env(KEYRING_SERVICE_ENV, &self.service)
+                .env_remove(SECRET_STORE_ENV);
+            c
+        }
+
+        fn build_of(&self, bundle: &Path) -> Child {
+            Child::spawn(self.command(&Self::runtime(bundle))).unwrap()
+        }
+
+        async fn keeps(&self, bundle: &Path, key: &str) -> Result<(), NotKept> {
+            let mut build = self.build_of(bundle);
+            let kept = build.adopt(key, LOGIN).await;
+            build.finish().await;
+            kept
+        }
+
+        async fn hand_over(&self, from: &Path, to: &Path) -> serde_json::Value {
+            let out = self
+                .command(&Self::runtime(from))
+                .args(["hand-over", "--to"])
+                .arg(Self::runtime(to))
+                .args([RITHMIC, SESSION])
+                .stdin(Stdio::null())
+                .stderr(Stdio::inherit())
+                .output()
+                .await
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            serde_json::from_slice(&out.stdout).unwrap()
+        }
+    }
+
+    impl Drop for Machine {
+        fn drop(&mut self) {
+            for key in [RITHMIC, SESSION] {
+                let _ = std::process::Command::new("/usr/bin/security")
+                    .args(["delete-generic-password", "-s", &self.service, "-a", key])
+                    .output();
+            }
+        }
+    }
+
+    fn codesign(args: &[&str]) {
+        let out = std::process::Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "codesign {args:?}: {out:?}");
+    }
+
+    #[tokio::test]
+    #[ignore = "uses the login keychain of the Mac it runs on"]
+    async fn a_running_build_whose_bundle_is_swapped_out_can_no_longer_use_its_own_logins() {
+        let mac = Machine::new("swapped-out");
+        mac.build(&mac.installed(), "1.0.0");
+        mac.build(&mac.staged(), "1.0.1");
+
+        let mut running = mac.build_of(&mac.installed());
+        assert_eq!(running.adopt(RITHMIC, LOGIN).await, Ok(()));
+        assert_eq!(running.adopt(RITHMIC, LOGIN).await, Ok(()));
+
+        mac.swap_in_the_staged_bundle();
+
+        let after = running.adopt(RITHMIC, LOGIN).await;
+        running.finish().await;
+        assert!(
+            after.is_err(),
+            "a build whose bundle was replaced still used its own login: hand-over could \
+             wait until after the swap"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "uses the login keychain of the Mac it runs on"]
+    async fn an_update_that_swaps_the_bundle_keeps_both_logins_without_asking() {
+        let mac = Machine::new("swap-update");
+        let (installed, staged) = (mac.installed(), mac.staged());
+        mac.build(&installed, "1.0.0");
+        mac.build(&staged, "1.0.1");
+        for key in [RITHMIC, SESSION] {
+            assert_eq!(mac.keeps(&installed, key).await, Ok(()), "{key}");
+        }
+        assert!(
+            mac.keeps(&staged, SESSION).await.is_err(),
+            "the next build used this one's login without the user"
+        );
+
+        let handed = serde_json::json!({"event": "handed", "keys": [SESSION, RITHMIC]});
+        assert_eq!(mac.hand_over(&installed, &staged).await, handed);
+        assert_eq!(mac.hand_over(&staged, &installed).await, handed);
+        for key in [RITHMIC, SESSION] {
+            assert_eq!(
+                mac.keeps(&installed, key).await,
+                Ok(()),
+                "handed back: {key}"
+            );
+        }
+        assert_eq!(mac.hand_over(&installed, &staged).await, handed);
+
+        mac.swap_in_the_staged_bundle();
+
+        for key in [RITHMIC, SESSION] {
+            assert_eq!(
+                mac.keeps(&installed, key).await,
+                Ok(()),
+                "after the update: {key}"
+            );
+        }
+    }
+}

@@ -1,4 +1,5 @@
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -8,7 +9,36 @@ use tokio::process::{ChildStdin, ChildStdout, Command};
 
 use crate::secrets::{Adopter, HandOver, NotKept, Secrets};
 
-pub const UPDATED_LINE: &str = r#"{"event":"updated"}"#;
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "event", rename_all = "camelCase")]
+pub enum Line {
+    Update { to: PathBuf },
+    Handed { keys: Vec<String> },
+}
+
+impl Line {
+    pub fn update(to: &Path) -> Option<String> {
+        to.to_str()?;
+        serde_json::to_string(&Self::Update { to: to.to_owned() }).ok()
+    }
+
+    pub fn heard_update(line: &[u8]) -> Option<PathBuf> {
+        match serde_json::from_slice(line.trim_ascii()) {
+            Ok(Self::Update { to }) if to.is_absolute() => Some(to),
+            _ => None,
+        }
+    }
+
+    pub fn announce_handed(out: &HandOver) {
+        let line = Self::Handed {
+            keys: out.handed.clone(),
+        };
+        if let Ok(line) = serde_json::to_string(&line) {
+            let mut stdout = std::io::stdout().lock();
+            let _ = writeln!(stdout, "{line}").and_then(|()| stdout.flush());
+        }
+    }
+}
 
 pub const ADOPT_COMMAND: &str = "adopt-secrets";
 
@@ -156,7 +186,7 @@ impl Adopter for Child {
     }
 }
 
-pub async fn after_update(secrets: &Secrets, program: &Path) -> HandOver {
+pub async fn hand_over_to(secrets: &Secrets, program: &Path) -> HandOver {
     if !secrets.bound_to_binary() {
         return HandOver::default();
     }
