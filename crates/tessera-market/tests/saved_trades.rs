@@ -29,7 +29,7 @@ use tessera_market::io::{
 };
 use tessera_market::line::{self, Priority};
 use tessera_market::orderflow::tools::GetBigTrades;
-use tessera_market::saved::{Contract, Rewritten, SavedTrades};
+use tessera_market::saved::{Contract, HeldWrites, Rewritten, SavedTrades};
 use tessera_market::{
     BarSeries, BarsRequest, LiveBar, MarketDataProvider, MarketError, MarketRouter, MarketStream,
     MockConfig, MockMarket, TradesRequest,
@@ -1018,6 +1018,12 @@ struct Dropped {
     _saved: Arc<SavedTrades>,
     _dir: tempfile::TempDir,
     _feeds: Vec<tessera_market::hub::MarketPumpGuard>,
+    _writes: Option<HeldWrites>,
+}
+
+enum Writes {
+    Land,
+    Held,
 }
 
 async fn flow_read(hub: &MarketHub, from: i64, to: i64) -> (Vec<Span>, bool) {
@@ -1031,7 +1037,10 @@ async fn flow_read(hub: &MarketHub, from: i64, to: i64) -> (Vec<Span>, bool) {
     settle_async("the order-flow read", read, |(_, filling)| !filling).await
 }
 
-async fn dropped_at_the_cash_open(before_back: impl FnOnce(&Replays, &SavedTrades)) -> Dropped {
+async fn dropped_at_the_cash_open(
+    writes: Writes,
+    before_back: impl FnOnce(&Replays, &SavedTrades),
+) -> Dropped {
     let dir = tempfile::tempdir().unwrap();
     let saved = saved_in(&dir);
     let cash_open = at(10, 2, CASH_OPEN.0, CASH_OPEN.1);
@@ -1039,6 +1048,10 @@ async fn dropped_at_the_cash_open(before_back: impl FnOnce(&Replays, &SavedTrade
     fake.serve_minutes();
     let hub = hub(&fake, &saved);
     let footprints = Footprints::of(&hub);
+    let held = match writes {
+        Writes::Land => None,
+        Writes::Held => Some(saved.hold_writes()),
+    };
     let feeds = vec![
         hub.acquire(PumpKey::Trades(nq())).unwrap(),
         hub.acquire(PumpKey::Footprint(nq(), Timeframe::M1, 1))
@@ -1074,6 +1087,7 @@ async fn dropped_at_the_cash_open(before_back: impl FnOnce(&Replays, &SavedTrade
         _saved: saved,
         _dir: dir,
         _feeds: feeds,
+        _writes: held,
     }
 }
 
@@ -1088,7 +1102,7 @@ async fn a_reconnect_fills_the_footprints_of_its_gap_and_asks_only_what_was_miss
         minutes_before,
         _feeds: _recording,
         ..
-    } = dropped_at_the_cash_open(|_, _| {}).await;
+    } = dropped_at_the_cash_open(Writes::Land, |_, _| {}).await;
     settled(&hub, &fake).await;
     let cash_open = at(10, 2, CASH_OPEN.0, CASH_OPEN.1);
     let back = at(10, 2, BACK_AT.0, BACK_AT.1);
@@ -1150,7 +1164,7 @@ async fn a_read_while_a_reconnect_hole_replays_asks_no_minutes_for_it() {
         minutes_before,
         _feeds: _recording,
         ..
-    } = dropped_at_the_cash_open(|fake, _| {
+    } = dropped_at_the_cash_open(Writes::Land, |fake, _| {
         fake.held_before.send_replace(Some(back));
     })
     .await;
@@ -1187,7 +1201,10 @@ async fn a_gap_the_replay_refuses_after_a_reconnect_reads_as_a_gap_and_is_not_as
         asked_before,
         _feeds: _recording,
         ..
-    } = dropped_at_the_cash_open(|fake, _| *fake.refuse_before.lock() = Some(back)).await;
+    } = dropped_at_the_cash_open(Writes::Land, |fake, _| {
+        *fake.refuse_before.lock() = Some(back)
+    })
+    .await;
     let (cash_open, now) = (at(10, 2, CASH_OPEN.0, CASH_OPEN.1), at(10, 2, NOW.0, NOW.1));
     let refused = (vec![Span::new(held_through + 1, back)], false);
     assert_eq!(
@@ -1211,6 +1228,50 @@ async fn a_gap_the_replay_refuses_after_a_reconnect_reads_as_a_gap_and_is_not_as
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_refused_reconnect_hole_is_the_only_gap_while_the_recording_is_still_being_written() {
+    let back = at(10, 2, BACK_AT.0, BACK_AT.1);
+    let Dropped {
+        hub,
+        fake,
+        held_through,
+        asked_before,
+        minutes_before,
+        _saved: saved,
+        _feeds: _recording,
+        _writes: _disk_busy,
+        ..
+    } = dropped_at_the_cash_open(Writes::Held, |fake, _| {
+        *fake.refuse_before.lock() = Some(back);
+    })
+    .await;
+    let (cash_open, now) = (at(10, 2, CASH_OPEN.0, CASH_OPEN.1), at(10, 2, NOW.0, NOW.1));
+    assert_eq!(
+        saved
+            .store()
+            .covered(contract().key(), cash_open, held_through + 1)
+            .unwrap(),
+        Vec::new(),
+        "nothing recorded before the drop has reached the disk"
+    );
+    let hole = Span::new(held_through + 1, back);
+    assert_eq!(
+        flow_read(&hub, cash_open, now).await,
+        (vec![hole], false),
+        "the prints held in memory are no gap, only the refused hole is"
+    );
+    assert!(
+        fake.asked()[asked_before..].iter().all(|s| *s == hole),
+        "nothing the hub holds is asked again"
+    );
+    assert!(
+        fake.asked_minutes.lock()[minutes_before..]
+            .iter()
+            .all(|m| m.start >= hole.start),
+        "nor are its minutes"
+    );
+}
+
 fn save_minutes_of(saved: &SavedTrades, span: Span) {
     let minutes = tessera_core::profile_minute::ProfileMinute::of_trades(&truth(span));
     saved
@@ -1230,7 +1291,7 @@ async fn minutes_saved_over_a_reconnect_hole_give_way_to_the_prints_replayed_for
         fake,
         _feeds: _recording,
         ..
-    } = dropped_at_the_cash_open(|_, saved| save_minutes_of(saved, hole)).await;
+    } = dropped_at_the_cash_open(Writes::Land, |_, saved| save_minutes_of(saved, hole)).await;
     settled(&hub, &fake).await;
     let now = Timestamp(at(10, 2, NOW.0, NOW.1));
 

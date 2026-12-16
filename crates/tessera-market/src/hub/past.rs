@@ -360,6 +360,19 @@ impl Past {
         Some(Span::new(from, to)).filter(|s| !s.is_empty())
     }
 
+    pub(crate) fn whole(&self, cut: &Cut) -> Vec<Span> {
+        let before = cut.recording.and(cut.first).unwrap_or(i64::MAX);
+        let mut out: Vec<Span> = self
+            .kept
+            .iter()
+            .chain(self.fill.iter().map(|(_, r)| r))
+            .map(|r| Span::new(r.from, r.to.min(before)))
+            .filter(|s| !s.is_empty())
+            .collect();
+        out.sort_by_key(|s| s.start);
+        out
+    }
+
     pub(crate) fn slices(&self, cut: &Cut) -> Vec<Slice> {
         let mut out: Vec<Slice> = self
             .kept

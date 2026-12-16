@@ -1,6 +1,6 @@
 use tessera_core::Timestamp;
 use tessera_core::session::SessionCalendar;
-use tessera_store::ticks::Span;
+use tessera_store::ticks::{Span, holes};
 
 use crate::io::PrintGap;
 
@@ -57,6 +57,11 @@ impl Gaps {
     }
 
     #[must_use]
+    pub(crate) fn without(self, held: &[Span]) -> Self {
+        Self(unheld(self.0, held))
+    }
+
+    #[must_use]
     pub fn merged(self, other: Self) -> Self {
         if other.is_empty() {
             return self;
@@ -73,6 +78,13 @@ impl Gaps {
             })
             .collect()
     }
+}
+
+pub(crate) fn unheld(missing: Vec<Span>, held: &[Span]) -> Vec<Span> {
+    if held.is_empty() {
+        return missing;
+    }
+    missing.into_iter().flat_map(|m| holes(held, m)).collect()
 }
 
 pub(crate) fn session_parts(calendar: SessionCalendar, hole: Span) -> Vec<Span> {

@@ -144,6 +144,11 @@ impl Flow {
         t.is_recording().then(|| self.past.lock().known(&t.cut()))
     }
 
+    fn whole(&self) -> Vec<Span> {
+        let t = self.tape.lock();
+        self.past.lock().whole(&t.cut())
+    }
+
     fn owed_hole(&self) -> Option<Span> {
         let t = self.tape.lock();
         let cut = t.cut();
@@ -346,6 +351,7 @@ pub struct Read {
 
 struct Held {
     trades: Vec<Trade>,
+    whole: Vec<Span>,
     seq: u64,
     unknown_before: Option<Timestamp>,
     loading: bool,
@@ -816,7 +822,7 @@ async fn with_saved(
     {
         trades.drain(..trades.len() - l);
     }
-    let gaps = stored.gaps;
+    let gaps = stored.gaps.without(&held.whole);
     let mut pulling = false;
     if let (Some(flow), Some(reach)) = (flow, reach) {
         let shown = {
@@ -906,6 +912,7 @@ async fn history(
     if flow.is_none() && reading.saved.is_some() && !router.route(id)?.keeps_trade_history() {
         let nothing = Held {
             trades: Vec::new(),
+            whole: Vec::new(),
             seq: 0,
             unknown_before: Some(to.unwrap_or(Timestamp(i64::MAX))),
             loading: false,
@@ -963,6 +970,7 @@ async fn history(
     }
     let held = Held {
         trades: out,
+        whole: Vec::new(),
         seq,
         unknown_before,
         loading: false,
@@ -977,17 +985,18 @@ fn recorded(
     to: Option<Timestamp>,
     limit: Option<usize>,
 ) -> Held {
-    let (seq, recent, slices, known, recorded, source) = {
+    let (seq, recent, slices, whole, known, recorded, source) = {
         let t = flow.tape.lock();
-        let (slices, known) = {
+        let (slices, whole, known) = {
             let p = flow.past.lock();
             let cut = t.cut();
-            (p.slices(&cut), p.known(&cut))
+            (p.slices(&cut), p.whole(&cut), p.known(&cut))
         };
         (
             t.count(),
             t.read_segment(from, to, limit),
             slices,
+            whole,
             known,
             t.aggressor_source(),
             t.source().cloned(),
@@ -1006,6 +1015,7 @@ fn recorded(
     };
     Held {
         trades,
+        whole,
         seq,
         unknown_before,
         loading: known.loading,

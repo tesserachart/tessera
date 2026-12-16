@@ -12,7 +12,7 @@ use tessera_core::time::{NANOS_PER_HOUR, NANOS_PER_SEC};
 use tessera_core::{InstrumentId, Timestamp};
 use tessera_store::ticks::{Span, TickRow, holes};
 
-use super::gaps::{Gaps, session_parts};
+use super::gaps::{Gaps, session_parts, unheld};
 use super::past::Known;
 use super::{FILL_SPAN, Flow, PULL_SPAN, REFUSED_AGAIN, REFUSED_AGAIN_MAX};
 use crate::line;
@@ -530,6 +530,7 @@ async fn pull_unheld(
     let Some(f) = flow.upgrade() else {
         return false;
     };
+    let missing = unheld(missing, &f.whole());
     let wanted = {
         let shown = f.shown.lock().is_shown();
         let mut r = f.reach.lock();
@@ -609,6 +610,7 @@ async fn pull(
             }
         };
         let Some(f) = flow.upgrade() else { return };
+        let missing = unheld(missing, &f.whole());
         let shown = f.shown.lock().is_shown();
         let chunk = {
             let mut r = f.reach.lock();
