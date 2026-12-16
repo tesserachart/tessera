@@ -33,7 +33,7 @@ pub struct Feed {
     pub prints_per_sec: Option<f64>,
     pub silent_stop: usize,
     pub expired: &'static [&'static str],
-    pub refuses_from: Option<i64>,
+    pub refuses_after_replays: Option<usize>,
 }
 
 impl Feed {
@@ -162,7 +162,12 @@ fn end_marker(req: &RequestTickBarReplay) -> Message {
     frame(&end)
 }
 
-async fn stream_reply<S>(feed: &Feed, req: &RequestTickBarReplay, out: &mut S) -> Option<usize>
+async fn stream_reply<S>(
+    feed: &Feed,
+    req: &RequestTickBarReplay,
+    replays_before: usize,
+    out: &mut S,
+) -> Option<usize>
 where
     S: futures::Sink<Message> + Unpin,
 {
@@ -175,7 +180,9 @@ where
         .symbol
         .as_deref()
         .is_some_and(|s| feed.expired.contains(&s))
-        || feed.refuses_from.is_some_and(|r| from >= r);
+        || feed
+            .refuses_after_replays
+            .is_some_and(|served| replays_before >= served);
     if refused {
         out.send(expired_refusal(req)).await.ok()?;
         return Some(0);
@@ -374,6 +381,7 @@ impl Gateway {
                     let replier = {
                         let (seen, in_flight) = (Arc::clone(&seen), Arc::clone(&in_flight));
                         tokio::spawn(async move {
+                            let mut replays = 0;
                             while let Some(bytes) = todo.recv().await {
                                 if let Some(req) = profile_of(&bytes) {
                                     let Some(rows) =
@@ -387,10 +395,12 @@ impl Gateway {
                                     continue;
                                 }
                                 if let Some(req) = replay_of(&bytes) {
-                                    let Some(rows) = stream_reply(&feed, &req, &mut out).await
+                                    let Some(rows) =
+                                        stream_reply(&feed, &req, replays, &mut out).await
                                     else {
                                         return;
                                     };
+                                    replays += 1;
                                     in_flight.fetch_sub(1, Ordering::SeqCst);
                                     seen.lock().answered.push((Instant::now(), rows));
                                     continue;

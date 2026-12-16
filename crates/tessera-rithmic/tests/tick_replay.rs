@@ -27,7 +27,7 @@ fn steady(prints_per_sec: u32) -> Feed {
         prints_per_sec: None,
         silent_stop: tick_gateway::SILENT_STOP,
         expired: &[],
-        refuses_from: None,
+        refuses_after_replays: None,
     }
 }
 
@@ -367,12 +367,21 @@ async fn an_expired_contract_refused_by_its_replay_reads_from_the_roots_continuo
     market.shutdown().await;
 }
 
+const REPLY_PACE_SAMPLED: f64 = 40_000.0;
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replay_refused_partway_hands_over_each_whole_page_before_the_refusal() {
-    let feed = Feed {
-        refuses_from: Some(START + SPAN / 2),
-        ..steady(800)
-    };
+    for prints_per_sec in [None, Some(REPLY_PACE_SAMPLED)] {
+        refused_on_its_second_page(Feed {
+            refuses_after_replays: Some(1),
+            prints_per_sec,
+            ..steady(800)
+        })
+        .await;
+    }
+}
+
+async fn refused_on_its_second_page(feed: Feed) {
     let gw = Gateway::start(feed.clone()).await;
     let market = gw.market();
     market.reconnect().await.unwrap();
@@ -382,7 +391,8 @@ async fn a_replay_refused_partway_hands_over_each_whole_page_before_the_refusal(
         .await;
     assert!(
         matches!(refused, Err(MarketError::Expired(_))),
-        "{refused:?}"
+        "{:?}: {refused:?}",
+        feed.prints_per_sec
     );
     let pieces = pieces.into_inner();
     let mut at = Timestamp::from_secs(START);
@@ -398,9 +408,27 @@ async fn a_replay_refused_partway_hands_over_each_whole_page_before_the_refusal(
         );
         at = p.to;
     }
+    let replays: Vec<i64> = gw
+        .seen
+        .lock()
+        .asked
+        .iter()
+        .filter(|a| a.template == 206)
+        .map(|a| a.from)
+        .collect();
+    assert_eq!(
+        replays.len(),
+        2,
+        "one page served, one refused: {replays:?}"
+    );
     assert!(
-        (START + SPAN / 2..START + SPAN).contains(&at.secs()),
-        "the pieces end where the refused page starts: {at}"
+        at > Timestamp::from_secs(START) && at < Timestamp::from_secs(START + SPAN),
+        "the first page is kept and the refused rest is not: {at}"
+    );
+    assert_eq!(
+        at.secs(),
+        replays[1],
+        "the pieces end where the refused page starts"
     );
     market.shutdown().await;
 }
