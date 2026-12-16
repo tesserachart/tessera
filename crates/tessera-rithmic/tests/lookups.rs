@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,8 +16,13 @@ use tessera_core::instrument::{ContractMonth, ExchangeContract, FuturesMonth, In
 use tessera_core::settle::settle_async;
 use tessera_core::time::Timestamp;
 use tessera_core::timeframe::Timeframe;
-use tessera_market::{BarsRequest, MarketDataProvider, MarketStream, TradesRequest};
+use tessera_market::pull::{PullRequest, Scope, plan};
+use tessera_market::saved::SavedTrades;
+use tessera_market::{
+    BarsRequest, MarketDataProvider, MarketError, MarketRouter, MarketStream, TradesRequest,
+};
 use tessera_rithmic::{RithmicLogin, RithmicMarket, RithmicOptions, symbols};
+use tessera_store::ticks::TickStore;
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::Message;
@@ -40,6 +45,7 @@ struct Wire {
     log: Log,
     fronts: HashMap<String, String>,
     unwatched_front_months: usize,
+    silent: HashSet<String>,
 }
 
 struct Gateway {
@@ -119,6 +125,7 @@ fn reply(wire: &Mutex<Wire>, body: &[u8], watching: &mut bool) -> Option<Message
             }
             frame(&r)
         }
+        REFERENCE_DATA if wire.lock().silent.contains(&symbol) => return None,
         REFERENCE_DATA => {
             let mut r = ResponseReferenceData::default();
             r.template_id = 15;
@@ -466,6 +473,51 @@ async fn a_reconnect_asks_each_front_month_once_more_and_keeps_the_reference_dat
             (REFERENCE_DATA, "NQZ6", 1),
         ]),
         "a refusal is asked once more after a new login; data Rithmic gave is kept"
+    );
+    market.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_expired_month_rithmic_never_answers_is_unlisted_and_its_days_come_from_the_continuous_series()
+ {
+    let gw = Gateway::start().await;
+    gw.wire.lock().silent.insert("NQU6".into());
+    let market = gw.market();
+    market.reconnect().await.unwrap();
+    let router = MarketRouter::new();
+    router
+        .add(Arc::clone(&market) as Arc<dyn MarketDataProvider>)
+        .unwrap();
+    let saved = SavedTrades::new(Arc::new(TickStore::open_in_memory().unwrap()));
+    let july = chrono::NaiveDate::from_ymd_opt(2026, 7, 1).unwrap();
+    let req = PullRequest {
+        instrument: "NQ".into(),
+        from: july,
+        to: july,
+        scope: Scope::Rth,
+    };
+    let continuous = symbols::instrument_id("NQ", "CME");
+
+    let planned = plan(&router, &saved, &req, Timestamp::now()).await.unwrap();
+    assert_eq!(planned.days.len(), 1);
+    assert_eq!(planned.days[0].contract, continuous);
+    assert_eq!(planned.days[0].continuous.as_ref(), Some(&continuous));
+
+    let again = plan(&router, &saved, &req, Timestamp::now()).await.unwrap();
+    assert_eq!(again.days, planned.days);
+    assert_eq!(
+        gw.lookups().get(&(REFERENCE_DATA, "NQU6".to_owned())),
+        Some(&1),
+        "the silence is kept for the session: NQU6 is asked once"
+    );
+
+    gw.wire.lock().silent.insert("NQH7".into());
+    let later = market
+        .contract_for(&contract("NQ", 2027, FuturesMonth::H))
+        .await;
+    assert!(
+        matches!(later, Err(MarketError::Unavailable(_))),
+        "silence on a month after the front is still an error: {later:?}"
     );
     market.shutdown().await;
 }

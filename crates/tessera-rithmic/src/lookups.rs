@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::NaiveDate;
 use futures::FutureExt;
@@ -8,6 +9,7 @@ use futures::future::{BoxFuture, Shared};
 use parking_lot::Mutex;
 use rithmic_rs::rti::messages::RithmicMessage;
 use rithmic_rs::rti::{FrontMonthContractUpdate, ResponseReferenceData};
+use tessera_core::health::ConnectionPhase;
 use tessera_core::instrument::InstrumentId;
 use tessera_core::session::SessionCalendar;
 use tessera_core::time::Timestamp;
@@ -15,11 +17,13 @@ use tessera_market::MarketError;
 
 use crate::feeds::FeedKey;
 use crate::map::Grid;
-use crate::session::Session;
+use crate::session::{Session, silent};
 use crate::symbols;
 use crate::templates::Template;
 
 const PUSH_FRONT_MONTH_ROLLS: bool = true;
+
+pub const PAST_CONTRACT_ANSWER: Duration = Duration::from_secs(5);
 
 pub type Reference = Arc<ResponseReferenceData>;
 
@@ -141,6 +145,23 @@ impl Lookups {
         self.references.forget_refusals();
     }
 
+    fn before_front(&self, contract: &FeedKey) -> bool {
+        let year = symbols::reference_year();
+        let Some(asked) = symbols::parse_contract(&contract.0, year) else {
+            return false;
+        };
+        let root = (asked.root.clone(), contract.1.clone());
+        let Some(front) = self.last_fronts.lock().get(&root).cloned() else {
+            return false;
+        };
+        let Some(front) = symbols::parse_instrument_id(&front)
+            .and_then(|(symbol, _)| symbols::parse_contract(&symbol, year))
+        else {
+            return false;
+        };
+        (asked.year, asked.month.number()) < (front.year, front.month.number())
+    }
+
     fn front_expired(&self, root: &FeedKey, today: NaiveDate) -> bool {
         let Some(Ok(front)) = self.fronts.kept(root) else {
             return false;
@@ -222,16 +243,25 @@ pub(crate) async fn reference(
 
 async fn ask_reference(session: Arc<Session>, contract: FeedKey) -> Asked<Reference> {
     let h = session.ticker()?;
-    let r = session
-        .request(
-            Template::ReferenceData,
-            h.get_reference_data(&contract.0, &contract.1),
-        )
-        .await?;
     let unknown = || {
         Ok(Err(MarketError::UnknownInstrument(
             symbols::instrument_id(&contract.0, &contract.1).to_string(),
         )))
+    };
+    let asking = h.get_reference_data(&contract.0, &contract.1);
+    let r = if session.lookups.before_front(&contract) {
+        let wait = PAST_CONTRACT_ANSWER.min(session.opts.request_timeout);
+        match session
+            .answer_within(Template::ReferenceData, wait, asking)
+            .await?
+        {
+            Some(r) => r,
+            // Rithmic sends no reply at all to reference data for some expired contracts.
+            None if session.phase() == ConnectionPhase::Live => return unknown(),
+            None => return Err(silent(Template::ReferenceData, wait)),
+        }
+    } else {
+        session.request(Template::ReferenceData, asking).await?
     };
     if r.error.is_some() {
         return unknown();

@@ -115,7 +115,7 @@ impl RithmicMarket {
     }
 
     fn year() -> i32 {
-        chrono::Utc::now().year()
+        symbols::reference_year()
     }
 
     async fn front_month(&self, prod: &'static Product) -> Result<InstrumentId, MarketError> {

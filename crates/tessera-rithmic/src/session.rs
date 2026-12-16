@@ -304,16 +304,24 @@ impl Session {
         deadline: Duration,
         fut: impl std::future::Future<Output = Result<T, RithmicError>>,
     ) -> Result<T, MarketError> {
+        self.answer_within(template, deadline, fut)
+            .await?
+            .ok_or_else(|| silent(template, deadline))
+    }
+
+    pub(crate) async fn answer_within<T>(
+        &self,
+        template: Template,
+        deadline: Duration,
+        fut: impl std::future::Future<Output = Result<T, RithmicError>>,
+    ) -> Result<Option<T>, MarketError> {
         self.gate
             .allow(template)
             .map_err(|e| MarketError::Unavailable(e.to_string()))?;
         match tokio::time::timeout(deadline, fut).await {
-            Ok(Ok(v)) => Ok(v),
+            Ok(Ok(v)) => Ok(Some(v)),
             Ok(Err(e)) => Err(MarketError::Unavailable(self.redact(e))),
-            Err(_) => Err(MarketError::Unavailable(format!(
-                "Rithmic did not answer template {} within {deadline:?}",
-                template.id(),
-            ))),
+            Err(_) => Ok(None),
         }
     }
 
@@ -826,6 +834,13 @@ pub(crate) fn refusal_words(code: Option<&str>, message: Option<&str>) -> String
         (None, Some(c)) => format!("code {c}"),
         (None, None) => "no reason given".to_owned(),
     }
+}
+
+pub(crate) fn silent(template: Template, deadline: Duration) -> MarketError {
+    MarketError::Unavailable(format!(
+        "Rithmic did not answer template {} within {deadline:?}",
+        template.id(),
+    ))
 }
 
 #[cfg(test)]

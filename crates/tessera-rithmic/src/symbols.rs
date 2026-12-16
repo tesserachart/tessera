@@ -1,4 +1,4 @@
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
 use rithmic_rs::rti::ResponseReferenceData;
 use rust_decimal::Decimal;
 use tessera_core::instrument::{
@@ -55,6 +55,10 @@ pub fn instrument_id(symbol: &str, exchange: &str) -> InstrumentId {
 pub fn parse_instrument_id(id: &InstrumentId) -> Option<(String, String)> {
     let exchange = id.venue()?.strip_suffix(VENUE_TAG)?.strip_suffix('-')?;
     (!exchange.is_empty()).then(|| (id.symbol().to_owned(), exchange.to_owned()))
+}
+
+pub fn reference_year() -> i32 {
+    chrono::Utc::now().year()
 }
 
 pub fn parse_contract(code: &str, reference_year: i32) -> Option<FuturesContractCode> {

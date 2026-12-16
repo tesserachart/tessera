@@ -273,7 +273,8 @@
     "The abort reaches the plant's one actor whichever account the handle is scoped to."
   ],
   "crates/tessera-rithmic/src/lookups.rs": [
-    "Rithmic answers an unlisted contract with an empty reference-data reply (`no data`)."
+    "Rithmic answers an unlisted contract with an empty reference-data reply (`no data`).",
+    "Rithmic sends no reply at all to reference data for some expired contracts."
   ],
   "crates/tessera-rithmic/src/provider.rs": [
     "Rithmic's `YYYYMMDD` dates are CME trade dates in Chicago.",
