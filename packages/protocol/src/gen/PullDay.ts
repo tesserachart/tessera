@@ -11,7 +11,8 @@ export type PullDay = {
  */
 date: string, 
 /**
- * The dated contract fetched for it.
+ * The dated contract that was the front month that day, or the connection's continuous
+ * symbol when that contract is no longer listed or the front that day is not known.
  */
 contract: InstrumentId, 
 /**
@@ -23,8 +24,9 @@ source: string,
  */
 status: DayStatus, 
 /**
- * The connection's continuous symbol (`NQ.CME-RITHMIC`) the day came from instead, because
- * the connection refused the dated contract once it expired. That symbol rolls on the
- * connection's own schedule, not the volume roll: near a roll it may carry the other month.
+ * The connection's continuous symbol (`NQ.CME-RITHMIC`) the day came from instead of a dated
+ * contract: the connection refused or no longer lists the contract that was front that day,
+ * or the front that day is not known. That symbol rolls on the connection's own schedule, not
+ * the volume roll: near a roll it may carry the other month.
  */
 continuous: string | null, };

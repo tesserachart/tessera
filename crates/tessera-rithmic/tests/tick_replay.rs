@@ -154,7 +154,14 @@ async fn a_chart_replay_waits_for_at_most_one_small_background_reply() {
     let gw = Gateway::start(feed.clone()).await;
     let market = gw.market();
     market.reconnect().await.unwrap();
-    let downloads: Vec<_> = ["ESZ6", "YMZ6", "RTYZ6"]
+    let background_symbols = ["ESZ6", "YMZ6", "RTYZ6"];
+    for symbol in background_symbols.iter().chain(&["NQZ6"]) {
+        market
+            .spec(&symbols::instrument_id(symbol, "CME"))
+            .await
+            .unwrap();
+    }
+    let downloads: Vec<_> = background_symbols
         .into_iter()
         .map(|symbol| {
             let m = Arc::clone(&market);
@@ -163,7 +170,13 @@ async fn a_chart_replay_waits_for_at_most_one_small_background_reply() {
             ))
         })
         .collect();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while gw.seen.lock().asked.len() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the downloads take turns on the line");
     let asked = Instant::now();
     let chart = market
         .replay_trades(TradesRequest {
@@ -172,33 +185,36 @@ async fn a_chart_replay_waits_for_at_most_one_small_background_reply() {
         })
         .await
         .unwrap();
-    let waited = asked.elapsed();
     let most_in_flight = gw.seen.lock().most_in_flight;
     for d in &downloads {
         d.abort();
     }
     assert_eq!(most_in_flight, 1, "never two replays at once");
     assert_eq!(chart.len(), feed.prints_between(START, START + 2).len());
-    assert!(
-        waited < Duration::from_millis(1_500),
-        "the chart's replay took {waited:?} behind the downloads"
-    );
-    let background = TickPace::default().reply_cap_within(line::BACKGROUND_TURN);
+    let a_second_of_prints = TickPace::default().reply_cap_within(Duration::from_secs(1));
     {
         let seen = gw.seen.lock();
         let is_download = |a: &&tick_gateway::Asked| a.to - a.from > 3;
         assert!(
-            seen.asked
-                .iter()
-                .filter(is_download)
-                .all(|a| a.max_count == i32::try_from(background).ok()),
+            seen.asked.iter().filter(is_download).all(|a| a
+                .max_count
+                .and_then(|c| usize::try_from(c).ok())
+                .is_some_and(|c| c <= a_second_of_prints)),
             "each download reply asks about a second of prints: {:?}",
             seen.asked
         );
-        let chart_at = seen.asked.iter().position(|a| !is_download(&a));
+        let chart_at = seen
+            .asked
+            .iter()
+            .position(|a| !is_download(&a))
+            .expect("the chart's replay was asked");
+        let waited_behind = seen.answered[..chart_at]
+            .iter()
+            .filter(|(answered, _)| *answered > asked)
+            .count();
         assert!(
-            chart_at.is_some_and(|k| k > 0),
-            "a download was on the line when the chart asked: {:?}",
+            waited_behind <= 1,
+            "the chart waited behind {waited_behind} download replies: {:?}",
             seen.asked
         );
     }

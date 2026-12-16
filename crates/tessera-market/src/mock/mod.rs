@@ -74,6 +74,7 @@ pub struct MockConfig {
     pub live_volume: f64,
     pub keeps_trade_history: bool,
     pub refuses_replays: bool,
+    pub lists_expired: bool,
     pub scenario: Option<Arc<dyn Scenario>>,
 }
 
@@ -88,6 +89,7 @@ impl MockConfig {
             live_volume: 1.0,
             keeps_trade_history: true,
             refuses_replays: false,
+            lists_expired: true,
             scenario: None,
         }
     }
@@ -103,6 +105,7 @@ impl std::fmt::Debug for MockConfig {
             .field("live_volume", &self.live_volume)
             .field("keeps_trade_history", &self.keeps_trade_history)
             .field("refuses_replays", &self.refuses_replays)
+            .field("lists_expired", &self.lists_expired)
             .field("scenario", &self.scenario.is_some())
             .finish()
     }
@@ -1400,7 +1403,12 @@ impl MarketDataProvider for MockMarket {
             .entries()
             .map(|e| &e.instrument)
             .filter(|i| self.inner.series.contains_key(&i.id));
-        let expired = self.inner.expired.values().map(|e| &e.instrument);
+        let expired = self
+            .inner
+            .expired
+            .values()
+            .filter(|_| self.inner.config.lists_expired)
+            .map(|e| &e.instrument);
         Ok(listed
             .chain(expired)
             .find(|i| exchange_contract(i).as_ref() == Some(want))

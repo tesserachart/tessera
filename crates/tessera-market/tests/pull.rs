@@ -51,9 +51,29 @@ struct Counting {
     hold_after: Mutex<Option<usize>>,
     asked_as: Mutex<Vec<Priority>>,
     stops_after: Mutex<Option<usize>>,
+    unlisted: Mutex<BTreeSet<String>>,
+    unrolled: Mutex<bool>,
 }
 
 impl Counting {
+    fn unlist(&self, symbols: &[&str]) {
+        self.unlisted
+            .lock()
+            .extend(symbols.iter().map(|s| (*s).to_owned()));
+    }
+
+    fn asked_instruments_on(&self, d: NaiveDate) -> Vec<InstrumentId> {
+        let mut on: Vec<InstrumentId> = self
+            .asked
+            .lock()
+            .iter()
+            .filter(|(_, s)| CAL.trade_date(Timestamp(s.start)) == d)
+            .map(|(i, _)| i.clone())
+            .collect();
+        on.dedup();
+        on
+    }
+
     fn asked(&self) -> Vec<Span> {
         self.asked.lock().iter().map(|(_, s)| *s).collect()
     }
@@ -98,13 +118,19 @@ impl MarketDataProvider for Counting {
         self.inner.resolve(input).await
     }
     async fn spec(&self, id: &InstrumentId) -> Result<(Instrument, ContractSpec), MarketError> {
-        self.inner.spec(id).await
+        let (instrument, mut spec) = self.inner.spec(id).await?;
+        if *self.unrolled.lock() {
+            spec.roll_date = None;
+        }
+        Ok((instrument, spec))
     }
     async fn contract_for(
         &self,
         want: &ExchangeContract,
     ) -> Result<Option<Instrument>, MarketError> {
-        self.inner.contract_for(want).await
+        let found = self.inner.contract_for(want).await?;
+        let unlisted = self.unlisted.lock();
+        Ok(found.filter(|i| !unlisted.contains(&i.symbol)))
     }
     async fn get_bars(&self, req: BarsRequest) -> Result<BarSeries, MarketError> {
         self.asked_as.lock().push(line::priority());
@@ -192,6 +218,8 @@ impl Rig {
             hold_after: Mutex::default(),
             asked_as: Mutex::default(),
             stops_after: Mutex::default(),
+            unlisted: Mutex::default(),
+            unrolled: Mutex::default(),
         });
         Self {
             feed,
@@ -1023,6 +1051,195 @@ async fn a_day_whose_expired_contract_is_refused_comes_from_the_continuous_serie
         };
         assert_eq!(&f.contract, want.as_str(), "{}", f.date);
     }
+}
+
+#[tokio::test]
+async fn an_expired_front_month_no_longer_listed_comes_from_the_continuous_series_never_a_later_contract()
+ {
+    let rig = Rig::memory();
+    rig.feed.unlist(&["NQU6", "NQM6"]);
+    let pulls = rig.pulls().await;
+    let roll = cme_equity_index_roll_date(cme_equity_index_expiry(2026, FuturesMonth::U));
+    let req = rth(
+        "NQ",
+        roll - chrono::Duration::days(3),
+        roll + chrono::Duration::days(3),
+    );
+    let pull = pulls.start(req.clone()).await.unwrap();
+    settled(&pulls).await;
+    let done = pulls.summary(&pull.id).unwrap();
+    let (before, after): (Vec<_>, Vec<_>) = done.days.iter().partition(|d| d.date < roll);
+    assert!(!before.is_empty() && !after.is_empty());
+    let continuous = InstrumentId::new("NQ.CME").unwrap();
+    for d in &before {
+        assert_eq!(
+            d.contract, continuous,
+            "{}: no listed contract was front that day",
+            d.date
+        );
+        assert_eq!(d.continuous.as_ref(), Some(&continuous), "{}", d.date);
+        assert!(
+            matches!(d.status, DayStatus::Saved { prints } if prints > 0),
+            "{d:?}"
+        );
+        assert_eq!(
+            rig.feed.asked_instruments_on(d.date),
+            vec![continuous.clone()],
+            "{}: never the later listed contract",
+            d.date
+        );
+        asked_once(d.date, Scope::Rth, &rig.feed.asked_on(d.date));
+    }
+    for d in &after {
+        assert_eq!(d.contract.as_str(), NQZ6, "{}", d.date);
+        assert_eq!(d.continuous, None, "{}", d.date);
+        assert_eq!(
+            rig.feed.asked_instruments_on(d.date),
+            vec![d.contract.clone()]
+        );
+    }
+    assert_eq!(done.progress.continuous, before.len() as u32);
+    assert_eq!(done.progress.failed, 0);
+
+    let coverage = pulls.coverage(&req).await.unwrap();
+    for c in &coverage {
+        assert_eq!(c.prints, Held::Saved, "{}", c.date);
+        assert_eq!(c.continuous, c.date < roll, "{}", c.date);
+        if c.continuous {
+            assert_eq!(c.contract, continuous);
+        }
+    }
+
+    let asked = rig.feed.asked().len();
+    pulls.start(req).await.unwrap();
+    settled(&pulls).await;
+    assert_eq!(
+        rig.feed.asked().len(),
+        asked,
+        "a kept day asks nothing again"
+    );
+}
+
+#[tokio::test]
+async fn a_day_months_before_the_roll_is_planned_on_the_continuous_series_when_its_front_is_unlisted()
+ {
+    let rig = Rig::memory();
+    rig.feed.unlist(&["NQU6", "NQM6"]);
+    let req = rth("NQ", date(7, 1), date(7, 1));
+    let planned = plan(&rig.router, &rig.saved, &req, now()).await.unwrap();
+    let continuous = InstrumentId::new("NQ.CME").unwrap();
+    assert_eq!(planned.days.len(), 1);
+    assert_eq!(planned.days[0].contract, continuous);
+    assert_eq!(planned.days[0].continuous.as_ref(), Some(&continuous));
+
+    rig.feed.unlisted.lock().clear();
+    let listed = plan(&rig.router, &rig.saved, &req, now()).await.unwrap();
+    assert_eq!(
+        listed.days[0].contract.as_str(),
+        "NQU6.CME",
+        "a listed front month is asked first"
+    );
+    assert_eq!(listed.days[0].continuous, None);
+}
+
+#[tokio::test]
+async fn a_root_without_a_roll_keeps_its_front_only_after_the_contract_before_it_expired() {
+    let rig = Rig::memory();
+    *rig.feed.unrolled.lock() = true;
+    let expiry = cme_equity_index_expiry(2026, FuturesMonth::U);
+    let req = rth(
+        "NQ",
+        expiry - chrono::Duration::days(4),
+        expiry + chrono::Duration::days(4),
+    );
+    let continuous = InstrumentId::new("NQ.CME").unwrap();
+    let planned = plan(&rig.router, &rig.saved, &req, now()).await.unwrap();
+    assert!(planned.days.iter().any(|d| d.date <= expiry));
+    assert!(planned.days.iter().any(|d| d.date > expiry));
+    for d in &planned.days {
+        if d.date > expiry {
+            assert_eq!(d.contract.as_str(), NQZ6, "{}", d.date);
+            assert_eq!(d.continuous, None, "{}", d.date);
+        } else {
+            assert_eq!(
+                d.contract, continuous,
+                "{}: either month may be front",
+                d.date
+            );
+            assert_eq!(d.continuous.as_ref(), Some(&continuous), "{}", d.date);
+        }
+    }
+
+    rig.feed.unlist(&["NQU6"]);
+    let unknown = plan(&rig.router, &rig.saved, &req, now()).await.unwrap();
+    assert!(
+        unknown
+            .days
+            .iter()
+            .all(|d| d.continuous.as_ref() == Some(&continuous)),
+        "with the contract before it unlisted, no past day is known to be the front's: {:?}",
+        unknown.days
+    );
+}
+
+#[tokio::test]
+async fn a_day_saved_from_a_contract_that_was_not_front_is_pulled_again_from_the_continuous_series()
+{
+    let store = TickStore::open_in_memory().unwrap();
+    let wrong_day = date(9, 8);
+    let req = rth("NQ", wrong_day, wrong_day);
+    let id = tessera_market::pull::pull_id(&req);
+    let wrong = tessera_market::pull::RangePull {
+        id: id.clone(),
+        request: req.clone(),
+        calendar: CAL,
+        state: PullState::Done,
+        created: now(),
+        days: vec![tessera_market::pull::PullDay {
+            date: wrong_day,
+            contract: InstrumentId::new(NQZ6).unwrap(),
+            source: "mock".into(),
+            status: DayStatus::Saved { prints: 318 },
+            continuous: None,
+        }],
+        auto: false,
+    };
+    store
+        .put_pull(&id, &serde_json::to_string(&wrong).unwrap(), now().0)
+        .unwrap();
+    let rig = Rig::new(store);
+    rig.feed.unlist(&["NQU6"]);
+    let pulls = rig.pulls().await;
+    let continuous = InstrumentId::new("NQ.CME").unwrap();
+
+    let coverage = pulls.coverage(&req).await.unwrap();
+    assert_eq!(coverage[0].contract, continuous);
+    assert!(coverage[0].continuous);
+    assert_ne!(
+        coverage[0].prints,
+        Held::Saved,
+        "the wrong contract's prints do not count"
+    );
+    let reopened = pulls.summary(&id).unwrap();
+    assert_eq!(reopened.days[0].contract, continuous);
+    assert_eq!(reopened.days[0].status, DayStatus::Waiting);
+
+    pulls.resume(&id).await.unwrap();
+    settled(&pulls).await;
+    let done = pulls.summary(&id).unwrap();
+    assert!(
+        matches!(done.days[0].status, DayStatus::Saved { prints } if prints > 318),
+        "{:?}",
+        done.days[0]
+    );
+    assert_eq!(done.days[0].continuous.as_ref(), Some(&continuous));
+    assert_eq!(done.progress.continuous, 1);
+    assert_eq!(
+        rig.feed.asked_instruments_on(wrong_day),
+        vec![continuous.clone()]
+    );
+    let again = pulls.coverage(&req).await.unwrap();
+    assert_eq!(again[0].prints, Held::Saved);
 }
 
 fn read_csv(path: &Path) -> Vec<(i64, String, String, i8)> {

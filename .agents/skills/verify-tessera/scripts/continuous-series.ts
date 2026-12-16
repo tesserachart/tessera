@@ -7,11 +7,14 @@ import { createInterface } from 'node:readline';
 import { chromium } from 'playwright';
 import { resolveRuntimeBinary, TEST_RUNTIME } from '../../../../apps/desktop/dev/runtime-bin.ts';
 
-const [out = '.e2e/artifacts/verify/continuous-series', uiDir, scene = 'pr', binArg] = process.argv.slice(2);
-if (scene !== 'pr' && scene !== 'main') {
-  console.error('usage: continuous-series.ts [evidence dir] [ui dir] [pr|main] [runtime bin]');
+const [out = '.e2e/artifacts/verify/continuous-series', uiDir, scene = 'pr', binArg, listing = 'listed'] =
+  process.argv.slice(2);
+if ((scene !== 'pr' && scene !== 'main') || (listing !== 'listed' && listing !== 'unlisted')) {
+  console.error('usage: continuous-series.ts [evidence dir] [ui dir] [pr|main] [runtime bin] [listed|unlisted]');
   process.exit(2);
 }
+const unlisted = listing === 'unlisted';
+const shot = `${scene}-${listing}`;
 const repo = resolve(import.meta.dirname, '../../../..');
 const dir = resolve(out);
 mkdirSync(dir, { recursive: true });
@@ -31,7 +34,7 @@ const expectThat = (ok: boolean, line: string) => {
   if (!ok) failures.push(line);
 };
 const save = (name: string, value: unknown) =>
-  writeFileSync(join(dir, `${scene}-${name}.json`), JSON.stringify(value, null, 2));
+  writeFileSync(join(dir, `${shot}-${name}.json`), JSON.stringify(value, null, 2));
 
 interface Day {
   date: string;
@@ -56,7 +59,10 @@ async function launch() {
   const child: ChildProcess = spawn(
     bin,
     ['serve', '--port', '0', '--ui-dir', ui, '--data-dir', data, '--launch-tickets'],
-    { stdio: ['pipe', 'pipe', 'inherit'], env: { ...process.env, TESSERA_TEST_NOW: NOW } },
+    {
+      stdio: ['pipe', 'pipe', 'inherit'],
+      env: { ...process.env, TESSERA_TEST_NOW: NOW, ...(unlisted ? { TESSERA_TEST_EXPIRED: 'unlisted' } : {}) },
+    },
   );
   const ready = await new Promise<{ port: number; token: string; ticket: string }>((done, fail) => {
     child.once('exit', (code) => fail(new Error(`the sim runtime exited (${String(code)})`)));
@@ -144,7 +150,11 @@ try {
   for (const d of EXPIRED) {
     const got = day(d);
     console.info(`${d}: ${JSON.stringify(got)}`);
-    expectThat(got?.contract === 'NQU6.CME', `${d} is the expired NQU6 by the roll`);
+    if (unlisted) {
+      expectThat(got?.contract === 'NQ.CME', `${d} names no later contract: its front NQU6 is no longer listed`);
+    } else {
+      expectThat(got?.contract === 'NQU6.CME', `${d} is the expired NQU6 by the roll`);
+    }
     expectThat(got?.continuous === 'NQ.CME', `${d} came from the continuous series NQ.CME`);
     expectThat(got?.status.kind === 'saved', `${d} is saved`);
   }
@@ -174,8 +184,8 @@ try {
   save('row', { text: said });
   if (scene === 'pr') expectThat(said.includes('2 from the continuous series'), 'the pull row says 2 from the continuous series');
   await row.scrollIntoViewIfNeeded();
-  await page.screenshot({ path: join(dir, `${scene}-pull-row.png`), clip: await clipAround(row) });
-  await page.screenshot({ path: join(dir, `${scene}-settings-data.png`) });
+  await page.screenshot({ path: join(dir, `${shot}-pull-row.png`), clip: await clipAround(row) });
+  await page.screenshot({ path: join(dir, `${shot}-settings-data.png`) });
 } finally {
   await browser.close();
   await runtime.stop();

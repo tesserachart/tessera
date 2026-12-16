@@ -20,7 +20,7 @@ use crate::history::Read;
 use crate::line;
 use crate::metered::HistoryMeter;
 use crate::provider::{BarsRequest, MarketDataProvider, MarketError, exchange_contract};
-use crate::roll::{front_on, fronts_since};
+use crate::roll::{FrontRun, front_on, fronts_since};
 use crate::router::MarketRouter;
 use crate::saved::{self, Contract, SavedTrades};
 
@@ -161,15 +161,17 @@ pub struct PullDay {
     /// The trade date.
     #[ts(type = "string")]
     pub date: NaiveDate,
-    /// The dated contract fetched for it.
+    /// The dated contract that was the front month that day, or the connection's continuous
+    /// symbol when that contract is no longer listed or the front that day is not known.
     pub contract: InstrumentId,
     /// The connection it is fetched from.
     pub source: String,
     /// What happened.
     pub status: DayStatus,
-    /// The connection's continuous symbol (`NQ.CME-RITHMIC`) the day came from instead, because
-    /// the connection refused the dated contract once it expired. That symbol rolls on the
-    /// connection's own schedule, not the volume roll: near a roll it may carry the other month.
+    /// The connection's continuous symbol (`NQ.CME-RITHMIC`) the day came from instead of a dated
+    /// contract: the connection refused or no longer lists the contract that was front that day,
+    /// or the front that day is not known. That symbol rolls on the connection's own schedule, not
+    /// the volume roll: near a roll it may carry the other month.
     #[serde(default)]
     #[ts(type = "string | null")]
     pub continuous: Option<InstrumentId>,
@@ -217,6 +219,29 @@ impl RangePull {
             .extend(planned.into_iter().filter(|d| !known.contains(&d.date)));
         self.days.sort_by_key(|d| d.date);
         self.days.len() > before
+    }
+
+    fn follows(&self, planned: &RangePull) -> bool {
+        self.request.scope == planned.request.scope
+            && self
+                .request
+                .instrument
+                .trim()
+                .eq_ignore_ascii_case(planned.request.instrument.trim())
+    }
+
+    fn replan(&mut self, planned: &[PullDay]) -> bool {
+        let mut any = false;
+        for d in &mut self.days {
+            let moved = planned
+                .iter()
+                .find(|p| p.date == d.date && p.source == d.source && p.contract != d.contract);
+            if let Some(p) = moved {
+                *d = p.clone();
+                any = true;
+            }
+        }
+        any
     }
 
     fn reopen_unsaved(&mut self, days: &[CoverageDay]) -> bool {
@@ -514,18 +539,23 @@ pub async fn plan_on(
     let is_root = exchange_contract(instrument)
         .is_some_and(|c| c.expiry.is_some() && req.instrument.trim().eq_ignore_ascii_case(&c.root));
     let runs = if is_root {
-        fronts_since(router, conn, instrument, spec, req.from, today).await
+        fronts_since(router, conn, instrument, spec, req.from, today).await?
     } else {
-        vec![crate::roll::FrontRun {
-            instrument: id.clone(),
-            since: None,
-        }]
+        vec![FrontRun::listed(id, None)]
     };
+    let continuous = runs
+        .iter()
+        .any(|r| r.contract.is_none())
+        .then(|| router.continuous_of(id))
+        .flatten();
     let mut specs = Vec::new();
-    for r in &runs {
-        if let Ok(found) = conn.spec(&r.instrument).await {
+    for c in runs.iter().filter_map(|r| r.contract.as_ref()) {
+        if let Ok(found) = conn.spec(c).await {
             specs.push(found);
         }
+    }
+    if let Some(c) = &continuous {
+        specs.push(continuous_listing((instrument.clone(), spec.clone()), c));
     }
     let (keeper, source) = (Arc::clone(saved), conn.id().to_owned());
     let _ = tokio::task::spawn_blocking(move || {
@@ -544,11 +574,14 @@ pub async fn plan_on(
         .into_iter()
         .filter(|s| ended(calendar, s.trade_date, req.scope, now))
         .filter_map(|s| {
-            let contract = front_on(&runs, s.trade_date)?.clone();
+            let (contract, from_continuous) = match &front_on(&runs, s.trade_date)?.contract {
+                Some(dated) => (dated.clone(), None),
+                None => (continuous.clone()?, continuous.clone()),
+            };
             Some(PullDay {
                 date: s.trade_date,
                 contract,
-                continuous: None,
+                continuous: from_continuous,
                 source: conn.id().to_owned(),
                 status: if s.open.0 < reach {
                     DayStatus::OutOfReach
@@ -750,6 +783,7 @@ impl Pulls {
             self.work.clock.now(),
         )
         .await?;
+        self.work.replan(&planned).await;
         let continuous: HashMap<InstrumentId, InstrumentId> = planned
             .days
             .iter()
@@ -801,9 +835,10 @@ impl Pulls {
                         .filter(|_| held(&spans, &dated) == Held::Missing)
                         .map(|c| (c, unsaved_of(c)))
                         .filter(|(_, unsaved)| held(&spans, unsaved) != Held::Missing);
-                    let (contract, unsaved, from_continuous) = match kept {
-                        Some((c, unsaved)) => (c.clone(), unsaved, true),
-                        None => (d.contract.clone(), dated, false),
+                    let (contract, unsaved, from_continuous) = match (&d.continuous, kept) {
+                        (Some(planned), _) => (planned.clone(), dated, true),
+                        (None, Some((c, unsaved))) => (c.clone(), unsaved, true),
+                        (None, None) => (d.contract.clone(), dated, false),
                     };
                     let covered = minutes
                         .get(&(d.source.clone(), d.contract.clone()))
@@ -855,6 +890,7 @@ impl Pulls {
             self.work.clock.now(),
         )
         .await?;
+        self.work.replan(&planned).await;
         let id = planned.id.clone();
         let protect = {
             let mut jobs = self.work.jobs.lock();
@@ -1076,7 +1112,7 @@ impl Work {
             .lock()
             .get_mut(&job.pull)
             .and_then(|p| p.days.iter_mut().find(|d| d.date == job.day.date))
-            .filter(|d| d.status.pending().is_some())
+            .filter(|d| d.status.pending().is_some() && d.contract == job.day.contract)
         {
             day.status = fetched.status;
             day.continuous = fetched.continuous.or(day.continuous.take());
@@ -1225,6 +1261,27 @@ impl Work {
                     let _ = tokio::time::timeout(SERVED_RETRY, changes.changed()).await;
                 }
             }
+        }
+    }
+
+    async fn replan(&self, planned: &RangePull) {
+        let moved: Vec<(String, HashMap<Contract, BTreeSet<NaiveDate>>)> = self
+            .jobs
+            .lock()
+            .values_mut()
+            .filter(|p| p.follows(planned))
+            .filter_map(|p| {
+                p.replan(&planned.days)
+                    .then(|| (p.id.clone(), p.protected()))
+            })
+            .collect();
+        for (id, protect) in &moved {
+            self.saved.protect(id, protect.clone());
+            self.persist(id).await;
+        }
+        if !moved.is_empty() {
+            self.wake.notify_one();
+            self.bump();
         }
     }
 

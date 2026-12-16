@@ -2,7 +2,8 @@ use std::sync::Arc;
 
 use chrono::NaiveDate;
 use tessera_core::instrument::{
-    ContractMonth, ContractSpec, ExchangeContract, Instrument, prev_quarterly,
+    ContractMonth, ContractSpec, ExchangeContract, FuturesMonth, Instrument,
+    cme_equity_index_expiry, cme_equity_index_roll_date, prev_quarterly,
 };
 use tessera_core::market::Bar;
 use tessera_core::session::SessionCalendar;
@@ -135,6 +136,8 @@ pub async fn front_month_bars(
     })
 }
 
+pub const MOST_MONTHS_BETWEEN_CONTRACTS: usize = 3;
+
 pub async fn fronts_since(
     router: &MarketRouter,
     conn: &Arc<dyn MarketDataProvider>,
@@ -142,51 +145,123 @@ pub async fn fronts_since(
     spec: &ContractSpec,
     from: NaiveDate,
     today: NaiveDate,
-) -> Vec<FrontRun> {
-    let only = |instrument: &InstrumentId| {
-        vec![FrontRun {
-            instrument: instrument.clone(),
-            since: None,
-        }]
+) -> Result<Vec<FrontRun>, MarketError> {
+    let Some((charted, month)) = exchange_contract(front).and_then(|c| c.expiry.map(|m| (c, m)))
+    else {
+        return Ok(vec![FrontRun::listed(&front.id, None)]);
     };
-    let Some(charted) = exchange_contract(front).filter(|_| spec.roll_date.is_some()) else {
-        return only(&front.id);
-    };
-    let Some(mut month) = charted.expiry else {
-        return only(&front.id);
-    };
+    if spec.roll_date.is_some() {
+        fronts_by_roll(router, conn, &front.id, &charted, month, from).await
+    } else {
+        fronts_by_expiry(router, conn, &front.id, &charted, month, today).await
+    }
+}
+
+async fn fronts_by_roll(
+    router: &MarketRouter,
+    conn: &Arc<dyn MarketDataProvider>,
+    front: &InstrumentId,
+    charted: &ExchangeContract,
+    mut month: ContractMonth,
+    from: NaiveDate,
+) -> Result<Vec<FrontRun>, MarketError> {
     let mut out = Vec::new();
-    let mut current = front.id.clone();
+    let mut current = front.clone();
     for _ in 0..MAX_EARLIER_CONTRACTS {
-        let Some(e) = earlier_contract(router, conn, &charted, month, today).await else {
+        let (year, m) = prev_quarterly(month.year, month.month);
+        month = ContractMonth { year, month: m };
+        let listed = listed_contract(router, conn, charted, month).await?;
+        let roll = listed
+            .as_ref()
+            .and_then(|(_, roll)| *roll)
+            .unwrap_or_else(|| cme_equity_index_roll_date(cme_equity_index_expiry(year, m)));
+        out.push(FrontRun::listed(&current, Some(roll)));
+        let Some((earlier, _)) = listed.filter(|_| roll > from) else {
             break;
         };
-        out.push(FrontRun {
-            instrument: std::mem::replace(&mut current, e.instrument),
-            since: Some(e.roll),
-        });
-        if e.roll <= from {
-            return out;
-        }
-        month = e.month;
+        current = earlier;
     }
-    out.push(FrontRun {
-        instrument: current,
-        since: None,
-    });
-    out
+    out.push(FrontRun::unlisted());
+    Ok(out)
+}
+
+async fn fronts_by_expiry(
+    router: &MarketRouter,
+    conn: &Arc<dyn MarketDataProvider>,
+    front: &InstrumentId,
+    charted: &ExchangeContract,
+    month: ContractMonth,
+    today: NaiveDate,
+) -> Result<Vec<FrontRun>, MarketError> {
+    let mut earlier = month;
+    let mut since = today;
+    for _ in 0..MOST_MONTHS_BETWEEN_CONTRACTS {
+        earlier = month_before(earlier);
+        let want = ExchangeContract::new(&charted.exchange, &charted.root, Some(earlier));
+        if let Some(found) = router.contract_on(conn.id(), &want).await? {
+            if let Some(last) = found.expiry.filter(|e| *e < today) {
+                since = last + chrono::Duration::days(1);
+            }
+            break;
+        }
+    }
+    Ok(vec![
+        FrontRun::listed(front, Some(since)),
+        FrontRun::unlisted(),
+    ])
+}
+
+async fn listed_contract(
+    router: &MarketRouter,
+    conn: &Arc<dyn MarketDataProvider>,
+    charted: &ExchangeContract,
+    month: ContractMonth,
+) -> Result<Option<(InstrumentId, Option<NaiveDate>)>, MarketError> {
+    let want = ExchangeContract::new(&charted.exchange, &charted.root, Some(month));
+    let Some(found) = router.contract_on(conn.id(), &want).await? else {
+        return Ok(None);
+    };
+    let roll = conn.spec(&found.id).await?.1.roll_date;
+    Ok(Some((found.id, roll)))
+}
+
+fn month_before(m: ContractMonth) -> ContractMonth {
+    match FuturesMonth::from_number(m.month.number() - 1) {
+        Some(month) => ContractMonth {
+            year: m.year,
+            month,
+        },
+        None => ContractMonth {
+            year: m.year - 1,
+            month: FuturesMonth::Z,
+        },
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FrontRun {
-    pub instrument: InstrumentId,
+    pub contract: Option<InstrumentId>,
     pub since: Option<NaiveDate>,
 }
 
-pub fn front_on(runs: &[FrontRun], date: NaiveDate) -> Option<&InstrumentId> {
-    runs.iter()
-        .find(|r| r.since.is_none_or(|s| date >= s))
-        .map(|r| &r.instrument)
+impl FrontRun {
+    pub fn listed(contract: &InstrumentId, since: Option<NaiveDate>) -> Self {
+        Self {
+            contract: Some(contract.clone()),
+            since,
+        }
+    }
+
+    fn unlisted() -> Self {
+        Self {
+            contract: None,
+            since: None,
+        }
+    }
+}
+
+pub fn front_on(runs: &[FrontRun], date: NaiveDate) -> Option<&FrontRun> {
+    runs.iter().find(|r| r.since.is_none_or(|s| date >= s))
 }
 
 async fn earlier_contract(
