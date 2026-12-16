@@ -46,6 +46,7 @@ pub struct AppState {
     pub ui_dir: Option<PathBuf>,
     pub shutdown: watch::Receiver<bool>,
     pub next_conn: AtomicU64,
+    pub health_log: crate::health_log::HealthLog,
 }
 
 impl std::fmt::Debug for AppState {
@@ -86,6 +87,7 @@ impl AppState {
                 .chain(self.modules.iter().flat_map(|m| m.health()))
                 .collect(),
         );
+        self.health_log.note(&providers);
         HealthUpdate {
             providers,
             prices_down: self.market.hub().router().prices_down(),

@@ -16,7 +16,7 @@ use futures::future::{BoxFuture, Shared};
 use futures::{FutureExt, StreamExt};
 use parking_lot::Mutex;
 use rust_decimal::Decimal;
-use tessera_core::health::{HealthStatus, ProviderHealth};
+use tessera_core::health::{ConnectionPhase, HealthStatus, ProviderHealth};
 use tessera_core::instrument::{ContractSpec, Instrument};
 use tessera_core::market::AggressorSource;
 use tessera_core::market::{BookSnapshot, DataSource, FootprintBar, Quote, Trade};
@@ -489,6 +489,27 @@ impl Liveness {
             *count = count.saturating_sub(1);
         }
     }
+}
+
+struct Silence {
+    feed: Option<Duration>,
+    quietest: Option<(InstrumentId, Duration)>,
+}
+
+fn believes_connected(health: &ProviderHealth) -> bool {
+    match &health.connection {
+        Some(phase) => *phase == ConnectionPhase::Live,
+        None => matches!(health.status, HealthStatus::Ok | HealthStatus::Degraded),
+    }
+}
+
+fn degrade(health: &mut ProviderHealth, words: &str) {
+    let problems = match health.message.take() {
+        Some(said) if health.status == HealthStatus::Degraded => format!("{said} {words}"),
+        _ => words.to_owned(),
+    };
+    health.status = HealthStatus::Degraded;
+    health.message = Some(problems);
 }
 
 struct FillMark {
@@ -1510,17 +1531,26 @@ impl MarketHub {
 
     pub fn health(&self, p: &dyn MarketDataProvider) -> ProviderHealth {
         let mut health = p.health();
-        if health.status == HealthStatus::Ok {
-            if let Some(quiet) = self.quiet_for(&health.provider_id, health.checked_at) {
-                health.status = HealthStatus::Degraded;
-                health.message = Some(format!(
-                    "No data for {} seconds. Reconnecting.",
-                    quiet.as_secs()
-                ));
-            } else if self.live.marking_fill(&health.provider_id) {
-                health.status = HealthStatus::Degraded;
-                health.message = Some("Reconnected. Filling the gap.".to_owned());
-            }
+        if !believes_connected(&health) {
+            return health;
+        }
+        let silence = self.silence(&health.provider_id, health.checked_at);
+        if let Some(quiet) = silence.feed {
+            health.status = HealthStatus::Degraded;
+            health.connection = Some(ConnectionPhase::Reconnecting {
+                attempt: 1,
+                reason: format!("no data for {} seconds", quiet.as_secs()),
+            });
+            return health;
+        }
+        if let Some((id, quiet)) = silence.quietest {
+            degrade(
+                &mut health,
+                &format!("No prices from {id} for {} seconds.", quiet.as_secs()),
+            );
+        }
+        if self.live.marking_fill(&health.provider_id) {
+            degrade(&mut health, "Reconnected. Filling the gap.");
         }
         health
     }
@@ -1533,24 +1563,32 @@ impl MarketHub {
         self.live.end_fill(provider);
     }
 
-    fn quiet_for(&self, provider: &str, now: Timestamp) -> Option<Duration> {
+    fn silence(&self, provider: &str, now: Timestamp) -> Silence {
         let heard = self.live.heard.lock();
-        let mut longest: Option<Duration> = None;
+        let mut freshest: Option<Duration> = None;
+        let mut longest_open: Option<Duration> = None;
+        let mut quietest: Option<(InstrumentId, Duration)> = None;
         for (id, (at, calendar)) in heard.iter() {
-            let Some(quiet) = silent_for(at.elapsed(), calendar.open_for(now)) else {
-                continue;
-            };
             let Some(routed) = self.router.route(id).ok() else {
                 continue;
             };
             if source_of(routed.as_ref()).provider != provider {
                 continue;
             }
-            if longest.is_none_or(|held| quiet > held) {
-                longest = Some(quiet);
+            let since = at.elapsed();
+            let open = calendar.open_for(now);
+            freshest = Some(freshest.map_or(since, |f| f.min(since)));
+            longest_open = longest_open.max(open);
+            if let Some(quiet) = silent_for(since, open)
+                && quietest.as_ref().is_none_or(|(_, held)| quiet > *held)
+            {
+                quietest = Some((id.clone(), quiet));
             }
         }
-        longest
+        Silence {
+            feed: freshest.and_then(|since| silent_for(since, longest_open)),
+            quietest,
+        }
     }
 
     pub fn keep_recording(&self, wanted: &[InstrumentId]) -> Vec<InstrumentId> {

@@ -5,7 +5,7 @@ use std::time::Instant;
 use futures::{FutureExt, StreamExt};
 use rust_decimal::Decimal;
 use tessera_core::clock::{Clock, ManualClock};
-use tessera_core::health::HealthStatus;
+use tessera_core::health::{ConnectionPhase, HealthStatus};
 use tessera_core::market::{Aggressor, AggressorSource, Bar, BookSnapshot, Quote, Trade};
 use tessera_core::session::SessionCalendar;
 use tessera_core::settle::settle;
@@ -448,10 +448,15 @@ async fn an_outage_stops_the_prices_and_says_it_is_reconnecting_until_it_ends() 
     );
     assert!(!m.prices_flowing());
     let health = m.health();
-    assert_eq!(health.status, HealthStatus::Degraded);
     assert_eq!(
-        health.message.as_deref(),
-        Some("Connection lost (simulated outage). Reconnecting.")
+        (health.status, health.connection),
+        (
+            HealthStatus::Degraded,
+            Some(ConnectionPhase::Reconnecting {
+                attempt: 1,
+                reason: "simulated outage".into()
+            })
+        )
     );
     assert_eq!(router.prices_down(), ["mock"]);
     let down = router

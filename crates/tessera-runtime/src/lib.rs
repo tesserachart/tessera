@@ -10,6 +10,7 @@ pub mod from_install_dir;
 pub mod from_nightly;
 pub mod r#gen;
 pub mod handover;
+pub mod health_log;
 pub mod layout;
 pub mod level_sources;
 pub mod lock;
@@ -908,6 +909,7 @@ impl Runtime {
             ui_dir: config.ui_dir.clone(),
             shutdown: shutdown_rx,
             next_conn: AtomicU64::new(0),
+            health_log: Default::default(),
             mcp,
             principals,
             mcp_clients,

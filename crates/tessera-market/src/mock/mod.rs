@@ -17,7 +17,7 @@ use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use tessera_core::capabilities::MarketCapabilities;
 use tessera_core::catalog::Catalog;
-use tessera_core::health::{HealthStatus, ProviderHealth, ProviderKind};
+use tessera_core::health::{ConnectionPhase, ProviderHealth, ProviderKind};
 use tessera_core::instrument::{
     AssetClass, ContractMonth, ContractSpec, ExchangeContract, Instrument, prev_quarterly,
 };
@@ -866,6 +866,19 @@ impl MockMarket {
         self.inner.logging_in.load(Ordering::Relaxed)
     }
 
+    fn phase(&self) -> ConnectionPhase {
+        if self.logging_in() {
+            ConnectionPhase::Connecting
+        } else if self.in_outage() {
+            ConnectionPhase::Reconnecting {
+                attempt: 1,
+                reason: "simulated outage".into(),
+            }
+        } else {
+            ConnectionPhase::Live
+        }
+    }
+
     fn logged_in(&self) -> Result<(), MarketError> {
         if self.logging_in() {
             return Err(MarketError::Unavailable(LOGGING_IN.into()));
@@ -1339,25 +1352,17 @@ impl MarketDataProvider for MockMarket {
     fn health(&self) -> ProviderHealth {
         let now = self.inner.config.clock.now();
         let last = Timestamp(self.inner.last_event.load(Ordering::Relaxed));
-        let (status, message) = if self.logging_in() {
-            (HealthStatus::Unknown, LOGGING_IN.to_owned())
-        } else if self.in_outage() {
-            (HealthStatus::Degraded, OUTAGE.to_owned())
-        } else {
-            (
-                HealthStatus::Ok,
-                format!("deterministic (seed {})", self.inner.config.seed),
-            )
-        };
+        let phase = self.phase();
         ProviderHealth {
             provider_id: self.id().to_owned(),
             kind: ProviderKind::MarketData,
             display_name: self.display_name().to_owned(),
-            status,
+            status: phase.status(),
             latency_ms: Some(0.0),
             last_message_at: Some(last),
-            message: Some(message),
-            connection: None,
+            message: (phase == ConnectionPhase::Live)
+                .then(|| format!("deterministic (seed {})", self.inner.config.seed)),
+            connection: Some(phase),
             accounts: None,
             checked_at: now,
         }

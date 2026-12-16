@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use tessera_core::capabilities::MarketCapabilities;
 use tessera_core::clock::{Clock, ManualClock};
-use tessera_core::health::{HealthStatus, ProviderHealth, ProviderKind};
+use tessera_core::health::{ConnectionPhase, HealthStatus, ProviderHealth, ProviderKind};
 use tessera_core::instrument::{AssetClass, ContractSpec, Instrument};
 use tessera_core::market::{AggressorSource, Quote, Trade};
 use tessera_core::session::SessionCalendar;
@@ -2014,8 +2014,25 @@ struct Drops {
     market: MockMarket,
     clock: Arc<ManualClock>,
     up: Arc<tokio::sync::watch::Sender<bool>>,
-    quiet: Arc<tokio::sync::watch::Sender<bool>>,
+    quiet: Arc<tokio::sync::watch::Sender<Hush>>,
     opened: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[derive(Clone, PartialEq)]
+enum Hush {
+    Nothing,
+    Everything,
+    Only(InstrumentId),
+}
+
+impl Hush {
+    fn covers(&self, ids: &[InstrumentId]) -> bool {
+        match self {
+            Hush::Nothing => false,
+            Hush::Everything => true,
+            Hush::Only(id) => ids.contains(id),
+        }
+    }
 }
 
 impl Drops {
@@ -2024,7 +2041,7 @@ impl Drops {
             market,
             clock,
             up: Arc::new(tokio::sync::watch::channel(true).0),
-            quiet: Arc::new(tokio::sync::watch::channel(false).0),
+            quiet: Arc::new(tokio::sync::watch::channel(Hush::Nothing).0),
             opened: Arc::default(),
         }
     }
@@ -2039,11 +2056,20 @@ impl Drops {
     }
 
     fn silence(&self, silent: bool) {
-        self.quiet.send_replace(silent);
+        self.quiet.send_replace(if silent {
+            Hush::Everything
+        } else {
+            Hush::Nothing
+        });
+    }
+
+    fn hush(&self, id: &InstrumentId) {
+        self.quiet.send_replace(Hush::Only(id.clone()));
     }
 
     fn live<T: Send + 'static>(
         &self,
+        ids: &[InstrumentId],
         stream: MarketStream<T>,
         since: Timestamp,
         at: impl Fn(&T) -> Timestamp + Send + 'static,
@@ -2055,13 +2081,14 @@ impl Drops {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut up = self.up.subscribe();
         let quiet = self.quiet.subscribe();
+        let ids = ids.to_vec();
         let dropped = async move {
             let _ = up.wait_for(|up| !up).await;
         };
         Ok(stream
             .take_until(dropped)
             .filter_map(move |x| {
-                let out = (!*quiet.borrow() && at(&x) >= since).then_some(x);
+                let out = (!quiet.borrow().covers(&ids) && at(&x) >= since).then_some(x);
                 futures::future::ready(out)
             })
             .boxed())
@@ -2119,14 +2146,20 @@ impl MarketDataProvider for Drops {
         self.market.quote(i).await
     }
     fn subscribe_quotes(&self, ids: &[InstrumentId]) -> Result<MarketStream<Quote>, MarketError> {
-        self.live(self.market.subscribe_quotes(ids)?, self.clock.now(), |q| {
-            q.ts
-        })
+        self.live(
+            ids,
+            self.market.subscribe_quotes(ids)?,
+            self.clock.now(),
+            |q| q.ts,
+        )
     }
     fn subscribe_trades(&self, ids: &[InstrumentId]) -> Result<MarketStream<Trade>, MarketError> {
-        self.live(self.market.subscribe_trades(ids)?, self.clock.now(), |t| {
-            t.ts
-        })
+        self.live(
+            ids,
+            self.market.subscribe_trades(ids)?,
+            self.clock.now(),
+            |t| t.ts,
+        )
     }
     fn subscribe_bars(
         &self,
@@ -2134,6 +2167,7 @@ impl MarketDataProvider for Drops {
         tf: Timeframe,
     ) -> Result<MarketStream<LiveBar>, MarketError> {
         self.live(
+            std::slice::from_ref(i),
             self.market.subscribe_bars(i, tf)?,
             minute_of(self.clock.now()),
             |b| b.bar.t,
@@ -2206,10 +2240,83 @@ async fn the_daily_break_is_a_closed_market_not_a_lost_connection() {
 
     drops.silence(true);
     run(40).await;
-    assert_eq!(
-        hub.health(&drops).status,
-        HealthStatus::Degraded,
+    assert!(
+        matches!(
+            hub.health(&drops).connection,
+            Some(ConnectionPhase::Reconnecting { .. })
+        ),
         "with the market open, silence is still a lost connection"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_quiet_symbol_is_said_in_words_while_the_connection_stays_live() {
+    let d = desk(73);
+    let (nq, es) = (id("NQZ6.CME"), id("ESZ6.CME"));
+    let drops = Drops::new(d.market.clone(), Arc::clone(&d.clock));
+    let router = MarketRouter::new();
+    router.add(Arc::new(drops.clone())).unwrap();
+    let hub = MarketHub::new(Arc::clone(&router), Arc::clone(&d.bus));
+    hub.set_linger(Duration::ZERO);
+    let _nq = hub.acquire(PumpKey::Quotes(nq.clone())).unwrap();
+    let _es = hub.acquire(PumpKey::Quotes(es.clone())).unwrap();
+    let run = async |seconds: usize| {
+        for _ in 0..seconds {
+            d.clock.advance(NANOS_PER_SEC);
+            d.market.advance(d.clock.now());
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    };
+
+    run(60).await;
+    assert_eq!(hub.health(&drops).status, HealthStatus::Ok);
+
+    drops.hush(&es);
+    run(40).await;
+    let quiet = hub.health(&drops);
+    assert_eq!(
+        (quiet.status, quiet.connection),
+        (HealthStatus::Degraded, Some(ConnectionPhase::Live)),
+        "NQ still ticks, so the connection is live"
+    );
+    assert!(
+        quiet
+            .message
+            .as_deref()
+            .is_some_and(|m| m.starts_with("No prices from ESZ6.CME for ")),
+        "{:?}",
+        quiet.message
+    );
+
+    hub.begin_fill("drops");
+    let filling = hub.health(&drops);
+    assert_eq!(filling.connection, Some(ConnectionPhase::Live));
+    assert!(
+        filling
+            .message
+            .as_deref()
+            .is_some_and(|m| m.ends_with("Reconnected. Filling the gap.")),
+        "{:?}",
+        filling.message
+    );
+    hub.end_fill("drops");
+
+    drops.silence(true);
+    run(40).await;
+    assert!(
+        matches!(
+            hub.health(&drops).connection,
+            Some(ConnectionPhase::Reconnecting { .. })
+        ),
+        "every symbol silent at once is the connection"
+    );
+
+    drops.silence(false);
+    run(5).await;
+    let back = hub.health(&drops);
+    assert_eq!(
+        (back.status, back.connection),
+        (HealthStatus::Ok, Some(ConnectionPhase::Live))
     );
 }
 
@@ -2252,17 +2359,15 @@ async fn a_socket_that_goes_silent_without_closing_is_lost_at_once_and_its_hole_
     tokio::time::sleep(Duration::from_secs(31)).await;
     let lost = hub.health(&drops);
     assert_eq!(
-        lost.status,
-        HealthStatus::Degraded,
+        (lost.status, lost.connection),
+        (
+            HealthStatus::Degraded,
+            Some(ConnectionPhase::Reconnecting {
+                attempt: 1,
+                reason: "no data for 31 seconds".into()
+            })
+        ),
         "silence is a lost connection"
-    );
-    assert!(
-        lost.message
-            .as_deref()
-            .unwrap_or_default()
-            .contains("No data"),
-        "{:?}",
-        lost.message
     );
 
     drops.silence(false);
@@ -2277,9 +2382,9 @@ async fn a_socket_that_goes_silent_without_closing_is_lost_at_once_and_its_hole_
     hub.begin_fill("drops");
     let lining = hub.health(&drops);
     assert_eq!(
-        lining.status,
-        HealthStatus::Degraded,
-        "the connection stays lost while the hole is filled"
+        (lining.status, lining.connection),
+        (HealthStatus::Degraded, Some(ConnectionPhase::Live)),
+        "filling the hole is shown, but the connection is back"
     );
     assert!(
         lining

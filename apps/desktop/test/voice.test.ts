@@ -3,6 +3,7 @@ import { existsSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type {
   AccountUpdate,
+  ConnectionPhase,
   LimitsStatus,
   Order,
   OrderRole,
@@ -352,36 +353,88 @@ function provider(
   return providerHealth({ providerId: id, kind, status });
 }
 
+function login(connection: ConnectionPhase, over: Partial<ProviderHealth> = {}): ProviderHealth {
+  const status: Record<ConnectionPhase['state'], ProviderHealth['status']> = {
+    stopped: 'disconnected',
+    connecting: 'unknown',
+    live: 'ok',
+    reconnecting: 'degraded',
+    waiting: 'degraded',
+    logged_out: 'down',
+    taken_over: 'down',
+    refused: 'down',
+    unreachable: 'down',
+  };
+  return providerHealth({ providerId: 'rithmic', status: status[connection.state], connection, ...over });
+}
+
+const LIVE: ConnectionPhase = { state: 'live' };
+const dropped = (attempt: number): ConnectionPhase => ({ state: 'reconnecting', attempt, reason: 'connection closed' });
+
 describe('a connection’s line', () => {
-  it('is lost once when a working one drops, and restored when it is back', () => {
+  it('is lost the moment a live login drops, and restored when it is live again', () => {
     const t = new ConnectionSoundTracker();
     t.activate();
-    expect(t.see([provider('rithmic', 'unknown'), provider('paper', 'ok')], 0)).toBeNull();
-    expect(t.see([provider('rithmic', 'ok'), provider('paper', 'ok')], 1)).toBeNull();
-    expect(t.see([provider('rithmic', 'degraded'), provider('paper', 'ok')], 2)).toBe('connection_lost');
-    expect(t.see([provider('rithmic', 'degraded'), provider('paper', 'ok')], 3)).toBeNull();
-    expect(t.see([provider('rithmic', 'down'), provider('paper', 'ok')], 4)).toBeNull();
-    expect(t.see([provider('rithmic', 'ok'), provider('paper', 'ok')], 5)).toBe('connection_restored');
-    expect(t.see([provider('rithmic', 'ok'), provider('paper', 'ok')], 6)).toBeNull();
+    expect(t.see([login({ state: 'connecting' }), provider('paper', 'ok')], 0)).toBeNull();
+    expect(t.see([login(LIVE), provider('paper', 'ok')], 1)).toBeNull();
+    expect(t.see([login(dropped(1)), provider('paper', 'ok')], 2)).toBe('connection_lost');
+    expect(t.see([login(dropped(2)), provider('paper', 'ok')], 3)).toBeNull();
+    expect(t.see([login({ state: 'unreachable', reason: 'timed out' }), provider('paper', 'ok')], 4)).toBeNull();
+    expect(t.see([login(LIVE), provider('paper', 'ok')], 5)).toBe('connection_restored');
+    expect(t.see([login(LIVE), provider('paper', 'ok')], 6)).toBeNull();
+  });
+
+  it('is nothing while a live login only has late or partial data, which its words say', () => {
+    const t = new ConnectionSoundTracker();
+    t.activate();
+    t.see([login(LIVE)], 1);
+    const late = [
+      'No prices from MNQH7.CME for 35 seconds.',
+      'Reconnected. Filling the gap.',
+      'No depth for NQZ6.CME: no market depth permission.',
+      'Rithmic refused history for this login. Prices stay live; charts show only what is saved.',
+    ];
+    late.forEach((message, i) => {
+      expect(t.see([login(LIVE, { status: 'degraded', message })], 2 + i * 2)).toBeNull();
+      expect(t.see([login(LIVE)], 3 + i * 2)).toBeNull();
+    });
+  });
+
+  it('is lost when a login’s accounts drop while its prices stay live', () => {
+    const t = new ConnectionSoundTracker();
+    t.activate();
+    t.see([login(LIVE)], 1);
+    expect(t.see([login(LIVE, { status: 'degraded', accounts: dropped(1) })], 2)).toBe('connection_lost');
+    expect(t.see([login(LIVE)], 3)).toBe('connection_restored');
+  });
+
+  it('is lost for a connection with no login only once it is down', () => {
+    const t = new ConnectionSoundTracker();
+    t.activate();
+    t.see([provider('feed', 'ok', 'market_data')], 1);
+    expect(t.see([provider('feed', 'degraded', 'market_data')], 2)).toBeNull();
+    expect(t.see([provider('feed', 'down', 'market_data')], 3)).toBe('connection_lost');
+    expect(t.see([provider('feed', 'ok', 'market_data')], 4)).toBe('connection_restored');
   });
 
   it('is nothing for a connection the user stopped, an agent, or one removed', () => {
     const t = new ConnectionSoundTracker();
     t.activate();
-    t.see([provider('rithmic', 'ok'), provider('codex', 'ok', 'agent')], 1);
-    expect(t.see([provider('rithmic', 'disconnected'), provider('codex', 'down', 'agent')], 2)).toBeNull();
-    expect(t.see([provider('rithmic', 'ok')], 3)).toBeNull();
+    t.see([login(LIVE), provider('codex', 'ok', 'agent')], 1);
+    expect(t.see([login({ state: 'stopped' }), provider('codex', 'down', 'agent')], 2)).toBeNull();
+    expect(t.see([login(LIVE)], 3)).toBeNull();
     expect(t.see([], 4)).toBeNull();
-    expect(t.see([provider('rithmic', 'ok')], 5)).toBeNull();
+    expect(t.see([login(LIVE)], 5)).toBeNull();
   });
 
   it('says two dropping at once as one, and nothing before it is live', () => {
     const t = new ConnectionSoundTracker();
-    t.see([provider('a', 'ok'), provider('b', 'ok', 'market_data')], 1);
-    expect(t.see([provider('a', 'down'), provider('b', 'ok', 'market_data')], 2)).toBeNull();
+    const both = (a: ProviderHealth['status'], b: ConnectionPhase) => [provider('a', a), login(b)];
+    t.see(both('ok', LIVE), 1);
+    expect(t.see(both('down', dropped(1)), 2)).toBeNull();
     t.activate();
-    expect(t.see([provider('a', 'ok'), provider('b', 'ok', 'market_data')], 3)).toBeNull();
-    expect(t.see([provider('a', 'down'), provider('b', 'degraded', 'market_data')], 4)).toBe('connection_lost');
+    expect(t.see(both('ok', LIVE), 3)).toBeNull();
+    expect(t.see(both('down', dropped(1)), 4)).toBe('connection_lost');
   });
 });
 
