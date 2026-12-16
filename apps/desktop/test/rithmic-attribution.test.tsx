@@ -1,6 +1,6 @@
 import type { ConnectionInfo, HealthStatus, ProviderHealth } from '@tessera/protocol';
 import { TooltipProvider } from '@tessera/ui';
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { connectionRows, rithmicLive } from '../src/accounts/connections.ts';
 import { patch, read } from '../src/app/store.ts';
@@ -10,6 +10,7 @@ import { areaStore } from '../src/areas/store.ts';
 import { RithmicMarks } from '../src/shell/RithmicMarks.tsx';
 import { EMPTY_SHELL_DATA, ShellDataContext } from '../src/shell/shellData.ts';
 import { uiStore } from '../src/state/ui.ts';
+import { setThemeSettings } from '../src/theme/store.ts';
 import { connectionInfo, providerHealth } from './support/providers.ts';
 import { answeringClient, seedTools, setTestServices, TestRuntime } from './support/runtime.tsx';
 
@@ -100,6 +101,22 @@ describe('the Rithmic and OMNE marks', () => {
         .map((i) => i.getAttribute('alt')),
     ).toEqual(MARKS);
     expect(screen.queryByRole('button')).toBeNull();
+  });
+
+  it("use Rithmic's grey artwork on the dark theme and its black artwork on the light theme", () => {
+    const files = () => screen.queryAllByRole('img').map((i) => i.getAttribute('src')?.split('/').pop()?.split('?')[0]);
+    try {
+      setThemeSettings({ active: { preset: 'tessera' } });
+      mount([health('rithmic-apex', 'ok')], true);
+      expect(files()).toEqual(['TradingPlatformByRithmic-Gray-HiRes.png', 'pbo-grey.svg']);
+      expect(shown()).toEqual(MARKS);
+
+      act(() => setThemeSettings({ active: { preset: 'tessera-light' } }));
+      expect(files()).toEqual(['TradingPlatformByRithmic-Black-HiRes.png', 'pbo_verysmall_black.png']);
+      expect(shown()).toEqual(MARKS);
+    } finally {
+      act(() => setThemeSettings({ active: {} }));
+    }
   });
 });
 
