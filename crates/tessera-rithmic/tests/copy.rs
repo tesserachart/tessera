@@ -26,7 +26,7 @@ use tessera_core::clock::SystemClock;
 use tessera_core::ids::AccountId;
 use tessera_core::limits::LockSpan;
 use tessera_core::money::Qty;
-use tessera_core::orders::{OrderType, Side};
+use tessera_core::orders::{OrderStatus, OrderType, Side};
 use tessera_core::settle::{settle, settle_async};
 use tessera_core::{Origin, SharedClock, Timestamp};
 use tessera_market::{MarketDataProvider, MarketRouter};
@@ -65,7 +65,12 @@ struct Took {
     qty: i32,
 }
 
-type Waiting = (String, String, RequestNewOrder);
+struct Waiting {
+    account: String,
+    basket: String,
+    order: RequestNewOrder,
+    shown: bool,
+}
 
 #[derive(Clone)]
 struct Gateway {
@@ -120,20 +125,28 @@ impl Gateway {
         *self.slow.lock() = Some(account.to_owned());
     }
 
-    fn release(&self) {
-        let waiting = self.held.lock().take().unwrap_or_default();
-        *self.slow.lock() = None;
-        for (account, basket, r) in waiting {
-            let (frames, pnl) = self.filled(&account, &basket, &r);
-            for f in frames {
-                let _ = self.fills.send(f);
-            }
-            let _ = self.pnl.send(pnl);
+    fn show_positions(&self) {
+        let mut held = self.held.lock();
+        for w in held.iter_mut().flatten().filter(|w| !w.shown) {
+            w.shown = true;
+            let _ = self.pnl.send(self.moved(&w.account, &w.order));
         }
     }
 
-    fn filled(&self, account: &str, basket: &str, r: &RequestNewOrder) -> (Vec<Message>, Message) {
-        let side = r.transaction_type.unwrap_or(1);
+    fn release(&self) {
+        let waiting = self.held.lock().take().unwrap_or_default();
+        *self.slow.lock() = None;
+        for w in waiting {
+            for f in self.fill_frames(&w.account, &w.basket, &w.order) {
+                let _ = self.fills.send(f);
+            }
+            if !w.shown {
+                let _ = self.pnl.send(self.moved(&w.account, &w.order));
+            }
+        }
+    }
+
+    fn fill_frames(&self, account: &str, basket: &str, r: &RequestNewOrder) -> Vec<Message> {
         let qty = r.quantity.unwrap_or(0);
         let fill = frame(&msg!(ExchangeOrderNotification {
             template_id: 352,
@@ -145,7 +158,7 @@ impl Gateway {
             fill_id: Some(format!("F-{basket}")),
             symbol: r.symbol.clone(),
             exchange: Some("CME".into()),
-            transaction_type: Some(side),
+            transaction_type: Some(r.transaction_type.unwrap_or(1)),
             fill_price: Some(20_000.0),
             fill_size: Some(qty),
             source_ssboe: Some(1_791_390_000),
@@ -156,13 +169,22 @@ impl Gateway {
         done.total_fill_size = Some(qty);
         done.total_unfilled_size = Some(0);
         done.avg_fill_price = Some(20_000.0);
+        vec![fill, frame(&done)]
+    }
+
+    fn moved(&self, account: &str, r: &RequestNewOrder) -> Message {
+        let qty = r.quantity.unwrap_or(0);
         let net = {
             let mut n = self.net.lock();
             let e = n.entry(account.to_owned()).or_default();
-            *e += if side == 1 { qty } else { -qty };
+            *e += if r.transaction_type.unwrap_or(1) == 1 {
+                qty
+            } else {
+                -qty
+            };
             *e
         };
-        let pnl = frame(&msg!(InstrumentPnLPositionUpdate {
+        frame(&msg!(InstrumentPnLPositionUpdate {
             template_id: 450,
             fcm_id: Some(FCM.into()),
             ib_id: Some(IB.into()),
@@ -172,8 +194,7 @@ impl Gateway {
             net_quantity: Some(net),
             avg_open_fill_price: Some(20_000.0),
             ssboe: Some(1_791_390_000),
-        }));
-        (vec![fill, frame(&done)], pnl)
+        }))
     }
 
     fn notification(
@@ -443,12 +464,16 @@ impl Gateway {
                             let held = slow && self.held.lock().is_some();
                             if held {
                                 if let Some(waiting) = self.held.lock().as_mut() {
-                                    waiting.push((account, basket, r));
+                                    waiting.push(Waiting {
+                                        account,
+                                        basket,
+                                        order: r,
+                                        shown: false,
+                                    });
                                 }
                             } else {
-                                let (frames, pnl) = self.filled(&account, &basket, &r);
-                                out.extend(frames);
-                                let _ = self.pnl.send(pnl);
+                                out.extend(self.fill_frames(&account, &basket, &r));
+                                let _ = self.pnl.send(self.moved(&account, &r));
                             }
                         }
                     }
@@ -630,6 +655,23 @@ async fn holds(broker: &RithmicBroker, account: &AccountId, want: i64) {
     .await;
 }
 
+async fn fill_reported(broker: &RithmicBroker, account: &AccountId) {
+    settle_async(
+        &format!("every order to {account} reported filled"),
+        || async {
+            broker
+                .orders(account)
+                .await
+                .unwrap_or_default()
+                .iter()
+                .map(|o| o.status)
+                .collect::<Vec<_>>()
+        },
+        |statuses| statuses.iter().all(|s| *s == OrderStatus::Filled),
+    )
+    .await;
+}
+
 async fn becomes(service: &OrdersService, follower: &AccountId, want: SyncState) {
     settle_async(
         &format!("{follower} {want:?}"),
@@ -795,7 +837,17 @@ async fn a_resync_sends_nothing_while_an_order_to_the_contract_has_not_filled() 
         "{resynced:?}"
     );
     assert_eq!(gw.took_by(f), 2, "{:?}", gw.took());
+    gw.show_positions();
+    holds(&broker, follower, 2).await;
+    let shown_before_filled = service.copy_resync(&ctx, &resync).await.unwrap();
+    assert_eq!(
+        shown_before_filled.report.results[0].text,
+        "an order is on its way there; resync once it fills",
+        "the position shows the copy before its fill is reported: {shown_before_filled:?}"
+    );
+    assert_eq!(gw.took_by(f), 2, "{:?}", gw.took());
     gw.release();
+    fill_reported(&broker, follower).await;
     holds(&broker, follower, 2).await;
     let last = service.copy_resync(&ctx, &resync).await.unwrap();
     assert_eq!(
