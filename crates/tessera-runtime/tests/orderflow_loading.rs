@@ -944,6 +944,58 @@ async fn closing_the_order_flow_chart_mid_load_and_reopening_never_asks_a_range_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_composite_asks_its_finished_sessions_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let replays = ReplayLog::default();
+    let h = start_serving(
+        &dir.path().join("data"),
+        &Secrets::in_memory(),
+        Serves {
+            replay_pause: THROTTLED,
+            replays: replays.clone(),
+            ..Serves::default()
+        },
+    )
+    .await;
+    let inv = h.state.invoker.clone();
+    connect(&inv).await;
+    let composite = settled_answer(
+        &inv,
+        "market.get_volume_profile",
+        &json!({"instrument": "NQ", "mode": "composite", "period": "session", "count": 5}),
+    )
+    .await;
+    assert_eq!(
+        composite["loaded"],
+        json!({"sessions": 5, "held": 5, "refused": false}),
+        "{composite}"
+    );
+    let calendar = SessionCalendar::CmeEquityIndex;
+    let sessions_in = |from: i64, to: i64| {
+        by_trade_date(calendar, Span::new(from, to))
+            .into_iter()
+            .filter(|(date, part)| {
+                calendar
+                    .session(*date)
+                    .is_some_and(|s| part.start <= s.open.0 && s.close.0 <= part.end)
+            })
+            .count()
+    };
+    let asked = replays.asked_minutes();
+    assert!(
+        asked.len() <= 3,
+        "five sessions, one still trading, take at most three asks: {asked:?}"
+    );
+    assert!(
+        asked
+            .iter()
+            .any(|(_, from, to)| sessions_in(*from, *to) >= 3),
+        "finished sessions share one ask: {asked:?}"
+    );
+    h.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_profile_asked_to_wait_answers_once_a_session_is_whole() {
     let dir = tempfile::tempdir().unwrap();
     let secrets = Secrets::in_memory();

@@ -1,5 +1,5 @@
 {
-  "commit": "0bb0b9a",
+  "commit": "78402cd",
   "date": "2026-12-16",
   "setup": {
     "instrument": "NQ",
@@ -16,29 +16,66 @@
   "sheet": {
     "cold": {
       "bars": {
-        "drawn": 6008,
-        "settled": 6008,
-        "refines": 0
+        "drawn": 2682,
+        "whole": 2682,
+        "settled": 15812,
+        "refines": 1
       },
       "footprint": {
-        "drawn": 6008,
-        "settled": 13449,
+        "drawn": 2682,
+        "whole": 11871,
+        "settled": 11871,
         "refines": 2
       },
       "vp": {
-        "drawn": 11427,
-        "settled": 15973,
-        "refines": 2
+        "drawn": 10648,
+        "whole": 13994,
+        "settled": 15812,
+        "refines": 3
       },
       "cvd": {
-        "drawn": 6008,
-        "settled": 11724,
+        "drawn": 2682,
+        "whole": 10610,
+        "settled": 10610,
         "refines": 2
       },
       "vwap": {
-        "drawn": 6008,
-        "settled": 11724,
-        "refines": 3
+        "drawn": 2682,
+        "whole": 2682,
+        "settled": 10610,
+        "refines": 2
+      }
+    },
+    "warm": {
+      "bars": {
+        "drawn": 2425,
+        "whole": 2425,
+        "settled": 2475,
+        "refines": 0
+      },
+      "footprint": {
+        "drawn": 2425,
+        "whole": 2657,
+        "settled": 2657,
+        "refines": 1
+      },
+      "vp": {
+        "drawn": 2425,
+        "whole": 2425,
+        "settled": 2475,
+        "refines": 0
+      },
+      "cvd": {
+        "drawn": 2425,
+        "whole": 2657,
+        "settled": 2657,
+        "refines": 1
+      },
+      "vwap": {
+        "drawn": 2425,
+        "whole": 2425,
+        "settled": 2657,
+        "refines": 1
       }
     }
   }

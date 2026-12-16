@@ -1,5 +1,5 @@
 {
-  "commit": "0bb0b9a",
+  "commit": "78402cd",
   "date": "2026-12-16",
   "setup": {
     "instrument": "NQ",
@@ -27,13 +27,29 @@
   "sheet": {
     "cold": {
       "bars": {
-        "drawn": 6003,
-        "settled": 6003,
+        "drawn": 2699,
+        "whole": 2699,
+        "settled": 2699,
         "refines": 0
       },
       "vp": {
-        "drawn": 23428,
-        "settled": 24578,
+        "drawn": 18374,
+        "whole": 18374,
+        "settled": 18407,
+        "refines": 0
+      }
+    },
+    "warm": {
+      "bars": {
+        "drawn": 2489,
+        "whole": 2489,
+        "settled": 5361,
+        "refines": 2
+      },
+      "vp": {
+        "drawn": 2489,
+        "whole": 2489,
+        "settled": 5310,
         "refines": 1
       }
     }

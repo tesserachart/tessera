@@ -1,9 +1,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use chrono::NaiveDate;
 use parking_lot::Mutex;
 use tessera_core::market::Trade;
 use tessera_core::profile_minute::{ProfileMinute, minute_after, minute_of};
+use tessera_core::session::SessionCalendar;
 use tessera_core::{InstrumentId, Timestamp};
 use tessera_store::ticks::{Span, holes};
 
@@ -30,10 +32,49 @@ impl MinuteFills {
     }
 }
 
+pub const SESSIONS_PER_MINUTE_ASK: usize = 5;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Lane {
     Studies,
     Behind,
+}
+
+impl Lane {
+    fn sessions_per_ask(self) -> usize {
+        match self {
+            Lane::Studies => SESSIONS_PER_MINUTE_ASK,
+            Lane::Behind => 1,
+        }
+    }
+}
+
+fn holds_its_whole_session(calendar: SessionCalendar, date: NaiveDate, part: Span) -> bool {
+    calendar
+        .session(date)
+        .is_some_and(|s| part.start <= s.open.0 && s.close.0 <= part.end)
+}
+
+fn next_ask(pool: &[Span], calendar: SessionCalendar, sessions: usize) -> Option<Span> {
+    let mut parts: Vec<(NaiveDate, Span)> = pool
+        .iter()
+        .flat_map(|s| by_trade_date(calendar, *s))
+        .collect();
+    parts.sort_by_key(|(_, p)| std::cmp::Reverse(p.end));
+    let mut parts = parts.into_iter();
+    let (mut date, mut ask) = parts.next()?;
+    if !holds_its_whole_session(calendar, date, ask) {
+        return Some(ask);
+    }
+    for (older, part) in parts.take(sessions.saturating_sub(1)) {
+        if older != calendar.prev_trade_date(date)
+            || !holds_its_whole_session(calendar, older, part)
+        {
+            break;
+        }
+        (date, ask.start) = (older, part.start);
+    }
+    Some(ask)
 }
 
 #[derive(Debug, Default)]
@@ -152,22 +193,15 @@ impl Fill {
         lane(&self.studies, &self.wanted) || lane(&self.back, &self.behind)
     }
 
-    fn next(
-        &mut self,
-        lane: Lane,
-        calendar: tessera_core::session::SessionCalendar,
-    ) -> Option<Span> {
+    fn next(&mut self, lane: Lane, calendar: SessionCalendar) -> Option<Span> {
         let pool = match lane {
             Lane::Studies => &self.wanted,
             Lane::Behind => &self.behind,
         };
-        let Some(newest) = pool.iter().copied().max_by_key(|s| s.end) else {
+        let Some(chunk) = next_ask(pool, calendar, lane.sessions_per_ask()) else {
             self.asking(lane).running = false;
             return None;
         };
-        let chunk = by_trade_date(calendar, newest)
-            .last()
-            .map_or(newest, |(_, part)| *part);
         self.wanted = minus(&self.wanted, &[chunk]);
         self.behind = minus(&self.behind, &[chunk]);
         self.asking(lane).chunk = Some(chunk);
@@ -440,8 +474,20 @@ async fn run_fill(
             return;
         };
         for part in unsaved_minutes(disk, chunk).await {
-            let covered_to = ask_minutes(router, disk, id, (&fill, lane), part).await;
-            fill.lock().answered(part, covered_to);
+            let answer = ask_minutes(router, disk, id, (&fill, lane), part).await;
+            let alone = match &answer {
+                Err(_) => each_trade_date_newest_first(disk.calendar, part),
+                Ok(_) => Vec::new(),
+            };
+            if alone.is_empty() {
+                took(&fill, disk.calendar, id, part, answer);
+                continue;
+            }
+            tracing::info!(%id, dates = alone.len(), "the connection gave no volume-profile minutes for several sessions in one ask; asking each on its own");
+            for date in alone {
+                let answer = ask_minutes(router, disk, id, (&fill, lane), date).await;
+                took(&fill, disk.calendar, id, date, answer);
+            }
         }
         fill.lock().done_asking(lane);
         if let Some(f) = flows.lock().get(id) {
@@ -464,13 +510,37 @@ async fn unsaved_minutes(disk: &Disk, chunk: Span) -> Vec<Span> {
     }
 }
 
+fn each_trade_date_newest_first(calendar: SessionCalendar, part: Span) -> Vec<Span> {
+    let dates = by_trade_date(calendar, part);
+    if dates.len() < 2 {
+        return Vec::new();
+    }
+    dates.into_iter().rev().map(|(_, piece)| piece).collect()
+}
+
+fn took(
+    fill: &Mutex<Fill>,
+    calendar: SessionCalendar,
+    id: &InstrumentId,
+    part: Span,
+    answer: Result<i64, MarketError>,
+) {
+    let mut fill = fill.lock();
+    let covered_to = answer.unwrap_or_else(|e| {
+        tracing::info!(%id, error = %e, "the connection gave no volume-profile minutes; that trade date reads from prints");
+        fill.unanswered(part, calendar);
+        part.start
+    });
+    fill.answered(part, covered_to);
+}
+
 async fn ask_minutes(
     router: &Arc<MarketRouter>,
     disk: &Disk,
     id: &InstrumentId,
     (fill, lane): (&Arc<Mutex<Fill>>, Lane),
     part: Span,
-) -> i64 {
+) -> Result<i64, MarketError> {
     let req = TradesRequest {
         instrument: id.clone(),
         from: Some(Timestamp(part.start)),
@@ -482,33 +552,24 @@ async fn ask_minutes(
         p.replay_profile_minutes(req.clone()).await
     });
     let waiting = Arc::clone(fill);
-    let answer = line::ranked(Arc::new(move || waiting.lock().rank(lane)), ask).await;
-    match answer {
-        Ok(minutes) => {
-            let covered_to = fill.lock().published(part, &minutes);
-            let covered = Span::new(part.start, covered_to);
-            let d = disk.clone();
-            let saved = tokio::task::spawn_blocking(move || {
-                for (date, piece) in by_trade_date(d.calendar, covered) {
-                    d.saved
-                        .store()
-                        .write_minutes(d.contract.key(), date, &minutes, piece)?;
-                }
-                Ok::<(), tessera_store::StoreError>(())
-            })
-            .await;
-            match saved {
-                Ok(Ok(())) => covered_to,
-                other => {
-                    tracing::warn!(%id, ?other, "volume-profile minutes were not saved");
-                    part.start
-                }
-            }
+    let minutes = line::ranked(Arc::new(move || waiting.lock().rank(lane)), ask).await?;
+    let covered_to = fill.lock().published(part, &minutes);
+    let covered = Span::new(part.start, covered_to);
+    let d = disk.clone();
+    let saved = tokio::task::spawn_blocking(move || {
+        for (date, piece) in by_trade_date(d.calendar, covered) {
+            d.saved
+                .store()
+                .write_minutes(d.contract.key(), date, &minutes, piece)?;
         }
-        Err(e) => {
-            tracing::info!(%id, error = %e, "the connection gave no volume-profile minutes; that trade date reads from prints");
-            fill.lock().unanswered(part, disk.calendar);
-            part.start
+        Ok::<(), tessera_store::StoreError>(())
+    })
+    .await;
+    match saved {
+        Ok(Ok(())) => Ok(covered_to),
+        other => {
+            tracing::warn!(%id, ?other, "volume-profile minutes were not saved");
+            Ok(part.start)
         }
     }
 }
@@ -678,6 +739,123 @@ mod tests {
             fill.want(&[day], Priority::Background),
             None,
             "already wanted in front"
+        );
+    }
+
+    fn session_of(date: &str) -> Span {
+        let s = CAL
+            .session(NaiveDate::parse_from_str(date, "%Y-%m-%d").unwrap())
+            .unwrap();
+        Span::new(s.open.0, s.close.0)
+    }
+
+    fn asks(fill: &mut Fill, lane: Lane) -> Vec<Span> {
+        let mut out = Vec::new();
+        while let Some(chunk) = fill.next(lane, CAL) {
+            fill.answered(chunk, chunk.end);
+            fill.done_asking(lane);
+            out.push(chunk);
+        }
+        out
+    }
+
+    #[test]
+    fn a_study_asks_its_finished_sessions_together_after_the_one_still_trading() {
+        let mut fill = Fill::default();
+        let now = at("2026-10-07T11:00:00-04:00").0;
+        let trading = Span::new(session_of("2026-10-07").start, now);
+        let finished = ["2026-10-01", "2026-10-02", "2026-10-05", "2026-10-06"].map(session_of);
+        fill.want(&finished, Priority::Foreground);
+        fill.want(&[trading], Priority::Foreground);
+        assert_eq!(
+            asks(&mut fill, Lane::Studies),
+            vec![trading, Span::new(finished[0].start, finished[3].end)],
+            "the session on screen alone, then the four before it in one ask across the weekend"
+        );
+    }
+
+    #[test]
+    fn one_ask_holds_at_most_its_share_of_finished_sessions() {
+        let mut fill = Fill::default();
+        let finished = [
+            "2026-09-28",
+            "2026-09-29",
+            "2026-09-30",
+            "2026-10-01",
+            "2026-10-02",
+            "2026-10-05",
+            "2026-10-06",
+        ]
+        .map(session_of);
+        fill.want(&finished, Priority::Foreground);
+        assert_eq!(
+            asks(&mut fill, Lane::Studies),
+            vec![
+                Span::new(finished[2].start, finished[6].end),
+                Span::new(finished[0].start, finished[1].end),
+            ]
+        );
+        assert_eq!(SESSIONS_PER_MINUTE_ASK, 5);
+    }
+
+    #[test]
+    fn sessions_asked_together_and_left_unanswered_are_asked_alone_and_only_a_silent_one_reads_from_prints()
+     {
+        let fill = Mutex::new(Fill::default());
+        let id = InstrumentId::new("NQZ6.CME").unwrap();
+        let finished = ["2026-10-01", "2026-10-02", "2026-10-05"].map(session_of);
+        fill.lock().want(&finished, Priority::Foreground);
+        let together = fill.lock().next(Lane::Studies, CAL).unwrap();
+        assert_eq!(together, Span::new(finished[0].start, finished[2].end));
+        let alone = each_trade_date_newest_first(CAL, together);
+        assert_eq!(alone.len(), 3);
+        for (date, session) in alone.iter().zip(finished.iter().rev()) {
+            assert!(date.start <= session.start && session.end <= date.end);
+        }
+        took(&fill, CAL, &id, alone[0], Ok(alone[0].end));
+        let silent = Err(MarketError::Unavailable("no answer".into()));
+        took(&fill, CAL, &id, alone[1], silent);
+        took(&fill, CAL, &id, alone[2], Ok(alone[2].end));
+        let mut fill = fill.into_inner();
+        fill.done_asking(Lane::Studies);
+        let prints = fill.ticks_only();
+        let overlaps = |s: Span| prints.iter().any(|p| p.start < s.end && s.start < p.end);
+        assert!(
+            prints
+                .iter()
+                .any(|p| p.start <= finished[1].start && finished[1].end <= p.end)
+        );
+        assert!(
+            !overlaps(finished[0]) && !overlaps(finished[2]),
+            "only the session left unanswered on its own reads from prints: {prints:?}"
+        );
+        assert_eq!(fill.next(Lane::Studies, CAL), None);
+        assert!(
+            each_trade_date_newest_first(CAL, finished[1]).is_empty(),
+            "a single session left unanswered goes straight to prints"
+        );
+    }
+
+    #[test]
+    fn sessions_with_one_between_them_not_wanted_are_asked_apart() {
+        let mut fill = Fill::default();
+        let wanted = ["2026-10-01", "2026-10-05", "2026-10-06"].map(session_of);
+        fill.want(&wanted, Priority::Foreground);
+        assert_eq!(
+            asks(&mut fill, Lane::Studies),
+            vec![Span::new(wanted[1].start, wanted[2].end), wanted[0]],
+            "2 October is not wanted, so no ask reaches across it"
+        );
+    }
+
+    #[test]
+    fn minutes_nobody_waits_on_are_asked_one_trade_date_at_a_time() {
+        let mut fill = Fill::default();
+        let finished = ["2026-10-05", "2026-10-06"].map(session_of);
+        fill.want(&finished, Priority::Background);
+        assert_eq!(
+            asks(&mut fill, Lane::Behind),
+            vec![finished[1], finished[0]]
         );
     }
 
