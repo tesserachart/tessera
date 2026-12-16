@@ -868,19 +868,26 @@ async fn a_resumed_pull_counts_its_pace_from_the_resume_not_from_its_first_run()
     tokio::time::sleep(IDLE).await;
 
     rig.feed.failing.lock().clear();
-    *rig.feed.hold_after.lock() = Some(rig.feed.asked().len() + 2);
+    let held = rig.feed.asked().len() + 2;
+    *rig.feed.hold_after.lock() = Some(held);
+    let resumed = std::time::Instant::now();
     pulls.resume(&pull.id).await.unwrap();
-    let running = settle(
-        "the resumed day is part way",
-        || pulls.summary(&pull.id).unwrap(),
-        |s| s.current.as_ref().is_some_and(|c| c.pieces_done >= 2),
-    )
-    .await;
+    asked_past(&rig.feed, held).await;
+    let running = pulls.summary(&pull.id).unwrap();
+    let since_resume = resumed.elapsed().as_secs_f64();
     assert_eq!(running.state, PullState::Running);
-    let eta = running.eta_seconds.expect("a pace once pieces come in");
+    let current = running
+        .current
+        .clone()
+        .expect("the resumed day is part way");
+    assert!(current.pieces_done >= 2, "{running:?}");
+    let left = f64::from(current.pieces - current.pieces_done);
+    let eta = running.eta_seconds.expect("a pace once pieces come in") as f64;
+    let paced_over = (eta - 0.5).max(0.0) * f64::from(current.pieces_done) / left;
     assert!(
-        eta < IDLE.as_secs() / 4,
-        "the days already done and the idle time since are not counted: {running:?}"
+        paced_over <= since_resume,
+        "the days already done and the idle time since are not counted: paced over \
+         {paced_over:.1}s, {since_resume:.1}s since the resume: {running:?}"
     );
 }
 
