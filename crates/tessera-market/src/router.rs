@@ -19,8 +19,8 @@ use crate::line::{self, Priority};
 use crate::orderbook::OrderBookBuilder;
 use crate::pace::Paces;
 use crate::provider::{
-    BarSeries, BarsRequest, ConnectionRef, LiveBar, MarketDataProvider, MarketError, MarketStream,
-    OrderBookEvent, TradesRequest, exchange_contract,
+    BarSeries, BarsRequest, ConnectionRef, KeepPiece, LiveBar, MarketDataProvider, MarketError,
+    MarketStream, OrderBookEvent, ReplayedPiece, TradesRequest, exchange_contract,
 };
 use crate::replay::Replays;
 
@@ -1086,6 +1086,22 @@ impl MarketDataProvider for MarketRouter {
             t.source = Some(src.clone());
         }
         Ok(out)
+    }
+
+    async fn replay_trades_piecewise(
+        &self,
+        req: TradesRequest,
+        keep: KeepPiece<'_>,
+    ) -> Result<(), MarketError> {
+        let p = self.route_async(&req.instrument).await?;
+        let src = source_of(p.as_ref());
+        let sourced = |mut piece: ReplayedPiece| {
+            for t in &mut piece.trades {
+                t.source = Some(src.clone());
+            }
+            keep(piece);
+        };
+        p.replay_trades_piecewise(req, &sourced).await
     }
 }
 

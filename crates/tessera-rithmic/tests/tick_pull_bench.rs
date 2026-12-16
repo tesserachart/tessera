@@ -70,6 +70,7 @@ fn nq_feed(silent_stop: usize) -> Feed {
         prints_per_sec: Some(LIVE_PRINTS_PER_SEC),
         silent_stop,
         expired: &[],
+        refuses_from: None,
     }
 }
 

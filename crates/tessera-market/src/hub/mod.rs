@@ -848,10 +848,8 @@ async fn with_saved(
             .collect();
         let held_back = askable.len() != gaps.spans().len()
             || askable.iter().zip(gaps.spans()).any(|(a, g)| a != g);
-        let work = shown
-            && pulled.is_some_and(|p| {
-                reach.next(disk.calendar, &askable, p).is_some() || reach.lands_within(p)
-            });
+        let work =
+            shown && pulled.is_some_and(|p| reach.next(disk.calendar, &askable, p).is_some());
         let want_from = pulled.map_or(stored.scanned.start, |p| p.start);
         let wanted = {
             let mut r = flow.reach.lock();
@@ -1192,7 +1190,7 @@ async fn spec_once_served(
 }
 
 async fn fill_session(
-    router: &MarketRouter,
+    router: &Arc<MarketRouter>,
     disk: Option<&Disk>,
     flow: &Weak<Flow>,
     mut rx: broadcast::Receiver<Arc<Printed>>,
@@ -1292,7 +1290,7 @@ fn just_after(ts: Timestamp) -> Timestamp {
 }
 
 async fn fill_step(
-    router: &MarketRouter,
+    router: &Arc<MarketRouter>,
     disk: Option<&Disk>,
     id: &InstrumentId,
     floor: i64,
@@ -1326,26 +1324,15 @@ async fn fill_step(
             Timestamp(span.start)
         )));
     }
-    let rows = match saved::ask(router, id, span).await {
-        Ok(rows) => rows,
+    match disk.fetch(router, span, now).await {
+        Ok(rows) => Ok((span, rows)),
         Err(e) => {
             if matches!(e, MarketError::Unsupported(_) | MarketError::Expired(_)) {
                 disk.remember_refused(span);
             }
-            return Err(e);
+            Err(e)
         }
-    };
-    let (d, c) = (disk.clone(), disk.contract.clone());
-    let kept = tokio::task::spawn_blocking(move || {
-        let kept = d.saved.save_answer(&c, d.calendar, &rows, span, now);
-        (rows, kept)
-    })
-    .await
-    .map_err(|e| MarketError::Unavailable(format!("replayed trades were not saved: {e}")))?;
-    if let Err(e) = &kept.1 {
-        tracing::warn!(%id, error = %e, "replayed trades were not saved");
     }
-    Ok((span, kept.0))
 }
 
 fn splice_archived(

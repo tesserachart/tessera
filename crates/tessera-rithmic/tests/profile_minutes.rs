@@ -22,6 +22,7 @@ fn every_other_second() -> Feed {
         prints_per_sec: None,
         silent_stop: tick_gateway::SILENT_STOP,
         expired: &[],
+        refuses_from: None,
     }
 }
 

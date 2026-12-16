@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use tessera_core::market::{Aggressor, AggressorSource};
 use tessera_core::time::Timestamp;
 use tessera_market::line;
-use tessera_market::{MarketDataProvider, MarketError, TradesRequest};
+use tessera_market::{MarketDataProvider, MarketError, ReplayedPiece, TradesRequest};
 use tessera_rithmic::history::TickPace;
 use tessera_rithmic::symbols;
 
@@ -26,6 +26,7 @@ fn steady(prints_per_sec: u32) -> Feed {
         prints_per_sec: None,
         silent_stop: tick_gateway::SILENT_STOP,
         expired: &[],
+        refuses_from: None,
     }
 }
 
@@ -307,5 +308,43 @@ async fn an_expired_contract_refused_by_its_replay_reads_from_the_roots_continuo
 
     let listed = market.replay_trades(ask("NQZ6")).await.unwrap();
     exactly_the_feed(&feed, &listed);
+    market.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replay_refused_partway_hands_over_each_whole_page_before_the_refusal() {
+    let feed = Feed {
+        refuses_from: Some(START + SPAN / 2),
+        ..steady(800)
+    };
+    let gw = Gateway::start(feed.clone()).await;
+    let market = gw.market();
+    market.reconnect().await.unwrap();
+    let pieces = parking_lot::Mutex::new(Vec::<ReplayedPiece>::new());
+    let refused = market
+        .replay_trades_piecewise(ask("NQZ6"), &|p| pieces.lock().push(p))
+        .await;
+    assert!(
+        matches!(refused, Err(MarketError::Expired(_))),
+        "{refused:?}"
+    );
+    let pieces = pieces.into_inner();
+    let mut at = Timestamp::from_secs(START);
+    for p in &pieces {
+        assert_eq!(p.from, at, "the pieces run on from the start");
+        assert_eq!(
+            p.trades
+                .iter()
+                .map(|t| (t.ts, t.aggressor))
+                .collect::<Vec<_>>(),
+            feed.prints_between(p.from.secs(), p.to.secs()),
+            "each piece holds every print of its seconds"
+        );
+        at = p.to;
+    }
+    assert!(
+        (START + SPAN / 2..START + SPAN).contains(&at.secs()),
+        "the pieces end where the refused page starts: {at}"
+    );
     market.shutdown().await;
 }

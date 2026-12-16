@@ -130,10 +130,13 @@ impl Fill {
         Some((chunk, rank))
     }
 
-    fn answered(&mut self, chunk: Span, covered_to: i64) {
-        self.asking = None;
-        let uncovered = Span::new(covered_to.max(chunk.start), chunk.end);
+    fn answered(&mut self, part: Span, covered_to: i64) {
+        let uncovered = Span::new(covered_to.max(part.start), part.end);
         self.by_ticks = sorted_union(self.by_ticks.drain(..).chain([uncovered]));
+    }
+
+    fn done_asking(&mut self) {
+        self.asking = None;
     }
 
     fn published(&mut self, chunk: Span, minutes: &[ProfileMinute]) -> i64 {
@@ -371,47 +374,75 @@ async fn run_fill(
                 (router.foreground().enter(), router.minute_fills().enter())
             });
         }
-        let req = TradesRequest {
-            instrument: id.clone(),
-            from: Some(Timestamp(chunk.start)),
-            to: Some(Timestamp(chunk.end)),
-            limit: None,
-        };
-        let ask = once_served(router, id, || async {
-            let p = router.route_async(id).await?;
-            p.replay_profile_minutes(req.clone()).await
-        });
-        let answer = line::ranked(Arc::new(move || rank), ask).await;
-        let covered_to = match answer {
-            Ok(minutes) => {
-                let covered_to = fill.lock().published(chunk, &minutes);
-                let covered = Span::new(chunk.start, covered_to);
-                let d = disk.clone();
-                let saved = tokio::task::spawn_blocking(move || {
-                    for (date, part) in by_trade_date(d.calendar, covered) {
-                        d.saved
-                            .store()
-                            .write_minutes(d.contract.key(), date, &minutes, part)?;
-                    }
-                    Ok::<(), tessera_store::StoreError>(())
-                })
-                .await;
-                match saved {
-                    Ok(Ok(())) => covered_to,
-                    other => {
-                        tracing::warn!(%id, ?other, "volume-profile minutes were not saved");
-                        chunk.start
-                    }
-                }
-            }
-            Err(e) => {
-                tracing::info!(%id, error = %e, "the connection gave no volume-profile minutes; prints stand in");
-                chunk.start
-            }
-        };
-        fill.lock().answered(chunk, covered_to);
+        for part in unsaved_minutes(disk, chunk).await {
+            let covered_to = ask_minutes(router, disk, id, fill, part, rank).await;
+            fill.lock().answered(part, covered_to);
+        }
+        fill.lock().done_asking();
         if let Some(f) = flow.and_then(Weak::upgrade) {
             f.filled.send_modify(|n| *n += 1);
+        }
+    }
+}
+
+async fn unsaved_minutes(disk: &Disk, chunk: Span) -> Vec<Span> {
+    let d = disk.clone();
+    let covered = tokio::task::spawn_blocking(move || {
+        d.saved
+            .store()
+            .minutes_covered(d.contract.key(), chunk.start, chunk.end)
+    })
+    .await;
+    match covered {
+        Ok(Ok(covered)) => holes(&covered, chunk),
+        _ => vec![chunk],
+    }
+}
+
+async fn ask_minutes(
+    router: &Arc<MarketRouter>,
+    disk: &Disk,
+    id: &InstrumentId,
+    fill: &Mutex<Fill>,
+    part: Span,
+    rank: Priority,
+) -> i64 {
+    let req = TradesRequest {
+        instrument: id.clone(),
+        from: Some(Timestamp(part.start)),
+        to: Some(Timestamp(part.end)),
+        limit: None,
+    };
+    let ask = once_served(router, id, || async {
+        let p = router.route_async(id).await?;
+        p.replay_profile_minutes(req.clone()).await
+    });
+    let answer = line::ranked(Arc::new(move || rank), ask).await;
+    match answer {
+        Ok(minutes) => {
+            let covered_to = fill.lock().published(part, &minutes);
+            let covered = Span::new(part.start, covered_to);
+            let d = disk.clone();
+            let saved = tokio::task::spawn_blocking(move || {
+                for (date, piece) in by_trade_date(d.calendar, covered) {
+                    d.saved
+                        .store()
+                        .write_minutes(d.contract.key(), date, &minutes, piece)?;
+                }
+                Ok::<(), tessera_store::StoreError>(())
+            })
+            .await;
+            match saved {
+                Ok(Ok(())) => covered_to,
+                other => {
+                    tracing::warn!(%id, ?other, "volume-profile minutes were not saved");
+                    part.start
+                }
+            }
+        }
+        Err(e) => {
+            tracing::info!(%id, error = %e, "the connection gave no volume-profile minutes; prints stand in");
+            part.start
         }
     }
 }

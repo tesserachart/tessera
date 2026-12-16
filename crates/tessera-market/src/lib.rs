@@ -29,7 +29,7 @@ pub use history::{BarArchive, BarCache, Read};
 pub use mock::{MockConfig, MockMarket};
 pub use module::{MarketModule, market_error, refusal, ts_exports};
 pub use provider::{
-    BarSeries, BarsRequest, BookSide, ConnectionRef, LiveBar, MarketDataProvider, MarketError,
-    MarketStream, OrderBookEvent, TradesRequest, exchange_contract,
+    BarSeries, BarsRequest, BookSide, ConnectionRef, KeepPiece, LiveBar, MarketDataProvider,
+    MarketError, MarketStream, OrderBookEvent, ReplayedPiece, TradesRequest, exchange_contract,
 };
 pub use router::{DataChoice, MarketRouter, RouterError, source_of};

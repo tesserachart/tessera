@@ -647,3 +647,263 @@ async fn an_hour_saved_short_under_whole_coverage_is_drawn_from_minutes_not_as_e
     );
     h.shutdown().await.unwrap();
 }
+
+const ORDER_FLOW_TF: &str = "5m";
+const SWITCHED_TO: [&str; 3] = ["15m", "1m", ORDER_FLOW_TF];
+
+fn order_flow_chart(tf: &str) -> Vec<(&'static str, Value)> {
+    vec![
+        (
+            "market.get_candles",
+            json!({"instrument": "NQ", "tf": tf, "limit": 1_500}),
+        ),
+        (
+            "market.get_footprint",
+            json!({"instrument": "NQ", "tf": tf, "limit": 200, "rowTicks": 1}),
+        ),
+        (
+            "market.get_volume_profile",
+            json!({"instrument": "NQ", "mode": "session", "sessions": 5, "rowTicks": 1, "maxRows": 500}),
+        ),
+        (
+            "market.get_delta",
+            json!({"instrument": "NQ", "tf": tf, "limit": 200}),
+        ),
+        (
+            "market.get_trades",
+            json!({"instrument": "NQ", "minSize": "auto", "aggregate": true, "limit": 1}),
+        ),
+        (
+            "market.get_big_trades",
+            json!({"instrument": "NQ", "limit": 5_000}),
+        ),
+    ]
+}
+
+async fn open_order_flow_chart(h: &RuntimeHandle, tf: &str) -> common::Client {
+    let desk = subscribe_order_flow_chart(h, tf).await;
+    for (tool, ask) in order_flow_chart(tf) {
+        settled_answer(&h.state.invoker, tool, &ask).await;
+    }
+    desk
+}
+
+async fn subscribe_order_flow_chart(h: &RuntimeHandle, tf: &str) -> common::Client {
+    let mut desk = common::Client::new(h).await;
+    for (topic, params) in [
+        ("market.bars", json!({"instrument": "NQ", "tf": tf})),
+        ("market.history", json!({"instrument": "NQ", "tf": tf})),
+        (
+            "market.footprint",
+            json!({"instrument": "NQ", "tf": tf, "rowTicks": 1}),
+        ),
+        ("market.trades", json!({"instruments": ["NQ"]})),
+    ] {
+        desk.ok("subscribe", json!({"topic": topic, "params": params}))
+            .await;
+    }
+    desk
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Asked {
+    ticks: usize,
+    minutes: usize,
+    bars: usize,
+}
+
+impl Asked {
+    fn of(log: &ReplayLog) -> Self {
+        Self {
+            ticks: log.asked().len(),
+            minutes: log.asked_minutes().len(),
+            bars: log.asked_bars().len(),
+        }
+    }
+}
+
+struct HeldBefore {
+    ticks: Vec<Span>,
+    minutes: Vec<Span>,
+}
+
+fn held(h: &RuntimeHandle, id: &InstrumentId) -> HeldBefore {
+    let saved = h.state.market.hub().saved_trades().unwrap();
+    saved.settle();
+    let contract = Contract::new(rithmic::CONNECTION_ID, id);
+    let store = saved.store();
+    HeldBefore {
+        ticks: store.covered(contract.key(), i64::MIN, i64::MAX).unwrap(),
+        minutes: store
+            .minutes_covered(contract.key(), i64::MIN, i64::MAX)
+            .unwrap(),
+    }
+}
+
+fn overlapping(asked: &[(InstrumentId, i64, i64)], held: &[Span]) -> Vec<Span> {
+    asked
+        .iter()
+        .map(|(_, from, to)| Span::new(*from, *to))
+        .filter(|a| held.iter().any(|h| h.start < a.end && a.start < h.end))
+        .collect()
+}
+
+async fn quiet(h: &RuntimeHandle, id: &InstrumentId) {
+    let hub = h.state.market.hub();
+    settle("the chart stops pulling", || hub.pulling(id), |p| !p).await;
+    hub.saved_trades().unwrap().settle();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reopening_the_order_flow_chart_and_switching_timeframes_asks_nothing_already_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let secrets = Secrets::in_memory();
+    let replays = ReplayLog::default();
+    let h = start_serving(
+        &data,
+        &secrets,
+        Serves {
+            replay_pause: Duration::ZERO,
+            replays: replays.clone(),
+            ..Serves::default()
+        },
+    )
+    .await;
+    connect(&h.state.invoker).await;
+
+    let mut steps: Vec<(String, Asked)> = Vec::new();
+    let desk = open_order_flow_chart(&h, ORDER_FLOW_TF).await;
+    let nq = replays.asked_bars()[0].0.clone();
+    quiet(&h, &nq).await;
+    steps.push((format!("open {ORDER_FLOW_TF}"), Asked::of(&replays)));
+    drop(desk);
+
+    let unsettled = Timestamp::parse(UNSETTLED_FROM).unwrap().0;
+    let mut again = Vec::new();
+    for (step, tf) in std::iter::once(("reopen", ORDER_FLOW_TF))
+        .chain(SWITCHED_TO.iter().map(|tf| ("switch to", *tf)))
+    {
+        let before = Asked::of(&replays);
+        let held_before = held(&h, &nq);
+        let desk = open_order_flow_chart(&h, tf).await;
+        quiet(&h, &nq).await;
+        drop(desk);
+        let ticks = &replays.asked()[before.ticks..];
+        let minutes = &replays.asked_minutes()[before.minutes..];
+        let bars = &replays.asked_bars()[before.bars..];
+        again.push((
+            format!("{step} {tf}"),
+            overlapping(ticks, &held_before.ticks),
+            overlapping(minutes, &held_before.minutes),
+            bars.iter()
+                .filter(|(_, _, from, _)| *from < unsettled)
+                .cloned()
+                .collect::<Vec<_>>(),
+        ));
+        steps.push((format!("{step} {tf}"), Asked::of(&replays)));
+    }
+
+    eprintln!("History requests to the fake Rithmic gateway, NQ order-flow chart:");
+    eprintln!(
+        "  {:<14} {:>7} {:>8} {:>5}",
+        "step", "ticks", "minutes", "bars"
+    );
+    let mut last = Asked::default();
+    for (step, total) in &steps {
+        eprintln!(
+            "  {step:<14} {:>7} {:>8} {:>5}",
+            total.ticks - last.ticks,
+            total.minutes - last.minutes,
+            total.bars - last.bars
+        );
+        last = *total;
+    }
+    for (step, ticks, minutes, settled_bars) in &again {
+        assert!(
+            ticks.is_empty(),
+            "{step} asked prints already saved: {ticks:?}"
+        );
+        assert!(
+            minutes.is_empty(),
+            "{step} asked profile minutes already saved: {minutes:?}"
+        );
+        assert!(
+            settled_bars.is_empty(),
+            "{step} asked settled bars again: {settled_bars:?}"
+        );
+    }
+    h.shutdown().await.unwrap();
+}
+
+fn asked_twice(asked: &[(InstrumentId, i64, i64)]) -> Vec<(Span, Span)> {
+    let spans: Vec<Span> = asked.iter().map(|(_, f, t)| Span::new(*f, *t)).collect();
+    spans
+        .iter()
+        .enumerate()
+        .flat_map(|(i, a)| {
+            spans[i + 1..]
+                .iter()
+                .filter(|b| a.start < b.end && b.start < a.end)
+                .map(move |b| (*a, *b))
+        })
+        .collect()
+}
+
+fn print_requests(kind: &str, asked: &[(InstrumentId, i64, i64)], reopened_at: usize) {
+    for (n, (_, from, to)) in asked.iter().enumerate() {
+        let step = if n < reopened_at {
+            "open, closed"
+        } else {
+            "reopen"
+        };
+        eprintln!(
+            "  {step:<13} {kind:<8} {} .. {}",
+            Timestamp(*from),
+            Timestamp(*to)
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn closing_the_order_flow_chart_mid_load_and_reopening_never_asks_a_range_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let secrets = Secrets::in_memory();
+    let replays = ReplayLog::default();
+    let h = start_serving(
+        &data,
+        &secrets,
+        Serves {
+            replay_pause: THROTTLED,
+            replays: replays.clone(),
+            ..Serves::default()
+        },
+    )
+    .await;
+    connect(&h.state.invoker).await;
+    h.state.market.hub().set_linger(Duration::ZERO);
+
+    let desk = subscribe_order_flow_chart(&h, ORDER_FLOW_TF).await;
+    settle(
+        "the chart asks its first prints",
+        || replays.asked().len(),
+        |n| *n > 0,
+    )
+    .await;
+    drop(desk);
+    let closed_with = (replays.asked().len(), replays.asked_minutes().len());
+
+    let desk = open_order_flow_chart(&h, ORDER_FLOW_TF).await;
+    let nq = replays.asked_bars()[0].0.clone();
+    quiet(&h, &nq).await;
+    drop(desk);
+
+    let (ticks, minutes) = (replays.asked(), replays.asked_minutes());
+    eprintln!("History requests to the fake Rithmic gateway, NQ 5m closed mid-load and reopened:");
+    print_requests("ticks", &ticks, closed_with.0);
+    print_requests("minutes", &minutes, closed_with.1);
+    assert_eq!(asked_twice(&ticks), vec![], "prints asked twice");
+    assert_eq!(asked_twice(&minutes), vec![], "profile minutes asked twice");
+    h.shutdown().await.unwrap();
+}

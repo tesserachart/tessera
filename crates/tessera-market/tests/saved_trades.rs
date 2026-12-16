@@ -31,8 +31,8 @@ use tessera_market::line::{self, Priority};
 use tessera_market::orderflow::tools::GetBigTrades;
 use tessera_market::saved::{Contract, HeldWrites, Rewritten, SavedTrades};
 use tessera_market::{
-    BarSeries, BarsRequest, LiveBar, MarketDataProvider, MarketError, MarketRouter, MarketStream,
-    MockConfig, MockMarket, TradesRequest,
+    BarSeries, BarsRequest, KeepPiece, LiveBar, MarketDataProvider, MarketError, MarketRouter,
+    MarketStream, MockConfig, MockMarket, ReplayedPiece, TradesRequest,
 };
 use tessera_protocol::topics::names;
 use tessera_store::bars::BarStore;
@@ -127,6 +127,7 @@ struct Replays {
     in_flight: AtomicUsize,
     most_in_flight: AtomicUsize,
     refuse_before: Mutex<Option<i64>>,
+    stalls_at: Mutex<Option<i64>>,
     serving: watch::Sender<bool>,
 }
 
@@ -150,6 +151,7 @@ impl Replays {
             in_flight: AtomicUsize::new(0),
             most_in_flight: AtomicUsize::new(0),
             refuse_before: Mutex::new(None),
+            stalls_at: Mutex::new(None),
             serving: watch::channel(true).0,
         })
     }
@@ -231,6 +233,30 @@ impl MarketDataProvider for Replays {
             ));
         }
         Ok(truth(span))
+    }
+    async fn replay_trades_piecewise(
+        &self,
+        req: TradesRequest,
+        keep: KeepPiece<'_>,
+    ) -> Result<(), MarketError> {
+        let (from, to) = (req.from.unwrap(), req.to.unwrap());
+        let stall = self
+            .stalls_at
+            .lock()
+            .take_if(|t| from.0 < *t && *t < to.0)
+            .map(Timestamp);
+        let Some(stall) = stall else {
+            let trades = self.replay_trades(req).await?;
+            keep(ReplayedPiece { from, to, trades });
+            return Ok(());
+        };
+        self.asked.lock().push(Span::new(from.0, to.0));
+        keep(ReplayedPiece {
+            from,
+            to: stall,
+            trades: truth(Span::new(from.0, stall.0)),
+        });
+        Err(MarketError::Unavailable("no answer from the feed".into()))
     }
     fn serves_profile_minutes(&self) -> bool {
         self.minutes.load(Ordering::SeqCst)
@@ -677,6 +703,209 @@ async fn a_partly_saved_session_asks_only_the_span_it_misses() {
             .missing(contract().key(), day.start, day.end)
             .unwrap()
             .is_empty()
+    );
+}
+
+fn asked_once_each(asked: &[Span]) {
+    let mut spans = asked.to_vec();
+    spans.sort_by_key(|s| s.start);
+    assert!(
+        spans.windows(2).all(|w| w[0].end <= w[1].start),
+        "a span was asked twice: {asked:?}"
+    );
+}
+
+fn held(saved: &SavedTrades, span: Span) -> bool {
+    saved
+        .store()
+        .missing(contract().key(), span.start, span.end)
+        .unwrap()
+        .is_empty()
+}
+
+fn router_of(fake: &Arc<Replays>) -> Arc<MarketRouter> {
+    let router = MarketRouter::new();
+    router.add(fake.clone()).unwrap();
+    router
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_chart_reopened_while_its_replay_is_out_waits_for_that_answer_instead_of_asking_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let saved = saved_in(&dir);
+    let evening = at(10, 2, 17, 30);
+    let fake = Replays::new(evening);
+    let hub = hub(&fake, &saved);
+    fake.held_before.send_replace(Some(i64::MAX));
+    let chart = hub.acquire(PumpKey::Trades(nq())).unwrap();
+    settle_async(
+        "a replay is out",
+        || async { fake.asked().len() },
+        |n| *n == 1,
+    )
+    .await;
+    drop(chart);
+    closed_chart(&hub).await;
+    let _chart = hub.acquire(PumpKey::Trades(nq())).unwrap();
+    tokio::time::sleep(FILL_WAIT * 4).await;
+    assert_eq!(fake.asked().len(), 1);
+    fake.held_before.send_replace(None);
+    settled(&hub, &fake).await;
+    asked_once_each(&fake.asked());
+    let today = Span::new(session(10, 2).start, evening);
+    let (got, r) = read(&hub, today).await;
+    assert_eq!(seen(&got), seen(&truth(today)));
+    assert!(r.gaps.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_replay_answered_after_its_chart_closed_is_saved_and_never_asked_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let saved = saved_in(&dir);
+    let fake = Replays::new(at(10, 2, 17, 30));
+    let hub = hub(&fake, &saved);
+    fake.held_before.send_replace(Some(i64::MAX));
+    let chart = hub.acquire(PumpKey::Trades(nq())).unwrap();
+    settle_async(
+        "a replay is out",
+        || async { fake.asked().len() },
+        |n| *n == 1,
+    )
+    .await;
+    let first = fake.asked()[0];
+    drop(chart);
+    closed_chart(&hub).await;
+    fake.held_before.send_replace(None);
+    settle_async(
+        "the answer is saved",
+        || async { held(&saved, first) },
+        |h| *h,
+    )
+    .await;
+    let _chart = hub.acquire(PumpKey::Trades(nq())).unwrap();
+    settled(&hub, &fake).await;
+    assert!(fake.asked().len() > 1, "the reopened chart reads on");
+    asked_once_each(&fake.asked());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reply_that_stalls_keeps_what_arrived_and_asks_only_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let saved = saved_in(&dir);
+    let now = at(10, 2, 17, 30);
+    let fake = Replays::new(now);
+    let router = router_of(&fake);
+    let span = Span::new(at(10, 2, 9, 30), at(10, 2, 16, 0));
+    let stall = at(10, 2, 12, 0);
+    *fake.stalls_at.lock() = Some(stall);
+    let rows = saved
+        .fetch(&router, &contract(), CAL, span, Timestamp(now))
+        .await
+        .unwrap();
+    assert_eq!(fake.asked(), vec![span, Span::new(stall, span.end)]);
+    assert_eq!(
+        rows,
+        truth(span).iter().map(TickRow::of).collect::<Vec<_>>()
+    );
+    assert!(held(&saved, span));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_read_over_a_span_saved_in_its_middle_asks_only_each_side() {
+    let dir = tempfile::tempdir().unwrap();
+    let saved = saved_in(&dir);
+    let now = at(10, 2, 17, 30);
+    let middle = Span::new(at(10, 2, 11, 0), at(10, 2, 13, 0));
+    seed(&saved, &[middle]);
+    let fake = Replays::new(now);
+    let router = router_of(&fake);
+    let span = Span::new(at(10, 2, 9, 30), at(10, 2, 16, 0));
+    let rows = saved
+        .fetch(&router, &contract(), CAL, span, Timestamp(now))
+        .await
+        .unwrap();
+    assert_eq!(
+        fake.asked(),
+        vec![
+            Span::new(span.start, middle.start),
+            Span::new(middle.end, span.end)
+        ]
+    );
+    assert_eq!(
+        rows,
+        truth(span).iter().map(TickRow::of).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_overlapping_reads_at_once_ask_each_span_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let saved = saved_in(&dir);
+    let now = at(10, 2, 17, 30);
+    let fake = Replays::new(now);
+    let router = router_of(&fake);
+    fake.held_before.send_replace(Some(i64::MAX));
+    let (a, b) = (
+        Span::new(at(10, 2, 9, 30), at(10, 2, 12, 0)),
+        Span::new(at(10, 2, 11, 0), at(10, 2, 14, 0)),
+    );
+    let first = tokio::spawn({
+        let (saved, router) = (Arc::clone(&saved), Arc::clone(&router));
+        async move {
+            saved
+                .fetch(&router, &contract(), CAL, a, Timestamp(now))
+                .await
+        }
+    });
+    settle_async(
+        "the first read is out",
+        || async { fake.asked().len() },
+        |n| *n == 1,
+    )
+    .await;
+    let second = tokio::spawn({
+        let (saved, router) = (Arc::clone(&saved), Arc::clone(&router));
+        async move {
+            saved
+                .fetch(&router, &contract(), CAL, b, Timestamp(now))
+                .await
+        }
+    });
+    settle_async(
+        "the second read is out",
+        || async { fake.asked().len() },
+        |n| *n == 2,
+    )
+    .await;
+    fake.held_before.send_replace(None);
+    let rows = |s: Span| truth(s).iter().map(TickRow::of).collect::<Vec<_>>();
+    assert_eq!(first.await.unwrap().unwrap(), rows(a));
+    assert_eq!(second.await.unwrap().unwrap(), rows(b));
+    assert_eq!(fake.asked(), vec![a, Span::new(a.end, b.end)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_read_is_not_marked_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let saved = saved_in(&dir);
+    let now = at(10, 2, 17, 30);
+    let fake = Replays::new(now);
+    let router = router_of(&fake);
+    let span = Span::new(at(10, 2, 9, 30), at(10, 2, 12, 0));
+    *fake.refuse_before.lock() = Some(i64::MAX);
+    let refused = saved
+        .fetch(&router, &contract(), CAL, span, Timestamp(now))
+        .await;
+    assert!(
+        matches!(refused, Err(MarketError::InvalidRequest(_))),
+        "{refused:?}"
+    );
+    assert_eq!(
+        saved
+            .store()
+            .missing(contract().key(), span.start, span.end)
+            .unwrap(),
+        vec![span]
     );
 }
 

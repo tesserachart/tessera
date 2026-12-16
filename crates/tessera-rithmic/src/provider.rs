@@ -26,8 +26,8 @@ use tessera_core::timeframe::Timeframe;
 use tessera_market::line;
 use tessera_market::provider::HistoryUse;
 use tessera_market::{
-    BarSeries, BarsRequest, LiveBar, MarketDataProvider, MarketError, MarketStream, OrderBookEvent,
-    TradesRequest,
+    BarSeries, BarsRequest, KeepPiece, LiveBar, MarketDataProvider, MarketError, MarketStream,
+    OrderBookEvent, ReplayedPiece, TradesRequest,
 };
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::info;
@@ -786,6 +786,19 @@ impl MarketDataProvider for RithmicMarket {
     }
 
     async fn replay_trades(&self, req: TradesRequest) -> Result<Vec<Trade>, MarketError> {
+        let pieces = Mutex::new(Vec::new());
+        self.replay_trades_piecewise(req, &|p: ReplayedPiece| pieces.lock().extend(p.trades))
+            .await?;
+        let mut out = pieces.into_inner();
+        out.sort_by_key(|t| t.ts);
+        Ok(out)
+    }
+
+    async fn replay_trades_piecewise(
+        &self,
+        req: TradesRequest,
+        keep: KeepPiece<'_>,
+    ) -> Result<(), MarketError> {
         let (Some(from), Some(to)) = (req.from, req.to) else {
             return Err(MarketError::InvalidRequest(
                 "a tick replay needs from and to".into(),
@@ -800,7 +813,6 @@ impl MarketDataProvider for RithmicMarket {
             end: to.0.div_euclid(NANOS_PER_SEC) + 1,
         };
         let mut pager = TickPager::new(window);
-        let mut out = Vec::new();
         let mut turn = line::priority().turn();
         let _pages = self.session.claim_history();
         while let Some(w) = pager.next_window() {
@@ -822,17 +834,13 @@ impl MarketDataProvider for RithmicMarket {
                 reached_end: reply.reached_end,
             };
             let verdict = pager.judge(&mut self.tick_pace.lock(), answer);
-            match verdict {
-                TickVerdict::Whole => out.extend(reply.trades),
-                TickVerdict::Complete(c) => out.extend(
-                    reply
-                        .trades
-                        .into_iter()
-                        .filter(|t| (c.start..c.end).contains(&t.ts.secs())),
-                ),
+            let whole = match verdict {
+                TickVerdict::Whole => w,
+                TickVerdict::Complete(c) => c,
                 TickVerdict::Stuck if turn < history::REPLY_STREAMS => {
                     pager.again(w);
                     turn = history::REPLY_STREAMS;
+                    continue;
                 }
                 TickVerdict::Stuck => {
                     return Err(MarketError::Unsupported(format!(
@@ -842,11 +850,25 @@ impl MarketDataProvider for RithmicMarket {
                         Timestamp::from_secs(w.start)
                     )));
                 }
+            };
+            let piece_from = Timestamp::from_secs(whole.start).max(from);
+            let piece_to = Timestamp::from_secs(whole.end).min(to);
+            if piece_from >= piece_to {
+                continue;
             }
+            let mut trades: Vec<Trade> = reply
+                .trades
+                .into_iter()
+                .filter(|t| t.ts >= piece_from && t.ts < piece_to)
+                .collect();
+            trades.sort_by_key(|t| t.ts);
+            keep(ReplayedPiece {
+                from: piece_from,
+                to: piece_to,
+                trades,
+            });
         }
-        out.retain(|t| t.ts >= from && t.ts < to);
-        out.sort_by_key(|t| t.ts);
-        Ok(out)
+        Ok(())
     }
 
     fn serves_profile_minutes(&self) -> bool {

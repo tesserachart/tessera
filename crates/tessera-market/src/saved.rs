@@ -11,9 +11,10 @@ use tessera_core::session::SessionCalendar;
 use tessera_core::time::{NANOS_PER_HOUR, NANOS_PER_MINUTE};
 use tessera_core::{InstrumentId, Qty, Timestamp};
 use tessera_store::ticks::{Span, TickKey, TickRow, TickStore, Traded, holes};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
-use crate::provider::{MarketDataProvider, MarketError, TradesRequest};
+use crate::line;
+use crate::provider::{MarketDataProvider, MarketError, ReplayedPiece, TradesRequest};
 use crate::router::MarketRouter;
 
 pub const KEEP_SESSIONS: usize = 60;
@@ -79,6 +80,27 @@ pub struct SavedTrades {
     checked: Mutex<HashMap<Contract, Vec<Span>>>,
     rewrites: Mutex<HashMap<InstrumentId, u64>>,
     rewritten: broadcast::Sender<Rewritten>,
+    asking: Mutex<HashMap<Contract, Vec<InFlight>>>,
+}
+
+type Landed = watch::Receiver<Option<Result<(), MarketError>>>;
+
+#[derive(Debug)]
+struct InFlight {
+    span: Span,
+    landed: Landed,
+}
+
+impl InFlight {
+    fn is_out(&self) -> bool {
+        self.landed.borrow().is_none() && self.landed.has_changed().is_ok()
+    }
+}
+
+struct Claimed {
+    mine: Vec<Span>,
+    theirs: Vec<(Span, Landed)>,
+    landed: watch::Sender<Option<Result<(), MarketError>>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,6 +132,7 @@ impl SavedTrades {
             checked: Mutex::default(),
             rewrites: Mutex::default(),
             rewritten: broadcast::channel(REWRITTEN_FANOUT).0,
+            asking: Mutex::default(),
         });
         let weak = Arc::downgrade(&me);
         std::thread::Builder::new()
@@ -246,6 +269,58 @@ impl SavedTrades {
             }
         }
         (gone, known)
+    }
+
+    pub async fn fetch(
+        self: &Arc<Self>,
+        router: &Arc<MarketRouter>,
+        contract: &Contract,
+        calendar: SessionCalendar,
+        span: Span,
+        now: Timestamp,
+    ) -> Result<Vec<TickRow>, MarketError> {
+        if contract.is_replay() {
+            return ask(router, &contract.instrument, span).await;
+        }
+        let (saved, router, contract) =
+            (Arc::downgrade(self), Arc::clone(router), contract.clone());
+        line::spawn_in_place(async move {
+            let asked = Asked {
+                contract: &contract,
+                calendar,
+                now,
+            };
+            fetch_unheld(&saved, &router, asked, span).await
+        })
+        .await
+        .map_err(|e| MarketError::Unavailable(format!("the tick replay stopped: {e}")))?
+    }
+
+    fn claim(&self, contract: &Contract, missing: &[Span]) -> Claimed {
+        let (landed, rx) = watch::channel(None);
+        let mut asking = self.asking.lock();
+        let flights = asking.entry(contract.clone()).or_default();
+        flights.retain(InFlight::is_out);
+        let busy = merged(flights.iter().map(|f| f.span).collect());
+        let mine: Vec<Span> = missing.iter().flat_map(|m| holes(&busy, *m)).collect();
+        let theirs = flights
+            .iter()
+            .filter(|f| {
+                missing
+                    .iter()
+                    .any(|m| m.start < f.span.end && f.span.start < m.end)
+            })
+            .map(|f| (f.span, f.landed.clone()))
+            .collect();
+        flights.extend(mine.iter().map(|span| InFlight {
+            span: *span,
+            landed: rx.clone(),
+        }));
+        Claimed {
+            mine,
+            theirs,
+            landed,
+        }
     }
 
     pub fn set_keep(&self, sessions: usize) {
@@ -467,48 +542,189 @@ impl Drop for DayPin {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Asked<'a> {
+    contract: &'a Contract,
+    calendar: SessionCalendar,
+    now: Timestamp,
+}
+
+async fn fetch_unheld(
+    saved: &Weak<SavedTrades>,
+    router: &MarketRouter,
+    asked: Asked<'_>,
+    span: Span,
+) -> Result<Vec<TickRow>, MarketError> {
+    let mut answered: Vec<Span> = Vec::new();
+    loop {
+        let missing: Vec<Span> = on_disk(saved, asked.contract, span, TickStore::missing)
+            .await?
+            .into_iter()
+            .flat_map(|m| holes(&answered, m))
+            .collect();
+        let Claimed {
+            mine,
+            theirs,
+            landed,
+        } = saved
+            .upgrade()
+            .ok_or_else(closed)?
+            .claim(asked.contract, &missing);
+        let mut outcome = Ok(());
+        for hole in &mine {
+            outcome = ask_saving(saved, router, asked, *hole).await;
+            if outcome.is_err() {
+                break;
+            }
+        }
+        let _ = landed.send(Some(outcome.clone()));
+        outcome?;
+        answered.extend(mine);
+        if theirs.is_empty() {
+            break;
+        }
+        for (their, mut landed) in theirs {
+            match landed.wait_for(Option::is_some).await.as_deref() {
+                Ok(Some(Ok(()))) => answered.push(their),
+                Ok(Some(Err(e))) => return Err(e.clone()),
+                Ok(None) | Err(_) => {}
+            }
+        }
+        answered = merged(answered);
+    }
+    on_disk(saved, asked.contract, span, TickStore::read).await
+}
+
+async fn on_disk<T: Send + 'static>(
+    saved: &Weak<SavedTrades>,
+    contract: &Contract,
+    span: Span,
+    look: fn(&TickStore, TickKey<'_>, i64, i64) -> tessera_store::Result<T>,
+) -> Result<T, MarketError> {
+    let store = Arc::clone(saved.upgrade().ok_or_else(closed)?.store());
+    let c = contract.clone();
+    tokio::task::spawn_blocking(move || look(&store, c.key(), span.start, span.end))
+        .await
+        .map_err(unread)?
+        .map_err(unread)
+}
+
+async fn ask_saving(
+    saved: &Weak<SavedTrades>,
+    router: &MarketRouter,
+    asked: Asked<'_>,
+    span: Span,
+) -> Result<(), MarketError> {
+    let Asked {
+        contract,
+        calendar,
+        now,
+    } = asked;
+    replaying(router, &contract.instrument, span, |piece, rows| {
+        let (saved, c) = (saved.upgrade(), contract.clone());
+        async move {
+            let Some(saved) = saved else { return };
+            let kept =
+                tokio::task::spawn_blocking(move || saved.save_answer(&c, calendar, &rows, piece, now))
+                    .await;
+            if !matches!(kept, Ok(Ok(_))) {
+                tracing::warn!(instrument = %contract.instrument, ?kept, "replayed trades were not saved");
+            }
+        }
+    })
+    .await
+}
+
+fn closed() -> MarketError {
+    MarketError::Unavailable("the saved trades are closed".into())
+}
+
 pub async fn ask(
     router: &MarketRouter,
     instrument: &InstrumentId,
     span: Span,
 ) -> Result<Vec<TickRow>, MarketError> {
+    let mut rows: Vec<TickRow> = Vec::new();
+    replaying(router, instrument, span, |_, piece| {
+        rows.extend(piece);
+        std::future::ready(())
+    })
+    .await?;
+    rows.sort_by_key(|r| r.t);
+    Ok(rows)
+}
+
+async fn replaying<F, Fut>(
+    router: &MarketRouter,
+    instrument: &InstrumentId,
+    span: Span,
+    mut keep: F,
+) -> Result<(), MarketError>
+where
+    F: FnMut(Span, Vec<TickRow>) -> Fut,
+    Fut: Future<Output = ()>,
+{
     let conn = router.route(instrument)?;
     let (keeps, connection) = (conn.keeps_trade_history(), conn.id().to_owned());
+    let mut got: Vec<Span> = Vec::new();
     let mut tries = 1;
-    loop {
+    while let Some(want) = holes(&got, span).first().copied() {
         let req = TradesRequest {
             instrument: instrument.clone(),
-            from: Some(Timestamp(span.start)),
-            to: Some(Timestamp(span.end)),
+            from: Some(Timestamp(want.start)),
+            to: Some(Timestamp(want.end)),
             limit: None,
         };
+        let pieces = Mutex::new(Vec::new());
         let flight = router.paces().begin(&connection);
         let answer = if keeps {
-            router.get_trades(req).await
+            router.get_trades(req).await.map(|trades| {
+                pieces.lock().push(ReplayedPiece {
+                    from: Timestamp(want.start),
+                    to: Timestamp(want.end),
+                    trades,
+                });
+            })
         } else {
-            router.replay_trades(req).await
+            router
+                .replay_trades_piecewise(req, &|p| pieces.lock().push(p))
+                .await
         };
+        let pieces = pieces.into_inner();
         match &answer {
-            Ok(trades) => flight.answered(trades.len()),
+            Ok(()) => flight.answered(pieces.iter().map(|p| p.trades.len()).sum()),
             Err(_) => drop(flight),
         }
-        match answer {
-            Ok(trades) => {
-                let mut rows: Vec<TickRow> = trades
-                    .iter()
-                    .filter(|t| span.contains(t.ts.0))
-                    .map(TickRow::of)
-                    .collect();
-                rows.sort_by_key(|r| r.t);
-                return Ok(rows);
+        for p in pieces {
+            let piece = Span::new(p.from.0.max(want.start), p.to.0.min(want.end));
+            if piece.is_empty() {
+                continue;
             }
+            let mut rows: Vec<TickRow> = p
+                .trades
+                .iter()
+                .filter(|t| piece.contains(t.ts.0))
+                .map(TickRow::of)
+                .collect();
+            rows.sort_by_key(|r| r.t);
+            keep(piece, rows).await;
+            got.push(piece);
+        }
+        match answer {
+            Ok(()) => got.push(want),
             Err(MarketError::Unavailable(_)) if tries < ASK_TRIES => {
                 tokio::time::sleep(ASK_AGAIN.delay(tries)).await;
                 tries += 1;
             }
             Err(e) => return Err(e),
         }
+        got = merged(got);
     }
+    Ok(())
+}
+
+fn unread(e: impl std::fmt::Display) -> MarketError {
+    MarketError::Unavailable(format!("saved trades were not read: {e}"))
 }
 
 pub fn by_trade_date(calendar: SessionCalendar, span: Span) -> Vec<(NaiveDate, Span)> {

@@ -70,6 +70,21 @@ pub async fn kept<F: Future>(work: F) -> F::Output {
     KEEP.scope(Keep::default(), work).await
 }
 
+pub fn spawn_in_place<F>(work: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let rank = RANK.try_with(Arc::clone).unwrap_or_else(|_| foreground());
+    let keep = KEEP.try_with(Keep::clone).ok();
+    tokio::spawn(async move {
+        match keep {
+            Some(keep) => KEEP.scope(keep, ranked(rank, work)).await,
+            None => ranked(rank, work).await,
+        }
+    })
+}
+
 #[derive(Clone, Default)]
 struct Keep(Arc<Mutex<Vec<Claim>>>);
 

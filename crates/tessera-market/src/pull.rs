@@ -22,7 +22,7 @@ use crate::metered::HistoryMeter;
 use crate::provider::{BarsRequest, MarketDataProvider, MarketError, exchange_contract};
 use crate::roll::{FrontRun, front_on, fronts_since};
 use crate::router::MarketRouter;
-use crate::saved::{self, Contract, SavedTrades};
+use crate::saved::{Contract, SavedTrades};
 
 pub const PULL_CHUNK: i64 = 30 * NANOS_PER_MINUTE;
 pub const ASK_PRINTS: u64 = 60_000;
@@ -1518,7 +1518,11 @@ impl Work {
                 continue;
             };
             let ask = Span::new(first.start, last.end);
-            let rows = match saved::ask(&self.router, instrument, ask).await {
+            let rows = match self
+                .saved
+                .fetch(&self.router, &contract, job.calendar, ask, self.clock.now())
+                .await
+            {
                 Ok(rows) => rows,
                 Err(_) if self.blocked(job).is_some() => continue,
                 Err(e @ MarketError::Expired(_)) => return Some(Asked::Expired(e.to_string())),
@@ -1526,13 +1530,6 @@ impl Work {
             };
             fetched += rows.len() as u64;
             asks.answered(k, rows.len() as u64);
-            let (c, cal, span, now) = (contract.clone(), job.calendar, ask, self.clock.now());
-            if let Err(e) = self
-                .blocking(move |s| s.save_answer(&c, cal, &rows, span, now))
-                .await
-            {
-                return failed(e);
-            }
             n += k;
             self.progress(job, n, pieces.len(), k);
         }

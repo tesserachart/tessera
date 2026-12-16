@@ -33,6 +33,7 @@ pub struct Feed {
     pub prints_per_sec: Option<f64>,
     pub silent_stop: usize,
     pub expired: &'static [&'static str],
+    pub refuses_from: Option<i64>,
 }
 
 impl Feed {
@@ -166,18 +167,19 @@ where
     S: futures::Sink<Message> + Unpin,
 {
     tokio::time::sleep(feed.first_answer).await;
-    if req
-        .symbol
-        .as_deref()
-        .is_some_and(|s| feed.expired.contains(&s))
-    {
-        out.send(expired_refusal(req)).await.ok()?;
-        return Some(0);
-    }
     let (from, to) = (
         i64::from(req.start_index.unwrap_or(0)),
         i64::from(req.finish_index.unwrap_or(0)),
     );
+    let refused = req
+        .symbol
+        .as_deref()
+        .is_some_and(|s| feed.expired.contains(&s))
+        || feed.refuses_from.is_some_and(|r| from >= r);
+    if refused {
+        out.send(expired_refusal(req)).await.ok()?;
+        return Some(0);
+    }
     let most = served_rows(req, feed.silent_stop);
     let began = Instant::now();
     let mut sent = 0usize;

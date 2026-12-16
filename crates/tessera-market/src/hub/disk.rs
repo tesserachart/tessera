@@ -18,7 +18,7 @@ use super::{FILL_SPAN, Flow, PULL_SPAN, REFUSED_AGAIN, REFUSED_AGAIN_MAX};
 use crate::line;
 use crate::provider::MarketDataProvider;
 use crate::router::MarketRouter;
-use crate::saved::{self, Contract, DayPin, SavedTrades, by_trade_date};
+use crate::saved::{Contract, DayPin, SavedTrades, by_trade_date};
 
 pub(crate) const LOOKBACK: i64 = 24 * NANOS_PER_HOUR;
 const SESSION_READ_POLL: Duration = Duration::from_millis(250);
@@ -177,6 +177,17 @@ impl Disk {
             .collect())
     }
 
+    pub(crate) async fn fetch(
+        &self,
+        router: &Arc<MarketRouter>,
+        span: Span,
+        now: Timestamp,
+    ) -> Result<Vec<TickRow>, crate::provider::MarketError> {
+        self.saved
+            .fetch(router, &self.contract, self.calendar, span, now)
+            .await
+    }
+
     pub(crate) fn beside_session_read(&self, held: Known) -> Option<Known> {
         if !held.loading {
             return Some(held);
@@ -320,7 +331,6 @@ pub(crate) struct Reach {
     refusals: u32,
     held_back: bool,
     near_refusal: bool,
-    landing: Vec<Span>,
 }
 
 pub(crate) struct Wanted {
@@ -418,21 +428,8 @@ impl Reach {
         }
     }
 
-    pub(crate) fn lands_within(&self, span: Span) -> bool {
-        self.landing
-            .iter()
-            .any(|l| l.start < span.end && span.start < l.end)
-    }
-
-    fn landed(&mut self, chunk: Span) {
-        if let Some(i) = self.landing.iter().position(|l| *l == chunk) {
-            self.landing.swap_remove(i);
-        }
-    }
-
     fn mark(&mut self, chunk: Span) {
         self.refusals = 0;
-        self.landing.push(chunk);
         let i = self.asked.partition_point(|s| s.start < chunk.start);
         self.asked.insert(i, chunk);
         let mut merged: Vec<Span> = Vec::with_capacity(self.asked.len());
@@ -578,7 +575,7 @@ pub(crate) fn spawn_reach(
 
 async fn reach(
     flow: &Weak<Flow>,
-    router: &MarketRouter,
+    router: &Arc<MarketRouter>,
     disk: &Disk,
     id: &InstrumentId,
     now: Timestamp,
@@ -591,13 +588,12 @@ async fn reach(
 
 async fn pull(
     flow: &Weak<Flow>,
-    router: &MarketRouter,
+    router: &Arc<MarketRouter>,
     disk: &Disk,
     id: &InstrumentId,
     now: Timestamp,
 ) {
     let mut foreground = None;
-    let mut saving: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     loop {
         let Some(want) = flow.upgrade().and_then(|f| f.reach.lock().wanted()) else {
             return;
@@ -619,17 +615,10 @@ async fn pull(
                 return;
             }
             match r.next(disk.calendar, &missing, want) {
-                Some(c) => Some(c),
-                None if saving.is_empty() && r.settle(want) => return,
-                None => None,
+                Some(c) => c,
+                None if r.settle(want) => return,
+                None => continue,
             }
-        };
-        let Some(chunk) = chunk else {
-            drop(f);
-            for s in saving.drain(..) {
-                let _ = s.await;
-            }
-            continue;
         };
         f.shown.lock().pin(disk, chunk);
         let rank = if beside_unstudied_read(&f) {
@@ -641,20 +630,16 @@ async fn pull(
         };
         drop(f);
         router.minute_fills().idle().await;
-        let ask = super::once_served(router, id, || saved::ask(router, id, chunk));
+        let ask = super::once_served(router, id, || disk.fetch(router, chunk, now));
         let answer = line::ranked(Arc::new(move || rank), ask).await;
         let Some(f) = flow.upgrade() else { return };
         match answer {
-            Ok(rows) => {
+            Ok(_) => {
                 f.reach.lock().mark(chunk);
-                saving.push(tokio::spawn(save_pulled(
-                    Weak::clone(flow),
-                    disk.clone(),
-                    id.clone(),
-                    rows,
-                    chunk,
-                    now,
-                )));
+                if opens_its_session(disk.calendar, chunk) {
+                    f.sessions_pulled.fetch_add(1, Ordering::Relaxed);
+                    f.filled.send_modify(|n| *n += 1);
+                }
             }
             Err(e) => {
                 tracing::info!(%id, error = %e, "the connection gave no older trades");
@@ -672,33 +657,6 @@ async fn pull(
                 f.reach.lock().refuse(chunk.end);
             }
         }
-    }
-}
-
-async fn save_pulled(
-    flow: Weak<Flow>,
-    disk: Disk,
-    id: InstrumentId,
-    rows: Vec<TickRow>,
-    chunk: Span,
-    now: Timestamp,
-) {
-    let calendar = disk.calendar;
-    let kept = tokio::task::spawn_blocking(move || {
-        disk.saved
-            .save_answer(&disk.contract, disk.calendar, &rows, chunk, now)
-    })
-    .await;
-    if let Ok(Err(e)) = kept {
-        tracing::warn!(%id, error = %e, "older trades were not saved");
-    }
-    let Some(f) = flow.upgrade() else {
-        return;
-    };
-    f.reach.lock().landed(chunk);
-    if opens_its_session(calendar, chunk) {
-        f.sessions_pulled.fetch_add(1, Ordering::Relaxed);
-        f.filled.send_modify(|n| *n += 1);
     }
 }
 
@@ -751,17 +709,13 @@ mod tests {
     }
 
     #[test]
-    fn a_piece_answered_but_not_yet_saved_still_lands_within_its_span() {
+    fn a_piece_once_answered_is_not_asked_again() {
         let cal = SessionCalendar::CmeEquityIndex;
         let mut r = Reach::default();
         let want = Span::new(at(1, 12, 0), at(1, 18, 0));
         let piece = Span::new(at(1, 12, 0), at(1, 18, 0));
         r.mark(piece);
-        assert_eq!(r.next(cal, &[piece], want), None, "nothing is asked twice");
-        assert!(r.lands_within(Span::new(at(1, 12, 0), at(1, 13, 0))));
-        assert!(!r.lands_within(Span::new(at(1, 18, 0), at(1, 19, 0))));
-        r.landed(piece);
-        assert!(!r.lands_within(want), "once saved, a read of it is whole");
+        assert_eq!(r.next(cal, &[piece], want), None);
     }
 
     #[tokio::test(start_paused = true)]

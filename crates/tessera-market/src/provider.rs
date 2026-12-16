@@ -110,6 +110,15 @@ pub struct TradesRequest {
     pub limit: Option<usize>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplayedPiece {
+    pub from: Timestamp,
+    pub to: Timestamp,
+    pub trades: Vec<Trade>,
+}
+
+pub type KeepPiece<'a> = &'a (dyn Fn(ReplayedPiece) + Send + Sync);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BookSide {
     Bid,
@@ -324,6 +333,20 @@ pub trait MarketDataProvider: Send + Sync + 'static {
             self.id(),
             req.instrument
         )))
+    }
+
+    async fn replay_trades_piecewise(
+        &self,
+        req: TradesRequest,
+        keep: KeepPiece<'_>,
+    ) -> Result<(), MarketError> {
+        let (from, to) = (
+            req.from.unwrap_or(Timestamp(i64::MIN)),
+            req.to.unwrap_or(Timestamp(i64::MAX)),
+        );
+        let trades = self.replay_trades(req).await?;
+        keep(ReplayedPiece { from, to, trades });
+        Ok(())
     }
 
     fn serves_profile_minutes(&self) -> bool {
