@@ -591,11 +591,12 @@ mod tests {
         assert_eq!(sidecar.status(), SidecarStatus::Stopped);
     }
 
-    #[test]
-    fn a_runtime_that_hands_nothing_over_is_still_stopped() {
+    #[tokio::test]
+    async fn a_runtime_that_hands_nothing_over_is_still_stopped() {
         let sidecar = Sidecar::start(sh(
             r#"echo '{"event":"ready","port":4242,"token":"t0k","version":"x"}'; cat > /dev/null"#,
         ));
+        sidecar.connection(Duration::from_secs(5)).await.unwrap();
         let handed =
             sidecar.hand_over_and_stop(Path::new("/next/tessera-runtime"), Duration::from_secs(5));
         assert!(handed.is_empty());
