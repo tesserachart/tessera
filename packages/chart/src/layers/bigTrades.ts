@@ -353,20 +353,28 @@ class BubbleGrid {
   }
 }
 
+function figuresTouch(p: Placed, q: Placed, x: number): boolean {
+  if (!p.label || !q.label) return false;
+  return Math.abs(q.x - x) < (p.figureW + q.figureW) / 2 && Math.abs(q.y - p.y) < (p.figureH + q.figureH) / 2;
+}
+
+function hides(p: Placed, q: Placed, x: number): boolean {
+  return overlapShare(Math.hypot(q.x - x, q.y - p.y), p.r, q.r) > OVERLAP_NUDGE_FROM || figuresTouch(p, q, x);
+}
+
 function shiftOffLarger(p: Placed, q: Placed): number {
-  if (q.r < p.r || Math.abs(q.x - p.x) > q.r || Math.abs(q.y - p.y) > q.r) return 0;
-  if (overlapShare(Math.hypot(q.x - p.x, q.y - p.y), p.r, q.r) <= OVERLAP_NUDGE_FROM) return 0;
+  if (q.r < p.r || Math.abs(q.x - p.x) >= p.r + q.r || Math.abs(q.y - p.y) >= p.r + q.r) return 0;
+  if (!hides(p, q, p.x)) return 0;
+  const reach = Math.max(0, q.x - p.x) + p.r + q.r;
   let shift = NUDGE_STEP_PX;
-  const reach = p.r + q.r;
-  while (shift < reach && overlapShare(Math.hypot(q.x - p.x - shift, q.y - p.y), p.r, q.r) > OVERLAP_NUDGE_FROM)
-    shift += NUDGE_STEP_PX;
+  while (shift < reach && hides(p, q, p.x + shift)) shift += NUDGE_STEP_PX;
   return shift;
 }
 
 function nudgeOffLarger(placed: Placed[]): void {
   let largest = 1;
   for (const p of placed) largest = Math.max(largest, p.r);
-  const grid = new BubbleGrid(largest);
+  const grid = new BubbleGrid(2 * largest);
   for (let k = 0; k < placed.length; k++) {
     const p = placed[k]!;
     let near = grid.after(0, p.x, p.y);
@@ -390,6 +398,8 @@ function spriteRadius(r: number): number {
 interface Placed extends BigTradeMarker {
   label: string;
   labelPx: number;
+  figureW: number;
+  figureH: number;
   sprite: { canvas: unknown; size: number } | null;
   labelSprite: LabelSprite | null;
 }
@@ -571,9 +581,19 @@ export class BigTradesLayer implements Layer, FlowReadout, AskSource {
       const natural = bubbleRadius(t.size, reference, spacing);
       const cap = stem ? Math.max(LANE_MIN, spacing / 2 + CELL_SPILL) : Number.NaN;
       const r = Number.isNaN(cap) ? natural : Math.max(LANE_MIN, Math.min(natural, cap));
-      placed.push({ x, y, r, trade: t, label: '', labelPx: 0, sprite: null, labelSprite: null });
+      placed.push({
+        x,
+        y,
+        r,
+        trade: t,
+        label: '',
+        labelPx: 0,
+        figureW: 0,
+        figureH: 0,
+        sprite: null,
+        labelSprite: null,
+      });
     }
-    nudgeOffLarger(placed);
     if (labelFont !== this.fitsFont) {
       this.fits.clear();
       this.fitsFont = labelFont;
@@ -581,9 +601,13 @@ export class BigTradesLayer implements Layer, FlowReadout, AskSource {
     if (labelled)
       for (const p of placed) {
         const fitted = this.fitted(p.trade.size, p.r, widthAt);
+        const halo = labelHalo(fitted.px);
         p.label = fitted.text;
         p.labelPx = fitted.px;
+        p.figureW = widthAt(fitted.text, fitted.px) + halo;
+        p.figureH = DIGIT_HEIGHT_EM * fitted.px + halo;
       }
+    nudgeOffLarger(placed);
     this.placed = placed;
     this.drawOrder = [...placed].sort((a, b) => a.r - b.r);
     this.paint(rc);

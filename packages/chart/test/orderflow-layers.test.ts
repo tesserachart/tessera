@@ -2405,16 +2405,17 @@ describe('big trades layer', () => {
 
   describe('overlapping bubbles', () => {
     const SPACING = 12;
-    const setup = (share: number) => {
+    const setup = (share: number, { sizes = [107, 67], reference = 50, showSize = false } = {}) => {
       const { bars } = market(60);
       const chart = chartWith(bars, { width: 900, height: 500, dpr: 1 });
       const bar = bars[30]!;
-      const bigR = bubbleRadius(107, 50, SPACING);
-      const smallR = bubbleRadius(67, 50, SPACING);
-      const trades = [trade(1, bar.t + 1000, bar.c, 107, 1), trade(2, bar.t + 2000, bar.c, 67, -1)];
+      const [bigSize, smallSize] = sizes as [number, number];
+      const bigR = bubbleRadius(bigSize, reference, SPACING);
+      const smallR = bubbleRadius(smallSize, reference, SPACING);
+      const trades = [trade(1, bar.t + 1000, bar.c, bigSize, 1), trade(2, bar.t + 2000, bar.c, smallSize, -1)];
       const big = new BigTradesLayer({
         id: 'bt',
-        options: { showSize: false },
+        options: { showSize },
         createCanvas: (w, h) => createCanvas(w, h),
       });
       chart.addLayer(big);
@@ -2435,7 +2436,7 @@ describe('big trades layer', () => {
         }
       }
       trades[1] = { ...trades[1]!, price: bestPrice };
-      big.setSource(sourceOf(trades, 50));
+      big.setSource(sourceOf(trades, reference));
       chart.render(true);
       const c = chart.coords();
       return { chart, big, centre: c.xOfIndex(30), bigR, smallR };
@@ -2461,6 +2462,30 @@ describe('big trades layer', () => {
       expect(big.markersAt(small.x, small.y)[0]!.trade.ref, 'the top one wins the hover').toBe('2');
       expect(refs(big.markersAt(large.x - bigR + 2, large.y)), 'the bigger one is still reachable').toEqual(['1']);
       expect(big.hitTest(small.x, small.y)?.objectId).toBe('2');
+      chart.destroy();
+    });
+
+    it('nudges the smaller of a ~50% overlap just clear of the bigger figure, both read and both hover', () => {
+      const { chart, big, centre, bigR, smallR } = setup(0.5, { sizes: [116, 98], reference: 90, showSize: true });
+      const large = byRef(big, '1');
+      const small = byRef(big, '2');
+      expect([large.label, small.label]).toEqual(['116', '98']);
+      expect(overlapShare(Math.abs(large.y - small.y), smallR, bigR)).toBeCloseTo(0.5, 1);
+      const figure = (p: Placed, x = p.x) => {
+        const halo = (ORDERFLOW_STYLE.bubbleLabelHalo * p.labelPx) / 10.5;
+        const w = labelWidth(p.label, p.labelPx) + halo;
+        const h = 0.75 * p.labelPx + halo;
+        return { left: x - w / 2, right: x + w / 2, top: p.y - h / 2, bottom: p.y + h / 2 };
+      };
+      const apart = (a: ReturnType<typeof figure>, b: ReturnType<typeof figure>) =>
+        a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top;
+      expect(apart(figure(small, centre), figure(large)), 'at its own spot the 116 sits on the 98').toBe(false);
+      expect(large.x).toBe(centre);
+      expect(small.x).toBeGreaterThan(centre);
+      expect(apart(figure(small), figure(large)), 'both figures read').toBe(true);
+      expect(apart(figure(small, small.x - 0.5), figure(large)), 'nudged just enough').toBe(false);
+      expect(big.markersAt(small.x, small.y)[0]!.trade.ref, 'the 98 hovers on its figure').toBe('2');
+      expect(big.markersAt(large.x, large.y)[0]!.trade.ref, 'the 116 hovers on its figure').toBe('1');
       chart.destroy();
     });
 
