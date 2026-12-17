@@ -205,8 +205,10 @@ typecheck, eslint, knip, vitest, perf, cargo-test, shell and smoke. `e2e-agent` 
   and CVD and the footprint against its own baseline; `--setup rollover-5m` opens the same chart four and a half minutes
   after the 23:00 UTC daily open, with the feed silent on the volume-profile minutes of the trade date in progress and
   each tick reply stopped at 10,000 prints; `--trace` prints each study's loading words as they change;
-  `--scenes cold,warm,added` adds each study in turn to a cold chart; `busy` opens the desk on an empty data directory 15 s
-  after the fill started, while it streams; `--calls` lists the desk's slow tool calls by tool. `--save` writes the baseline;
+  `--scenes cold,reload,warm,next-day` adds `reload` (the cold page reloaded, the runtime still running) and `next-day`
+  (a fresh directory where the desk was open the evening before, after that session closed, until it settled, then the
+  runtime started again on the next day); `warm` and `next-day` open the saved desk as it was; `--scenes cold,warm,added`
+  adds each study in turn to a cold chart; `busy` opens the desk on an empty data directory 15 s after the fill started, while it streams; `--calls` lists the desk's slow tool calls by tool. `--save` writes the baseline;
   a pull request that claims a loading time cites the bench before and after. The fake login answers volume-profile
   minutes at their live wire size (#623: 150 bytes a minute and 41 a price, against 175 a print), paced on the same
   line; `TESSERA_TEST_PROFILE_MINUTES=off` measures the same build on ticks alone.

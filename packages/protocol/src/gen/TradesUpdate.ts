@@ -5,4 +5,4 @@ import type { CompactTrade } from "./CompactTrade";
 import type { DataSource } from "./DataSource";
 import type { InstrumentId } from "./InstrumentId";
 
-export type TradesUpdate = { instrument: InstrumentId, seq: number, trades: Array<CompactTrade>, aggressorSource: AggressorSource | null, source: DataSource, bigTrades?: Array<BigTrade>, segment?: number, };
+export type TradesUpdate = { instrument: InstrumentId, seq: number, trades: Array<CompactTrade>, aggressorSource: AggressorSource | null, source: DataSource, bigTrades?: Array<BigTrade>, segment?: number, pastHeld?: number, };

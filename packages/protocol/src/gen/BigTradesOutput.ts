@@ -69,6 +69,11 @@ gaps: Array<PrintGap>,
  */
 filling: boolean, 
 /**
+ * A model that tiers this answer's events is still being read or pulled, so a tier may still
+ * change. False: every tier given is final, though `filling` may still bring more events.
+ */
+tiersFilling: boolean, 
+/**
  * How much of the days to load the answer holds.
  */
 loaded: PrintsLoaded, 

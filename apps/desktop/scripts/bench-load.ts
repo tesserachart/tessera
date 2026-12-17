@@ -97,6 +97,7 @@ const baselinePath = join(repo, 'apps/desktop/bench', scene.baseline);
 // One live Rithmic connection (Apex, NQ, 26 Nov 2026, #606) answers a tick replay after about 1.2 s, then sends
 // about 9,000 prints a second, shared by every replay running at once.
 const LIVE_FEED = { requestMs: 1_200, printsPerSecond: 9_000 };
+const DAY_BEFORE = '2026-10-01T17:30:00-04:00';
 interface Quirks {
   minutesToday?: 'silent' | 'refused';
   replyStop?: number;
@@ -123,10 +124,12 @@ const sceneKinds: readonly string[] = scene.template
   ? (TEMPLATE_KINDS[scene.template] ?? [])
   : scene.layers.map((l) => l.kind);
 const STUDIES = ALL_STUDIES.filter((s) => s.kind === null || sceneKinds.includes(s.kind));
-type Mode = 'cold' | 'warm' | 'added' | 'busy';
-const MODES = (['cold', 'warm', 'added', 'busy'] as const).filter((m) => args.scenes.split(',').includes(m));
-if (MODES.length === 0 || (MODES.includes('warm') && !MODES.includes('cold'))) {
-  console.error('[bench] --scenes lists cold, warm, added or busy; warm needs cold');
+type Mode = 'cold' | 'reload' | 'warm' | 'next-day' | 'added' | 'busy';
+const MODES = (['cold', 'reload', 'warm', 'next-day', 'added', 'busy'] as const).filter((m) =>
+  args.scenes.split(',').includes(m),
+);
+if (MODES.length === 0 || ((MODES.includes('warm') || MODES.includes('reload')) && !MODES.includes('cold'))) {
+  console.error('[bench] --scenes lists cold, reload, warm, next-day, added or busy; reload and warm need cold');
   process.exit(2);
 }
 if (MODES.includes('busy') && Number(args.fill) === 0) {
@@ -213,7 +216,7 @@ class Sim {
     this.ticket = ready.ticket;
   }
 
-  static async start(dataDir: string, log: string | null): Promise<Sim> {
+  static async start(dataDir: string, log: string | null, now?: string): Promise<Sim> {
     const child = spawn(bin, ['serve', '--port', '0', '--ui-dir', uiDir, '--data-dir', dataDir, '--launch-tickets'], {
       stdio: ['pipe', 'pipe', log ? openSync(log, 'a') : 'ignore'],
       env: {
@@ -221,7 +224,7 @@ class Sim {
         TESSERA_TEST_MARKET: 'rithmic',
         TESSERA_TEST_HISTORY_MS: String(LIVE_FEED.requestMs),
         TESSERA_TEST_PRINTS_PER_SECOND: String(LIVE_FEED.printsPerSecond),
-        ...(setup.now ? { TESSERA_TEST_NOW: setup.now } : {}),
+        ...((now ?? setup.now) ? { TESSERA_TEST_NOW: now ?? setup.now } : {}),
         ...(setup.quirks?.minutesToday ? { TESSERA_TEST_MINUTES_TODAY: setup.quirks.minutesToday } : {}),
         ...(setup.quirks?.replyStop ? { TESSERA_TEST_REPLY_STOP: String(setup.quirks.replyStop) } : {}),
       },
@@ -325,14 +328,18 @@ async function fillRunning(sim: Sim, id: string): Promise<boolean> {
 }
 
 async function openChart(sim: Sim, mode: Mode): Promise<{ layerKinds: Map<string, string>; fill: string | null }> {
+  if (mode === 'reload') return { layerKinds: await chartLayers(sim), fill: null };
   await sim.tool('connections.add_rithmic', LOGIN);
-  await sim.tool('chart.set_symbol', { ...TILE, instrument: INSTRUMENT });
-  await sim.tool('chart.set_timeframe', { ...TILE, tf: setup.tf });
-  if (mode !== 'added') {
-    if (setup.template) await sim.tool('chart.apply_template', { ...TILE, template: setup.template });
-    for (const l of setup.template ? [] : scene.layers) await sim.tool('chart.add_layer', { ...TILE, ...l });
+  const savedWorkspace = mode === 'warm' || mode === 'next-day';
+  if (!savedWorkspace) {
+    await sim.tool('chart.set_symbol', { ...TILE, instrument: INSTRUMENT });
+    await sim.tool('chart.set_timeframe', { ...TILE, tf: setup.tf });
+    if (mode !== 'added') {
+      if (setup.template) await sim.tool('chart.apply_template', { ...TILE, template: setup.template });
+      for (const l of setup.template ? [] : scene.layers) await sim.tool('chart.add_layer', { ...TILE, ...l });
+    }
+    await sim.tool('workspace.save', { layoutId: TILE.layoutId });
   }
-  await sim.tool('workspace.save', { layoutId: TILE.layoutId });
   const layerKinds = await chartLayers(sim);
   let fill: string | null = null;
   if (setup.fillDays > 0) {
@@ -527,12 +534,11 @@ async function measure(
   sim: Sim,
   mode: Mode,
   run: number,
-): Promise<{ timings: Partial<Record<StudyKey, Timing>>; fill: Fill; calls: Call[] }> {
+  opened: Page | null = null,
+  label: string = mode,
+): Promise<{ timings: Partial<Record<StudyKey, Timing>>; fill: Fill; calls: Call[]; page: Page }> {
   const { layerKinds, fill } = await openChart(sim, mode);
-  const context = await browser.newContext({ viewport: { width: 1600, height: 1000 } });
-  await context.addInitScript(recordFramesAndCalls);
-  const page = await context.newPage();
-  page.on('pageerror', (e) => console.error('[bench] page error:', e.message));
+  const page = opened ?? (await newPage(browser));
   const watch = new Watch(layerKinds);
   const drain = async (p: Page) => {
     const frames = await p.evaluate(() =>
@@ -541,7 +547,8 @@ async function measure(
     for (const f of frames) watch.take(f);
     return p.evaluate(() => performance.now());
   };
-  await page.goto(`${sim.origin}/#ticket=${sim.ticket}`);
+  if (opened) await page.reload();
+  else await page.goto(`${sim.origin}/#ticket=${sim.ticket}`);
   const limit = setup.timeoutS * 1000;
   const added: Partial<Record<StudyKey, number>> = {};
   const until = async (done: (now: number) => boolean, cap: number) => {
@@ -567,12 +574,19 @@ async function measure(
   }
   if (args.shots) {
     mkdirSync(args.shots, { recursive: true });
-    await page.screenshot({ path: join(args.shots, `run${String(run + 1)}-${mode}.png`) });
+    await page.screenshot({ path: join(args.shots, `run${String(run + 1)}-${label}.png`) });
   }
   const calls = await page.evaluate(() => (window as unknown as { __benchCalls: Call[] }).__benchCalls);
   const filled = await fillState(sim, fill);
-  await context.close();
-  return { timings: watch.finish(added), fill: filled, calls };
+  return { timings: watch.finish(added), fill: filled, calls, page };
+}
+
+async function newPage(browser: Browser): Promise<Page> {
+  const context = await browser.newContext({ viewport: { width: 1600, height: 1000 } });
+  await context.addInitScript(recordFramesAndCalls);
+  const page = await context.newPage();
+  page.on('pageerror', (e) => console.error('[bench] page error:', e.message));
+  return page;
 }
 
 async function oneRun(browser: Browser, run: number): Promise<Run> {
@@ -580,23 +594,43 @@ async function oneRun(browser: Browser, run: number): Promise<Run> {
   const fills: Run['fills'] = {};
   const calls: Run['calls'] = {};
   let dataDir = '';
+  let sim: Sim | null = null;
+  let page: Page | null = null;
+  const closePage = async () => {
+    await page?.context().close();
+    page = null;
+  };
+  const logOf = (mode: string) => (args.log ? `${args.log}.run${String(run + 1)}-${mode}.log` : null);
+  const fresh = () => {
+    if (dataDir) rmSync(dataDir, { recursive: true, force: true });
+    dataDir = mkdtempSync(join(tmpdir(), 'tessera-bench-load-'));
+  };
   try {
     for (const mode of MODES) {
-      if (mode !== 'warm') {
-        if (dataDir) rmSync(dataDir, { recursive: true, force: true });
-        dataDir = mkdtempSync(join(tmpdir(), 'tessera-bench-load-'));
+      if (mode !== 'reload') {
+        await closePage();
+        await sim?.stop();
+        sim = null;
       }
-      const sim = await Sim.start(dataDir, args.log ? `${args.log}.run${String(run + 1)}-${mode}.log` : null);
-      try {
-        const m = await measure(browser, sim, mode, run);
-        sheet[mode] = m.timings;
-        fills[mode] = m.fill;
-        calls[mode] = m.calls;
-      } finally {
-        await sim.stop();
+      if (mode !== 'warm' && mode !== 'reload') fresh();
+      if (mode === 'next-day') {
+        const before = await Sim.start(dataDir, logOf('day-before'), DAY_BEFORE);
+        try {
+          await (await measure(browser, before, 'cold', run, null, 'day-before')).page.context().close();
+        } finally {
+          await before.stop();
+        }
       }
+      sim ??= await Sim.start(dataDir, logOf(mode));
+      const m = await measure(browser, sim, mode, run, mode === 'reload' ? page : null);
+      page = m.page;
+      sheet[mode] = m.timings;
+      fills[mode] = m.fill;
+      calls[mode] = m.calls;
     }
   } finally {
+    await closePage();
+    await sim?.stop();
     if (dataDir) rmSync(dataDir, { recursive: true, force: true });
   }
   return { sheet, fills, calls };
@@ -686,7 +720,13 @@ function report(sheet: Sheet, runs: readonly Run[], baseline: Baseline | null): 
   console.info(
     'seconds from opening the app to each study drawn (its first picture, partial or not), whole (its first picture of every session it reads, not loading) and settled (its last refine, done loading);',
   );
-  console.info('cold: an empty data directory; warm: the same directory opened again right after the cold measure');
+  console.info(
+    'cold: an empty data directory; reload: the app opened again on the same runtime; warm: the runtime restarted on the same directory',
+  );
+  if (MODES.includes('next-day'))
+    console.info(
+      'next-day: a fresh directory where the desk was open the day before until it settled, the runtime restarted on the next day',
+    );
   if (MODES.includes('busy'))
     console.info(
       `busy: an empty data directory, the desk opened ${String(BUSY_AFTER_MS / 1000)} s after the history fill started, while it streams`,

@@ -820,62 +820,65 @@ impl MarketDataProvider for RithmicMarket {
             end: to.0.div_euclid(NANOS_PER_SEC) + 1,
         };
         let mut pager = TickPager::new(window);
-        let mut widened = false;
-        let _pages = self.session.claim_history();
-        while let Some(w) = pager.next_window() {
-            let reply = replay_ticks(
-                &self.session,
-                &self.tick_pace,
-                &key,
-                &req.instrument,
-                w,
-                widened,
-            )
-            .await?;
-            let mut seconds: Vec<i64> = reply.trades.iter().map(|t| t.ts.secs()).collect();
-            seconds.sort_unstable();
-            let answer = TickAnswer {
-                rows: reply.rows,
-                cap: reply.cap,
-                seconds: &seconds,
-                reached_end: reply.reached_end,
-            };
-            let verdict = pager.judge(&mut self.tick_pace.lock(), answer);
-            let whole = match verdict {
-                TickVerdict::Whole => w,
-                TickVerdict::Complete(c) => c,
-                TickVerdict::Stuck if reply.turn < history::REPLY_STREAMS => {
-                    pager.again(w);
-                    widened = true;
-                    continue;
+        self.session
+            .in_history_pages(async {
+                let mut widened = false;
+                while let Some(w) = pager.next_window() {
+                    let reply = replay_ticks(
+                        &self.session,
+                        &self.tick_pace,
+                        &key,
+                        &req.instrument,
+                        w,
+                        widened,
+                    )
+                    .await?;
+                    let mut seconds: Vec<i64> = reply.trades.iter().map(|t| t.ts.secs()).collect();
+                    seconds.sort_unstable();
+                    let answer = TickAnswer {
+                        rows: reply.rows,
+                        cap: reply.cap,
+                        seconds: &seconds,
+                        reached_end: reply.reached_end,
+                    };
+                    let verdict = pager.judge(&mut self.tick_pace.lock(), answer);
+                    let whole = match verdict {
+                        TickVerdict::Whole => w,
+                        TickVerdict::Complete(c) => c,
+                        TickVerdict::Stuck if reply.turn < history::REPLY_STREAMS => {
+                            pager.again(w);
+                            widened = true;
+                            continue;
+                        }
+                        TickVerdict::Stuck => {
+                            return Err(MarketError::Unsupported(format!(
+                                "Rithmic holds more than {} prints of {} within two seconds at {}",
+                                reply.cap,
+                                req.instrument,
+                                Timestamp::from_secs(w.start)
+                            )));
+                        }
+                    };
+                    let piece_from = Timestamp::from_secs(whole.start).max(from);
+                    let piece_to = Timestamp::from_secs(whole.end).min(to);
+                    if piece_from >= piece_to {
+                        continue;
+                    }
+                    let mut trades: Vec<Trade> = reply
+                        .trades
+                        .into_iter()
+                        .filter(|t| t.ts >= piece_from && t.ts < piece_to)
+                        .collect();
+                    trades.sort_by_key(|t| t.ts);
+                    keep(ReplayedPiece {
+                        from: piece_from,
+                        to: piece_to,
+                        trades,
+                    });
                 }
-                TickVerdict::Stuck => {
-                    return Err(MarketError::Unsupported(format!(
-                        "Rithmic holds more than {} prints of {} within two seconds at {}",
-                        reply.cap,
-                        req.instrument,
-                        Timestamp::from_secs(w.start)
-                    )));
-                }
-            };
-            let piece_from = Timestamp::from_secs(whole.start).max(from);
-            let piece_to = Timestamp::from_secs(whole.end).min(to);
-            if piece_from >= piece_to {
-                continue;
-            }
-            let mut trades: Vec<Trade> = reply
-                .trades
-                .into_iter()
-                .filter(|t| t.ts >= piece_from && t.ts < piece_to)
-                .collect();
-            trades.sort_by_key(|t| t.ts);
-            keep(ReplayedPiece {
-                from: piece_from,
-                to: piece_to,
-                trades,
-            });
-        }
-        Ok(())
+                Ok(())
+            })
+            .await
     }
 
     fn serves_profile_minutes(&self) -> bool {

@@ -1,5 +1,6 @@
 import {
   decideOutcome,
+  FOLLOW_NS,
   MIN_REACH_TICKS,
   watchOutcome,
   type AggTape,
@@ -29,6 +30,7 @@ import { AUTO_NEEDS_HISTORY, AUTO_SIZING, feedErrorWords, retryFeedError } from 
 import {
   DEFAULT_DAYS_TO_LOAD,
   Emitter,
+  gapsOf,
   loadedOf,
   settledGapsOf,
   NO_GAPS,
@@ -91,6 +93,19 @@ function liveTier(answered: AnsweredRule, e: LiveEvent): BigTradeTier | null {
 
 function untiered(t: BigTrade): BigTrade {
   return { ...t, tier: null, outcome: null };
+}
+
+function besideMissing(t: BigTrade, missing: readonly TimeSpan[], continuationMs: number): boolean {
+  const from = t.t - continuationMs;
+  const to = t.t + (t.durationMs ?? 0) + continuationMs + FOLLOW_NS / 1e6;
+  return missing.some((g) => g.from < to && from < g.to);
+}
+
+function finalTiers(out: BigTradesOutput): (t: BigTrade) => BigTrade {
+  if (out.tiersFilling) return untiered;
+  if (!out.filling) return (t) => t;
+  const missing = gapsOf(out.gaps);
+  return (t) => (besideMissing(t, missing, out.rule.continuationMs) ? untiered(t) : t);
 }
 
 function tieringKey(answered: AnsweredRule, floor: number): string {
@@ -302,6 +317,53 @@ function cover(spans: readonly HeldSpan[], from: number, to: number, floor: numb
   return merged;
 }
 
+class LiveEdge {
+  private epoch = -1;
+  private checked = 0;
+  private from = 0;
+  private floorMs = Number.NEGATIVE_INFINITY;
+  private judged = false;
+
+  constructor(
+    private readonly tape: TradeTape,
+    private readonly now: () => number,
+  ) {}
+
+  begin(): void {
+    this.epoch = -1;
+  }
+
+  firstPrint(): number {
+    const tape = this.tape;
+    if (this.epoch !== tape.epoch) {
+      this.epoch = tape.epoch;
+      this.judged = false;
+      this.floorMs = Number.NEGATIVE_INFINITY;
+      this.from = tape.start;
+      this.checked = tape.start;
+    }
+    if (!this.judged && tape.length > 0) {
+      this.judged = true;
+      const now = this.now();
+      if (now - tape.msAt(tape.end - 1) >= GAP_MS) this.floorMs = now;
+    }
+    for (let i = Math.max(this.checked, tape.start); i < tape.end; i++) {
+      const ms = tape.msAt(i);
+      if (ms < this.floorMs) this.from = i + 1;
+      else if (i > tape.start && ms - tape.msAt(i - 1) >= GAP_MS) this.from = i;
+    }
+    this.checked = tape.end;
+    this.from = Math.max(this.from, tape.start);
+    return this.from;
+  }
+
+  startMs(): number {
+    const i = this.firstPrint();
+    if (i < this.tape.end) return this.tape.msAt(i);
+    return Number.isFinite(this.floorMs) ? this.floorMs : this.now();
+  }
+}
+
 export class BigTradeFeed {
   readonly flow: InstrumentFlow;
   readonly grouping: Grouping;
@@ -317,6 +379,8 @@ export class BigTradeFeed {
   private allSettled = false;
   private readonly pending = new Set<string>();
   private readonly grouped: { agg: AggTape; release: () => void };
+  private readonly edge: LiveEdge;
+  private aggFrom = 0;
   private releaseTrades: (() => void) | null = null;
   private off: (() => void) | null = null;
   private history: BigTrade[] = [];
@@ -328,7 +392,7 @@ export class BigTradeFeed {
   private reading = false;
   private refused = false;
   private readonly reads = new Lifetime();
-  private readonly refill = new Refill(this.reads);
+  private readonly refill = new Refill(this.reads, (resume) => this.flow.onHeldMore(resume));
   private error: string | null = null;
   private sessionTries = 0;
   private live: BigTrade[] = [];
@@ -353,6 +417,7 @@ export class BigTradeFeed {
     this.flow = flow;
     this.grouping = grouping;
     this.grouped = flow.useAgg(grouping);
+    this.edge = new LiveEdge(flow.tape, () => flow.clock.now());
   }
 
   start(): void {
@@ -361,6 +426,7 @@ export class BigTradeFeed {
       this.pump();
       this.changed.emit();
     });
+    this.edge.begin();
     const anchor = this.liveStart();
     this.coveredFrom = anchor;
     this.coveredTo = anchor;
@@ -477,13 +543,16 @@ export class BigTradeFeed {
     this.changed.emit();
   }
 
-  private tapeStart(): number {
-    const tape = this.flow.tape;
-    return tape.length > 0 ? tape.msAt(tape.start) : this.flow.clock.now();
+  private liveStart(): number {
+    return this.live.length > this.head ? this.live[this.head]!.t : this.edge.startMs();
   }
 
-  private liveStart(): number {
-    return this.live.length > this.head ? this.live[this.head]!.t : this.tapeStart();
+  private liveAggStart(agg: AggTape): number {
+    const first = this.edge.firstPrint();
+    let i = Math.max(this.aggFrom, agg.start);
+    while (i < agg.end && agg.firstPrint[i & (agg.capacity - 1)]! < first) i++;
+    this.aggFrom = i;
+    return i;
   }
 
   between(fromMs: number, toMs: number): readonly BigTrade[] {
@@ -563,10 +632,11 @@ export class BigTradeFeed {
       this.liveTiering = tiering;
       this.openKey = '';
       this.openBig = null;
+      this.aggFrom = 0;
       this.version++;
     }
     if (floor === null) return;
-    const start = agg.start;
+    const start = this.liveAggStart(agg);
     if (this.cursor < start) this.cursor = start;
     let head = this.head;
     while (head < this.liveIdx.length && this.liveIdx[head]! < start) head++;
@@ -757,11 +827,11 @@ export class BigTradeFeed {
     else this.pending.delete(spanKey(span));
     const settled = settledGapsOf(out);
     if (settled) this.gaps = spliceGaps(this.gaps, from, to, settled);
-    if (!out.filling && to >= (this.settledNewest?.to ?? -Infinity)) this.settledNewest = { to, rule: out.rule };
+    if (!out.tiersFilling && to >= (this.settledNewest?.to ?? -Infinity)) this.settledNewest = { to, rule: out.rule };
+    const tiered = finalTiers(out);
     const read = out.trades.flatMap((t) => {
       const bubble = bubbleOf(t, `h:${String(t.t)}`);
-      if (!bubble) return [];
-      return [out.filling ? untiered(bubble) : bubble];
+      return bubble ? [tiered(bubble)] : [];
     });
     const inSpan = (t: BigTrade) =>
       t.t >= answered && t.t < to && t.size >= span.minSize && (span.maxSize === null || t.size <= span.maxSize);

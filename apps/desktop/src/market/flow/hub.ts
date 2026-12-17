@@ -24,7 +24,7 @@ import {
   type Timeframe,
   type TradesUpdate,
 } from '@tessera/protocol';
-import { Lifetime } from '../../app/lifetime.ts';
+import { Lifetime, type Wake } from '../../app/lifetime.ts';
 import { appClient } from '../../app/services.ts';
 import { WarmPool } from '../../app/warm.ts';
 import { feedErrorWords } from '../../shell/deskWords.ts';
@@ -176,7 +176,10 @@ export async function wholeAnswer<A extends Fillable>(
 export class Refill {
   private readonly asking = new Map<string, () => boolean>();
 
-  constructor(private readonly running: Lifetime) {}
+  constructor(
+    private readonly running: Lifetime,
+    private readonly wake?: Wake,
+  ) {}
 
   ask<A extends { readonly filling: boolean }>(
     key: string,
@@ -195,23 +198,26 @@ export class Refill {
       if (this.asking.get(key) === asking) this.asking.delete(key);
     };
     const again = (attempt: number) =>
-      this.running.after(sessionAgainMs(attempt), () =>
-        this.running.run(
-          question,
-          (answer) => {
-            if (answer.filling) {
-              progress?.(answer);
-              again(attempt + 1);
-              return;
-            }
-            end();
-            settled(answer);
-          },
-          (e) => {
-            end();
-            failed?.(e);
-          },
-        ),
+      this.running.after(
+        sessionAgainMs(attempt),
+        () =>
+          this.running.run(
+            question,
+            (answer) => {
+              if (answer.filling) {
+                progress?.(answer);
+                again(attempt + 1);
+                return;
+              }
+              end();
+              settled(answer);
+            },
+            (e) => {
+              end();
+              failed?.(e);
+            },
+          ),
+        this.wake,
       );
     again(1);
   }
@@ -280,6 +286,9 @@ export class InstrumentFlow {
   readonly bigs = new LiveBigTrades();
   readonly bookChanged = new Emitter();
   readonly tradesChanged = new Emitter();
+  readonly heldMore = new Emitter();
+  readonly onHeldMore: Wake = (resume) => this.heldMore.on(resume);
+  private pastHeld: number | null = null;
   readonly statusChanged = new Emitter();
   readonly info: FlowSource = { source: null, aggressorSource: null };
   threshold: BigTradeThreshold | null = null;
@@ -390,6 +399,10 @@ export class InstrumentFlow {
     const snapshot = e.meta.seq === 0 || reconnected;
     this.info.source = u.source;
     if (u.aggressorSource) this.info.aggressorSource = u.aggressorSource;
+    if (u.pastHeld !== undefined && u.pastHeld !== this.pastHeld) {
+      this.pastHeld = u.pastHeld;
+      this.heldMore.emit();
+    }
     const batch = { seq: u.seq, trades: u.trades };
     if (reconnected) this.tape.reset();
     const r = snapshot ? this.tape.applySnapshot(batch) : this.tape.apply(batch);
@@ -430,10 +443,14 @@ export class InstrumentFlow {
         if (out.aggressorSource) this.info.aggressorSource = out.aggressorSource;
         this.tradesChanged.emit();
         if (out.threshold?.filling) {
-          this.reads.after(sessionAgainMs(++this.thresholdTries), () => {
-            loaded();
-            this.loadThreshold();
-          });
+          this.reads.after(
+            sessionAgainMs(++this.thresholdTries),
+            () => {
+              loaded();
+              this.loadThreshold();
+            },
+            this.onHeldMore,
+          );
           return;
         }
         this.thresholdDay = day;

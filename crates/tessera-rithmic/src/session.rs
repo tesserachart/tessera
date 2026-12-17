@@ -633,8 +633,8 @@ impl Session {
         })
     }
 
-    pub(crate) fn claim_history(&self) -> tessera_market::line::Claim {
-        self.line.claim()
+    pub(crate) async fn in_history_pages<F: std::future::Future>(&self, work: F) -> F::Output {
+        self.line.in_pages(work).await
     }
 
     pub(crate) async fn with_history<T, F, Fut>(self: &Arc<Self>, f: F) -> Result<T, MarketError>

@@ -29,6 +29,10 @@ impl Priority {
         }
     }
 
+    fn pages_in_order(self) -> bool {
+        matches!(self, Priority::Bars | Priority::Foreground)
+    }
+
     fn served_before(self, other: Priority) -> bool {
         self.rank() < other.rank()
     }
@@ -117,12 +121,23 @@ impl Keep {
     }
 }
 
+tokio::task_local! {
+    static PAGES: Pages;
+}
+
+#[derive(Clone)]
+struct Pages {
+    queue: Arc<Mutex<Queue>>,
+    place: u64,
+}
+
 fn foreground() -> Rank {
     Arc::new(|| Priority::Foreground)
 }
 
 struct Waiter {
     rank: Option<Rank>,
+    place: u64,
     kept: Option<u64>,
     tx: oneshot::Sender<Turn>,
 }
@@ -138,12 +153,19 @@ impl Waiter {
 struct Held {
     id: u64,
     rank: Rank,
+    place: Option<u64>,
     lapses: bool,
     turns: usize,
     idle_since: Instant,
 }
 
 impl Held {
+    fn holds(&self, p: Priority, place: u64) -> bool {
+        let own = (self.rank)();
+        own.served_before(p)
+            || (own == p && p.pages_in_order() && self.place.is_some_and(|at| at < place))
+    }
+
     fn lapses_at(&self) -> Option<Instant> {
         (self.lapses && self.turns == 0).then(|| self.idle_since + KEPT_BETWEEN_ASKS)
     }
@@ -161,6 +183,7 @@ struct Queue {
     waiting: VecDeque<Waiter>,
     claims: Vec<Held>,
     claimed: u64,
+    arrived: u64,
     wake_at: Option<Instant>,
 }
 
@@ -175,17 +198,20 @@ impl std::fmt::Debug for Queue {
 
 impl Queue {
     fn next(&mut self) -> Next {
-        let mut at: Option<(usize, Priority)> = None;
+        let mut at: Option<(usize, Priority, u64)> = None;
         for (i, w) in self.waiting.iter().enumerate() {
             let p = w.priority();
-            if at.is_none_or(|(_, best)| p.served_before(best)) {
-                at = Some((i, p));
+            let ahead = at.is_none_or(|(_, best, place)| {
+                p.served_before(best) || (p == best && w.place < place)
+            });
+            if ahead {
+                at = Some((i, p, w.place));
             }
         }
-        let Some((i, p)) = at else {
+        let Some((i, p, place)) = at else {
             return Next::Idle;
         };
-        match self.hold_for(p) {
+        match self.hold_for(p, place) {
             Hold::Free => {}
             Hold::Held => return Next::Idle,
             Hold::Until(at) => return Next::WakeAt(at),
@@ -197,10 +223,10 @@ impl Queue {
         Next::Hand(w.tx, w.kept)
     }
 
-    fn hold_for(&self, p: Priority) -> Hold {
+    fn hold_for(&self, p: Priority, place: u64) -> Hold {
         let now = Instant::now();
         let mut until: Option<Instant> = None;
-        for c in self.claims.iter().filter(|c| (c.rank)().served_before(p)) {
+        for c in self.claims.iter().filter(|c| c.holds(p, place)) {
             match c.lapses_at() {
                 None => return Hold::Held,
                 Some(at) if at > now => until = Some(until.map_or(at, |u| u.max(at))),
@@ -208,6 +234,11 @@ impl Queue {
             }
         }
         until.map_or(Hold::Free, Hold::Until)
+    }
+
+    fn arrive(&mut self) -> u64 {
+        self.arrived += 1;
+        self.arrived
     }
 
     fn took(&mut self, kept: Option<u64>) {
@@ -253,10 +284,25 @@ impl Line {
     }
 
     pub fn claim(&self) -> Claim {
-        self.claim_with(
-            RANK.try_with(Arc::clone).unwrap_or_else(|_| foreground()),
-            false,
-        )
+        self.claim_with(rank(), false)
+    }
+
+    pub async fn in_pages<F: Future>(&self, work: F) -> F::Output {
+        let claim = self.claim();
+        let place = {
+            let mut q = self.queue.lock();
+            let place = q.arrive();
+            if let Some(c) = q.claims.iter_mut().find(|c| c.id == claim.id) {
+                c.place = Some(place);
+            }
+            place
+        };
+        let _claim = claim;
+        let pages = Pages {
+            queue: Arc::clone(&self.queue),
+            place,
+        };
+        PAGES.scope(pages, work).await
     }
 
     fn claim_with(&self, rank: Rank, lapses: bool) -> Claim {
@@ -266,6 +312,7 @@ impl Line {
         q.claims.push(Held {
             id,
             rank,
+            place: None,
             lapses,
             turns: 0,
             idle_since: Instant::now(),
@@ -286,7 +333,12 @@ impl Line {
                 c.rank = rank.clone().unwrap_or_else(foreground);
             }
             let priority = rank.as_ref().map_or(Priority::Foreground, |rank| rank());
-            let wake = match q.hold_for(priority) {
+            let place = PAGES
+                .try_with(|p| Arc::ptr_eq(&p.queue, &self.queue).then_some(p.place))
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| q.arrive());
+            let wake = match q.hold_for(priority, place) {
                 Hold::Free if !q.busy => {
                     q.busy = true;
                     q.took(kept);
@@ -296,7 +348,12 @@ impl Line {
                 _ => None,
             };
             let (tx, rx) = oneshot::channel();
-            q.waiting.push_back(Waiter { rank, kept, tx });
+            q.waiting.push_back(Waiter {
+                rank,
+                place,
+                kept,
+                tx,
+            });
             (rx, wake)
         };
         if let Some(at) = wake {
@@ -509,6 +566,51 @@ mod tests {
                 "download"
             ]
         );
+    }
+
+    async fn two_pages_then_an_ask_of_the_same_rank(priority: Priority) -> Vec<&'static str> {
+        let line = Line::default();
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let (l, o) = (line.clone(), Arc::clone(&order));
+        let rank = || -> Rank { Arc::new(move || priority) };
+        let replay = tokio::spawn(ranked(rank(), async move {
+            l.in_pages(async {
+                for page in ["page 1", "page 2"] {
+                    let _t = l.turn().await;
+                    o.lock().push(page);
+                    sleep(secs(1)).await;
+                }
+            })
+            .await;
+        }));
+        tokio::task::yield_now().await;
+        let (l, o) = (line.clone(), Arc::clone(&order));
+        let ask = tokio::spawn(ranked(rank(), async move {
+            let _t = l.turn().await;
+            o.lock().push("ask");
+        }));
+        replay.await.unwrap();
+        ask.await.unwrap();
+        order.lock().clone()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_study_s_paged_answer_keeps_its_place_ahead_of_asks_that_came_after_it() {
+        assert_eq!(
+            two_pages_then_an_ask_of_the_same_rank(Priority::Foreground).await,
+            ["page 1", "page 2", "ask"]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prints_and_downloads_share_the_line_page_by_page() {
+        for rank in [Priority::Prints, Priority::Background] {
+            assert_eq!(
+                two_pages_then_an_ask_of_the_same_rank(rank).await,
+                ["page 1", "ask", "page 2"],
+                "{rank:?}"
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]

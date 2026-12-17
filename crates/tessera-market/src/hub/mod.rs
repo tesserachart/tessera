@@ -129,6 +129,8 @@ struct Flow {
     pulls_waiting: AtomicUsize,
     studies: AtomicUsize,
     studied_now: Arc<Notify>,
+    model_asked: AtomicBool,
+    model_kept_for: Mutex<Option<chrono::NaiveDate>>,
 }
 
 impl Flow {
@@ -248,6 +250,8 @@ impl Flow {
             pulls_waiting: AtomicUsize::new(0),
             studies: AtomicUsize::new(0),
             studied_now: Arc::new(Notify::new()),
+            model_asked: AtomicBool::new(false),
+            model_kept_for: Mutex::new(None),
         }
     }
 
@@ -258,8 +262,16 @@ impl Flow {
         Studying(Arc::clone(self))
     }
 
+    fn past_held(&self) -> u64 {
+        *self.landed.borrow()
+    }
+
     fn is_studied(&self) -> bool {
         self.studies.load(Ordering::Relaxed) > 0
+    }
+
+    fn keeps_model_for(&self, date: chrono::NaiveDate) -> bool {
+        self.model_kept_for.lock().replace(date) != Some(date)
     }
 }
 
@@ -1490,6 +1502,7 @@ fn publish_trades(
         source: source.clone(),
         big_trades: (!big_trades.is_empty()).then_some(big_trades),
         segment: Some(segment),
+        past_held: Some(flow.past_held()),
     };
     let _ = flow.trades.send(Arc::new(Printed {
         seq,
@@ -1514,6 +1527,16 @@ fn publish_bigs(
     if big_trades.is_empty() {
         return;
     }
+    publish_beside_tape(bus, flow, id, source, Some(big_trades));
+}
+
+fn publish_beside_tape(
+    bus: &EventBus,
+    flow: &Flow,
+    id: &InstrumentId,
+    source: &DataSource,
+    big_trades: Option<Vec<BigTrade>>,
+) {
     let (seq, aggressor_source, segment) = {
         let t = flow.tape.lock();
         (t.count(), t.aggressor_source(), t.generation())
@@ -1524,8 +1547,9 @@ fn publish_bigs(
         trades: Vec::new(),
         aggressor_source,
         source: source.clone(),
-        big_trades: Some(big_trades),
+        big_trades,
         segment: Some(segment),
+        past_held: Some(flow.past_held()),
     };
     bus.publish(
         names::MARKET_TRADES,
@@ -1929,9 +1953,13 @@ impl MarketHub {
                 Prep::Feed(self.acquire_pump(PumpKey::Trades(id.clone()), asker)?)
             }
             PumpKey::Bars(id, _) => match self.router.route(id) {
-                Ok(p) if !p.keeps_trade_history() && p.capabilities().order_flow() => self
-                    .linger_as(PumpKey::Trades(id.clone()), asker)
-                    .map_or(Prep::None, Prep::Recording),
+                Ok(p) if !p.keeps_trade_history() && p.capabilities().order_flow() => {
+                    let recording = self.linger_as(PumpKey::Trades(id.clone()), asker);
+                    if asker == Asker::User && recording.is_ok() {
+                        self.keep_model_sessions(id);
+                    }
+                    recording.map_or(Prep::None, Prep::Recording)
+                }
                 _ => Prep::None,
             },
             _ => Prep::None,
@@ -2061,11 +2089,42 @@ impl MarketHub {
         let (Some(flow), Some(saved)) = (self.recorded(id), self.saved_trades()) else {
             return false;
         };
+        flow.model_asked.store(true, Ordering::Relaxed);
         let Some(disk) = disk_of(&self.router, &saved, id).await else {
             return false;
         };
         let want = Span::new(from.0, to.0);
         disk::pull_after_session_read(&flow, Arc::clone(&self.router), disk, id.clone(), want).await
+    }
+
+    fn keep_model_sessions(&self, id: &InstrumentId) {
+        let (Some(flow), Some(saved)) = (self.recorded(id), self.saved_trades()) else {
+            return;
+        };
+        let (flow, router, id) = (Arc::downgrade(&flow), Arc::clone(&self.router), id.clone());
+        tokio::spawn(async move {
+            let Some((_, spec)) = spec_once_served(&router, &id).await else {
+                return;
+            };
+            let now = router
+                .quote(&id)
+                .await
+                .map_or_else(|_| Timestamp::now(), |q| q.ts);
+            let calendar = spec.sessions;
+            let Some((from, to)) = crate::orderflow::tools::model_reach(calendar, now) else {
+                return;
+            };
+            let Some(disk) = disk_of(&router, &saved, &id).await else {
+                return;
+            };
+            let Some(f) = flow.upgrade() else { return };
+            if !f.keeps_model_for(calendar.trade_date(now)) {
+                return;
+            }
+            let want = Span::new(from.0, to.0);
+            f.shown.lock().pin(&disk, want);
+            disk::pull_after_session_read(&f, router, disk, id, want).await;
+        });
     }
 
     pub async fn each_held_print(
@@ -2114,6 +2173,7 @@ impl MarketHub {
             source: self.source(id)?,
             big_trades: (!big_trades.is_empty()).then_some(big_trades),
             segment: self.recorded(id).map(|f| f.tape.lock().generation()),
+            past_held: self.recorded(id).map(|f| f.past_held()),
         })
     }
 
@@ -2382,6 +2442,7 @@ impl MarketHub {
             tokio::pin!(late_spec);
             let mut clock = tokio::time::interval(bigs::CLOCK_EVERY);
             clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut held = flow.landed.subscribe();
             loop {
                 tokio::select! {
                     fed = s.next() => {
@@ -2424,6 +2485,9 @@ impl MarketHub {
                             start_saving(&source, Some(found));
                         }
                         spec = found;
+                    }
+                    Ok(()) = held.changed() => {
+                        publish_beside_tape(&bus, &flow, &id, &source, None);
                     }
                     _ = clock.tick() => {
                         let bigs = flow.bigs.lock().on_clock();

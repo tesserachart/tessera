@@ -26,6 +26,7 @@ use tessera_market::hub::{
 };
 use tessera_market::io::{
     BigTradeTier, BigTradesOutput, CompactFootprint, FootprintUpdate, GetBigTradesInput,
+    TradesUpdate,
 };
 use tessera_market::line::{self, Priority};
 use tessera_market::orderflow::tools::GetBigTrades;
@@ -1026,6 +1027,82 @@ async fn a_chart_with_big_trades_alone_reads_its_prints_in_front_of_the_backgrou
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_charted_market_keeps_its_five_model_sessions_saved_behind_every_study() {
+    let dir = tempfile::tempdir().unwrap();
+    let saved = saved_in(&dir);
+    let fake = Replays::new(at(10, 2, 10, 0));
+    let hub = hub(&fake, &saved);
+    let _chart = hub.acquire(PumpKey::Bars(nq(), Timeframe::M5)).unwrap();
+    let model = [(9, 25), (9, 28), (9, 29), (9, 30), (10, 1)].map(|(m, d)| session(m, d));
+    settle_async(
+        "the model's sessions saved",
+        || async { pulled_whole(&hub, &model).await },
+        |whole| *whole,
+    )
+    .await;
+    let today = session(10, 2).start;
+    let asked = fake.asked();
+    let ranks = fake.asked_as.lock().clone();
+    let older: Vec<Priority> = asked
+        .iter()
+        .zip(&ranks)
+        .filter(|(span, _)| span.end <= today)
+        .map(|(_, (_, p))| *p)
+        .collect();
+    assert!(!older.is_empty());
+    assert!(
+        older.iter().all(|p| *p == Priority::Background),
+        "with no study on screen the older sessions wait behind everything: {older:?}"
+    );
+}
+
+async fn pulled_whole(hub: &MarketHub, sessions: &[Span]) -> bool {
+    for s in sessions {
+        let mut got = Vec::new();
+        let r = hub
+            .each_held_print(&nq(), Timestamp(s.start), Timestamp(s.end), |t| {
+                got.push(t.clone());
+            })
+            .await
+            .unwrap();
+        if !r.gaps.is_empty() || seen(&got) != seen(&truth(*s)) {
+            return false;
+        }
+    }
+    true
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_tape_tells_its_readers_each_time_more_of_its_session_is_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let saved = saved_in(&dir);
+    let fake = Replays::new(at(10, 2, 17, 30));
+    let hub = hub(&fake, &saved);
+    let (mut updates, _) = hub.bus().subscribe(names::MARKET_TRADES).unwrap();
+    let _chart = hub.acquire(PumpKey::Trades(nq())).unwrap();
+    settled(&hub, &fake).await;
+    let mut held = Vec::new();
+    loop {
+        match updates.try_recv() {
+            Ok(ev) => {
+                let u: TradesUpdate = serde_json::from_str(ev.data.get()).unwrap();
+                held.extend(u.past_held);
+            }
+            Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+            Err(_) => break,
+        }
+    }
+    held.dedup();
+    let asked = fake.asked().len();
+    assert!(held.len() > 1, "{held:?}");
+    assert!(held.is_sorted(), "{held:?}");
+    assert!(
+        held.last().is_some_and(|&n| n as usize > asked),
+        "a step for each piece of the session read and one for its end: {held:?} after {asked} asks"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn each_older_session_a_reach_completes_is_announced_before_the_reach_ends() {
     let dir = tempfile::tempdir().unwrap();
     let saved = saved_in(&dir);
@@ -1955,4 +2032,57 @@ async fn auto_cuts_never_take_todays_prints_while_the_trailing_sessions_are_miss
         "Auto shows nothing while the model is still sizing, the 60 lot over the floors included"
     );
     assert!(out.filling, "the trailing sessions are still being pulled");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_next_day_auto_is_final_once_yesterdays_tail_lands_while_older_days_still_pull() {
+    let dir = tempfile::tempdir().unwrap();
+    let saved = saved_in(&dir);
+    let now = at(10, 2, 14, 42);
+    let yesterday = session(10, 1);
+    let closed_at = at(10, 1, 14, 42);
+    let older = [(9, 25), (9, 28), (9, 29), (9, 30)].map(|(m, d)| session(m, d));
+    seed(&saved, &older);
+    seed(&saved, &[Span::new(yesterday.start, closed_at)]);
+    let fake = Replays::new(now);
+    let hub = hub(&fake, &saved);
+    let tool = GetBigTrades(Arc::clone(&hub));
+    let _chart = hub.acquire(PumpKey::Trades(nq())).unwrap();
+    settled(&hub, &fake).await;
+    let today = || big_trades(&tool, now - 30 * NANOS_PER_MINUTE, now);
+    assert!(
+        today().await.tiers_filling,
+        "yesterday's tail is still to come"
+    );
+
+    settle(
+        "yesterday's tail pulled and saved",
+        || {
+            saved
+                .store()
+                .missing(contract().key(), yesterday.start, yesterday.end)
+                .unwrap()
+                .iter()
+                .all(|h| !CAL.is_open(Timestamp(h.start)))
+        },
+        |whole| *whole,
+    )
+    .await;
+    fake.held_before.send_replace(Some(older[0].start));
+    let before = session(9, 24);
+    big_trades(&tool, before.start, before.end).await;
+    let firm = settle_async(
+        "today's Auto tiers",
+        || async {
+            let a = today().await;
+            (a.tiers_filling, a.rule.model_sessions)
+        },
+        |(filling, _)| !*filling,
+    )
+    .await;
+    assert_eq!(firm, (false, 5));
+    assert!(
+        hub.pulling(&nq()),
+        "the older day is still held back, so the pull runs on"
+    );
 }

@@ -621,22 +621,28 @@ async fn pull(
             }
         };
         f.shown.lock().pin(disk, chunk);
-        let rank = if beside_unstudied_read(&f) {
-            foreground = None;
-            line::Priority::Background
-        } else {
+        let rank = if pulls_in_front(&f) {
             foreground.get_or_insert_with(|| router.foreground().enter());
             line::Priority::Prints
+        } else {
+            foreground = None;
+            line::Priority::Background
         };
         drop(f);
         router.minute_fills().idle().await;
         let ask = super::once_served(router, id, || disk.fetch(router, chunk, now));
         let answer = line::ranked(Arc::new(move || rank), ask).await;
+        let whole = answer.is_ok() && {
+            let d = disk.clone();
+            tokio::task::spawn_blocking(move || leaves_its_session_whole(&d, chunk, now))
+                .await
+                .unwrap_or(false)
+        };
         let Some(f) = flow.upgrade() else { return };
         match answer {
             Ok(_) => {
                 f.reach.lock().mark(chunk);
-                if opens_its_session(disk.calendar, chunk) {
+                if whole || opens_its_session(disk.calendar, chunk) {
                     f.sessions_pulled.fetch_add(1, Ordering::Relaxed);
                     f.fill_landed();
                 }
@@ -660,8 +666,20 @@ async fn pull(
     }
 }
 
-fn beside_unstudied_read(flow: &Flow) -> bool {
-    !flow.is_studied() && flow.held().is_some_and(|k| k.loading)
+fn pulls_in_front(flow: &Flow) -> bool {
+    flow.is_studied()
+        || (flow.model_asked.load(Ordering::Relaxed) && !flow.held().is_some_and(|k| k.loading))
+}
+
+fn leaves_its_session_whole(disk: &Disk, chunk: Span, now: Timestamp) -> bool {
+    let calendar = disk.calendar;
+    let Some(session) = calendar.session(calendar.trade_date(Timestamp(chunk.start))) else {
+        return false;
+    };
+    session.close <= now
+        && disk
+            .missing(Span::new(session.open.0, session.close.0))
+            .is_ok_and(|m| m.is_empty())
 }
 
 fn opens_its_session(calendar: SessionCalendar, chunk: Span) -> bool {

@@ -37,18 +37,16 @@ impl Line {
         tokio::time::sleep(deadline).await;
     }
 
-    pub fn claim(&self) -> line::Claim {
-        self.turns.claim()
-    }
-
     pub async fn send(&self, rows: usize) {
         let _turn = self.turns.turn().await;
         self.answer(rows).await;
     }
 
     pub async fn send_replies(&self, prints: usize) {
-        let _pages = self.claim();
-        let mut left = prints;
+        self.turns.in_pages(self.pages(prints)).await;
+    }
+
+    async fn pages(&self, mut left: usize) {
         while left > 0 {
             let _turn = self.turns.turn().await;
             let reply = left.min(self.reply_cap(line::priority()));
@@ -79,23 +77,21 @@ impl Line {
         work: impl Future<Output = T>,
         prints: impl FnOnce(&T) -> usize,
     ) -> T {
-        let _pages = self.claim();
-        let mut left = 0;
-        let out = self
-            .serve(work, |out| {
-                let all = prints(out);
-                let first = all.min(self.reply_cap(line::priority()));
-                left = all - first;
-                first
+        self.turns
+            .in_pages(async {
+                let mut left = 0;
+                let out = self
+                    .serve(work, |out| {
+                        let all = prints(out);
+                        let first = all.min(self.reply_cap(line::priority()));
+                        left = all - first;
+                        first
+                    })
+                    .await;
+                self.pages(left).await;
+                out
             })
-            .await;
-        while left > 0 {
-            let _turn = self.turns.turn().await;
-            let reply = left.min(self.reply_cap(line::priority()));
-            self.answer(reply).await;
-            left -= reply;
-        }
-        out
+            .await
     }
 
     fn streams(&self, rows: usize) -> Duration {

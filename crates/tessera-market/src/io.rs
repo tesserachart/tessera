@@ -339,6 +339,9 @@ pub struct TradesUpdate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]
     pub segment: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub past_held: Option<u64>,
 }
 
 /// A size filter: at least this many, or `auto`, Tessera's threshold for big trades
@@ -1297,6 +1300,9 @@ pub struct BigTradesOutput {
     /// The runtime is asking the connection's tick replay for some of `gaps`, or for the model's
     /// sessions: ask again shortly. False with gaps left: nothing more is coming for now; a span the connection refused is not asked for again before the next session.
     pub filling: bool,
+    /// A model that tiers this answer's events is still being read or pulled, so a tier may still
+    /// change. False: every tier given is final, though `filling` may still bring more events.
+    pub tiers_filling: bool,
     /// How much of the days to load the answer holds.
     pub loaded: PrintsLoaded,
     /// Where the sides came from.

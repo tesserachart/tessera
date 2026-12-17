@@ -660,7 +660,6 @@ impl MarketDataProvider for ServesMock {
         self.up()?;
         self.replays.push(&req);
         self.sent();
-        let _pages = self.line.as_ref().map(crate::line::Line::claim);
         let asked = tokio::time::Instant::now();
         let (instrument, from, to) = (req.instrument.clone(), req.from, req.to);
         let replayed = match &self.line {

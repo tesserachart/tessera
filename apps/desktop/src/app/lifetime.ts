@@ -4,6 +4,8 @@ import type { TopicData, TopicParams } from './topics.ts';
 
 export const READ_AGAIN_MS = 5_000;
 
+export type Wake = (resume: () => void) => () => void;
+
 export class Lifetime {
   private readonly stops = new Set<() => void>();
   private tasks = 0;
@@ -76,14 +78,20 @@ export class Lifetime {
     });
   }
 
-  after(ms: number, fn: () => void): () => void {
-    const stop = this.hold(() => {
-      clearTimeout(id);
-    });
-    const id = setTimeout(() => {
+  after(ms: number, fn: () => void, wake?: Wake): () => void {
+    let gone = false;
+    const go = () => {
+      if (gone) return;
+      gone = true;
       stop();
       fn();
-    }, ms);
+    };
+    const id = setTimeout(go, ms);
+    const off = wake?.(go);
+    const stop = this.hold(() => {
+      clearTimeout(id);
+      off?.();
+    });
     return stop;
   }
 
@@ -108,7 +116,7 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function sleepOrWake(ms: number, wake?: (resume: () => void) => () => void): Promise<void> {
+function sleepOrWake(ms: number, wake?: Wake): Promise<void> {
   if (!wake) return sleep(ms);
   return new Promise((resolve) => {
     let off: (() => void) | null = null;
@@ -128,7 +136,7 @@ export async function retrying<A>(
     again: (error: unknown) => boolean;
     live?: () => boolean;
     backoff?: BackoffOptions;
-    wake?: (resume: () => void) => () => void;
+    wake?: Wake;
   },
 ): Promise<A> {
   for (let attempt = 1; ; attempt++) {

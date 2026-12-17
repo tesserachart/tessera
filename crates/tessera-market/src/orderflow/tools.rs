@@ -325,13 +325,7 @@ async fn build_model(
 ) -> Result<Arc<BigTradeModel>, ToolError> {
     let date = calendar.trade_date(at);
     let sessions_pulled = hub.sessions_pulled(id);
-    let spans = recent_sessions(calendar, at, MODEL_SESSIONS as usize + 1, false);
-    let whole: Vec<Span> = spans
-        .iter()
-        .copied()
-        .filter(|s| s.whole && s.to < at)
-        .collect();
-    let whole = &whole[whole.len().saturating_sub(MODEL_SESSIONS as usize)..];
+    let whole = &model_sessions(calendar, at);
     let mut builder = ModelBuilder::new(calendar, contract);
     let mut gaps = Gaps::default();
     for span in whole {
@@ -557,6 +551,20 @@ struct Span {
     date: Option<NaiveDate>,
     whole: bool,
     end: Option<Timestamp>,
+}
+
+fn model_sessions(calendar: SessionCalendar, at: Timestamp) -> Vec<Span> {
+    let spans = recent_sessions(calendar, at, MODEL_SESSIONS as usize + 1, false);
+    let whole: Vec<Span> = spans.into_iter().filter(|s| s.whole && s.to < at).collect();
+    whole[whole.len().saturating_sub(MODEL_SESSIONS as usize)..].to_vec()
+}
+
+pub(crate) fn model_reach(
+    calendar: SessionCalendar,
+    at: Timestamp,
+) -> Option<(Timestamp, Timestamp)> {
+    let whole = model_sessions(calendar, at);
+    Some((whole.first()?.from, whole.last()?.to))
 }
 
 fn recent_sessions(calendar: SessionCalendar, at: Timestamp, n: usize, rth: bool) -> Vec<Span> {
@@ -1335,6 +1343,7 @@ impl Tool for GetBigTrades {
                 self.0.refused(&s.id) && !read.filling,
             ),
             filling: read.filling || models.iter().any(|m| m.pulling),
+            tiers_filling: models.iter().any(|m| m.pulling),
             aggressor_source: read.aggressor_source,
             provider: s.provider.id().to_owned(),
         })

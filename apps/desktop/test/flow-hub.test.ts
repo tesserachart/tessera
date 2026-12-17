@@ -183,6 +183,7 @@ const bigTradesOutput = (over: Partial<BigTradesOutput> = {}): BigTradesOutput =
   orders: 0,
   gaps: [],
   filling: false,
+  tiersFilling: over.filling ?? false,
   aggressorSource: 'exchange',
   provider: 'rithmic-test',
   ...over,
@@ -1340,6 +1341,150 @@ describe('big trades as charts read them', () => {
     source,
   });
 
+  const event = (t: number, size: number, tier: BigTradeTier | null): BigTrade => ({
+    t: ns(t),
+    durationNs: 0,
+    side: 'buy',
+    size,
+    price: 5800,
+    firstPrice: 5800,
+    lastPrice: 5800,
+    levels: 1,
+    rangeTicks: 0,
+    prints: 1,
+    orders: 1,
+    tier,
+    outcome: null,
+    seq: null,
+  });
+
+  const opened = async (now: number, snapshot: TradesUpdate['trades'], held: readonly BigTrade[]) => {
+    const rt = fakeRuntime({
+      answers: {
+        'market.get_trades': () => threshold(8),
+        'market.get_big_trades': (input) => {
+          const found = within(held, input);
+          return bigTradesOutput({ trades: found, count: found.length });
+        },
+      },
+    });
+    const hub = new FlowHub({ now: () => now }, { keepMs: 0 });
+    const { flow, release } = hub.acquire('ES', 0.25, 2);
+    const auto = bigTrades(flow, AUTO);
+    const sub = await vi.waitFor(() => rt.sub('market.trades'));
+    sub.event(trades(snapshot.length, snapshot), 0);
+    await vi.waitFor(() => expect(flow.tape.seq).toBe(snapshot.length));
+    return { auto, release };
+  };
+
+  it('opens the next day on yesterday’s newest prints and still draws today’s Auto from the answers', async () => {
+    const yesterday = T0 - 20 * 3_600_000;
+    const today = event(T0 - 3_600_000, 40, 'high');
+    const { auto, release } = await opened(T0, [[ns(yesterday), 5800, 1, 1]], [today]);
+    await vi.waitFor(() => expect(auto.feed.autoReady).toBe(true));
+    expect(auto.view.between(T0 - 2 * 3_600_000, T0).map((t) => [t.size, t.tier])).toEqual([[40, 'high']]);
+    auto.release();
+    release();
+  });
+
+  it('hands the span before a hole in the tape to the answers, as after a restart following a pause', async () => {
+    const beforeLunch = T0 - 3_600_000;
+    const inPause = event(T0 - 1_800_000, 40, 'high');
+    const { auto, release } = await opened(
+      T0,
+      [
+        [ns(beforeLunch), 5800, 1, 1],
+        [ns(T0 - 1_000), 5800, 1, 1],
+      ],
+      [inPause],
+    );
+    await vi.waitFor(() => expect(auto.feed.autoReady).toBe(true));
+    expect(auto.view.between(T0 - 2 * 3_600_000, T0).map((t) => [t.size, t.tier])).toEqual([[40, 'high']]);
+    auto.release();
+    release();
+  });
+
+  it('draws Auto once its tiers are final while the span still fills, keeping back each event beside the missing prints', async () => {
+    const hole = { from: ns(T0 - 600_000), to: ns(T0 - 300_000) };
+    const far = event(T0 - 120_000, 60, 'high');
+    const before = event(T0 - 650_000, 30, 'medium');
+    const after = event(T0 - 299_998, 20, 'low');
+    const rule = { ...bigTradesOutput().rule, continuationMs: 5, cuts: { low: 10, medium: 25, high: 50 } };
+    let settled = false;
+    fakeRuntime({
+      answers: {
+        'market.get_trades': () => threshold(8),
+        'market.get_big_trades': (input) => {
+          const found = within([before, after, far], input);
+          return bigTradesOutput({
+            trades: found,
+            count: found.length,
+            rule,
+            gaps: settled ? [] : [hole],
+            filling: !settled,
+            tiersFilling: false,
+          });
+        },
+      },
+    });
+    const hub = new FlowHub({ now: () => T0 + 60_000 }, { keepMs: 0 });
+    const { flow, release } = hub.acquire('ES', 0.25, 2);
+    const auto = bigTrades(flow, AUTO);
+    const shown = () => auto.view.between(T0 - 3_600_000, T0).map((t) => [t.size, t.tier]);
+    await vi.waitFor(() => expect(auto.feed.autoReady).toBe(true));
+    expect(shown(), 'only the event clear of the missing prints, at its final tier').toEqual([[60, 'high']]);
+    expect(auto.feed.cuts).toEqual(rule.cuts);
+    settled = true;
+    await readsAgain(1);
+    await vi.waitFor(() =>
+      expect(shown()).toEqual([
+        [30, 'medium'],
+        [20, 'low'],
+        [60, 'high'],
+      ]),
+    );
+    auto.release();
+    release();
+  });
+
+  it('asks a filling span again as soon as the runtime holds more of the past, without waiting out its pause', async () => {
+    let today = 0;
+    const rt = fakeRuntime({
+      answers: {
+        'market.get_trades': () => threshold(8),
+        'market.get_big_trades': (input) => {
+          if (Number(input.to) > ns(T0 - 1000)) today++;
+          return bigTradesOutput({ filling: true });
+        },
+      },
+    });
+    const hub = new FlowHub({ now: () => T0 + 1000 }, { keepMs: 0 });
+    const { flow, release } = hub.acquire('ES', 0.25, 2);
+    const stopTrades = flow.useTrades();
+    const auto = bigTrades(flow, AUTO);
+    const held = (pastHeld: number): TradesUpdate => ({
+      instrument: 'ESZ6.CME',
+      seq: 0,
+      trades: [],
+      aggressorSource: 'exchange',
+      source,
+      pastHeld,
+    });
+    const sub = await vi.waitFor(() => rt.sub('market.trades'));
+    sub.event(held(1), 0);
+    await vi.waitFor(() => expect(today).toBeGreaterThan(0));
+    await quiet();
+    const asked = today;
+    await quiet();
+    expect(today, 'nothing more held: it waits').toBe(asked);
+    sub.event(held(2), 1);
+    await quiet();
+    expect(today, 'more held: it asks again at once').toBe(asked + 1);
+    auto.release();
+    stopTrades();
+    release();
+  });
+
   it('keeps live orders as the tape grows: a span asked again hands back the same array, two spans keep theirs', async () => {
     const rt = fakeRuntime({
       answers: { 'market.get_trades': () => tradesOutput(), 'market.get_big_trades': () => bigTradesOutput() },
@@ -1487,7 +1632,7 @@ describe('big trades as charts read them', () => {
         }),
       },
     });
-    const hub = new FlowHub({ now: () => T0 + 60_000 }, { keepMs: 0 });
+    const hub = new FlowHub({ now: () => T0 + 10_000 }, { keepMs: 0 });
     const { flow, release } = hub.acquire('ES', 0.25, 2);
     const big = bigTrades(flow, size(5));
     const feed = big.feed;
