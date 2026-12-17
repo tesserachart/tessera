@@ -129,6 +129,7 @@ struct Flow {
     pulls_waiting: AtomicUsize,
     studies: AtomicUsize,
     studied_now: Arc<Notify>,
+    prints_read: AtomicBool,
     model_asked: AtomicBool,
     model_kept_for: Mutex<Option<chrono::NaiveDate>>,
 }
@@ -165,6 +166,15 @@ impl Flow {
         let t = self.tape.lock();
         let cut = t.cut();
         self.past.lock().owed_hole(&cut)
+    }
+
+    fn prints_wait_on_the_newest_half_hour(&self) -> bool {
+        if !self.prints_read.load(Ordering::Relaxed) {
+            return false;
+        }
+        let t = self.tape.lock();
+        let cut = t.cut();
+        self.past.lock().owes_newest(&cut, FILL_SPAN)
     }
 
     fn replaying_first(&self) -> Option<Span> {
@@ -250,6 +260,7 @@ impl Flow {
             pulls_waiting: AtomicUsize::new(0),
             studies: AtomicUsize::new(0),
             studied_now: Arc::new(Notify::new()),
+            prints_read: AtomicBool::new(false),
             model_asked: AtomicBool::new(false),
             model_kept_for: Mutex::new(None),
         }
@@ -1304,14 +1315,24 @@ async fn fill_session(
     };
     let join_at = join_at.min(session.close).0;
     let join_at = join_at - join_at.rem_euclid(NANOS_PER_MICRO);
+    let prints_read = |flow: &Weak<Flow>| {
+        flow.upgrade()
+            .is_some_and(|f| f.prints_read.load(Ordering::Relaxed))
+    };
+    let first = first_step_size(session.open.0, join_at, prints_read(flow));
+    let mut sizes = std::iter::once(first)
+        .filter(|&s| s > 0)
+        .chain((first != FILL_SPAN).then_some(FILL_SPAN))
+        .chain(std::iter::repeat(PULL_SPAN));
     if let Some(f) = flow.upgrade() {
-        let first = Span::new(session.open.0.max(join_at - FILL_SPAN), join_at);
+        let first = Span::new(session.open.0.max(join_at - first), join_at);
         f.past.lock().first_step(generation, first);
     }
     let mut foreground = None;
     let mut steps = 0u32;
     loop {
-        if steps > 0 {
+        let size = sizes.next().unwrap_or(PULL_SPAN);
+        if steps > 0 && (size == PULL_SPAN || !prints_read(flow)) {
             router.minute_fills().idle().await;
         }
         steps += 1;
@@ -1335,10 +1356,10 @@ async fn fill_session(
                 () = studied_now => {}
             }
         }
-        let (rank, size) = if steps == 1 {
-            (studied_as(flow, line::Priority::Foreground), FILL_SPAN)
+        let rank = if size < PULL_SPAN {
+            studied_as(flow, line::Priority::Foreground)
         } else {
-            (studied_as(flow, line::Priority::Prints), PULL_SPAN)
+            studied_as(flow, line::Priority::Prints)
         };
         let step = fill_step(router, disk, id, floor, to, size, Timestamp(join_at));
         let (span, rows) = line::ranked(rank, step).await?;
@@ -1348,6 +1369,14 @@ async fn fill_session(
         let prints: Vec<Print> = rows.iter().map(Print::of_row).collect();
         f.past.lock().commit(generation, span.start, &prints);
         f.step_landed();
+    }
+}
+
+fn first_step_size(session_open: i64, join_at: i64, prints_read: bool) -> i64 {
+    if prints_read || join_at - session_open <= FILL_SPAN {
+        FILL_SPAN
+    } else {
+        join_at.rem_euclid(NANOS_PER_MINUTE)
     }
 }
 
@@ -1988,6 +2017,12 @@ impl MarketHub {
             linger: Duration::from_millis(linger.load(Ordering::Relaxed)),
             parked,
         })
+    }
+
+    pub fn reads_prints(&self, id: &InstrumentId) {
+        if let Some(f) = self.flows.lock().get(id) {
+            f.prints_read.store(true, Ordering::Relaxed);
+        }
     }
 
     pub fn study_as(&self, id: &InstrumentId, asker: Asker) -> Result<Lingering, MarketError> {
@@ -2912,6 +2947,21 @@ mod tests {
 
     fn times(prints: impl Iterator<Item = Trade>) -> Vec<i64> {
         prints.map(|t| t.ts.0).collect()
+    }
+
+    #[test]
+    fn a_young_session_is_replayed_whole_and_an_older_one_from_its_partial_minute_unless_its_prints_are_read()
+     {
+        let open = Timestamp::parse("2026-10-06T18:00:00-04:00").unwrap().0;
+        let early = open + 4 * NANOS_PER_MINUTE + 30 * NANOS_PER_SEC;
+        assert_eq!(first_step_size(open, early, false), FILL_SPAN);
+        let later = open + 15 * 60 * NANOS_PER_MINUTE + 20 * NANOS_PER_SEC;
+        assert_eq!(first_step_size(open, later, false), 20 * NANOS_PER_SEC);
+        assert_eq!(
+            first_step_size(open, later, true),
+            FILL_SPAN,
+            "the tape or big trades read the prints themselves: the newest half hour first"
+        );
     }
 
     #[test]

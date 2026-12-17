@@ -284,6 +284,25 @@ impl InFlight {
         }
     }
 
+    async fn claim_narrowed<E, F, Fut>(
+        &self,
+        mut span: Span,
+        mut narrow: F,
+    ) -> Result<Option<(Claimed<'_>, Span)>, E>
+    where
+        F: FnMut(Span) -> Fut,
+        Fut: Future<Output = Result<Option<Span>, E>>,
+    {
+        loop {
+            let claimed = self.claim(&[span]).await;
+            match narrow(span).await? {
+                None => return Ok(None),
+                Some(hole) if hole == span => return Ok(Some((claimed, span))),
+                Some(hole) => span = hole,
+            }
+        }
+    }
+
     pub fn lifted(&self, mine: line::Rank, fetching: &[Span]) -> line::Rank {
         let waiters = Arc::clone(&self.waiters);
         let fetching = fetching.to_vec();
@@ -1159,16 +1178,22 @@ impl BarCache {
                 .max(hole.start),
             hole.end,
         );
-        let _claimed = flight.claim(&[chunk]).await;
-        known = self.covered(&s).await?;
-        known.extend(run.asked.iter().copied());
-        known.sort();
-        let Some(chunk) = self
-            .trading_holes(&s, cal, &known, chunk)
-            .await?
-            .last()
-            .copied()
-        else {
+        let asked = &run.asked;
+        let series = &s;
+        let narrowed = flight
+            .claim_narrowed(chunk, |chunk| async move {
+                let mut known = self.covered(series).await?;
+                known.extend(asked.iter().copied());
+                known.sort();
+                Ok::<_, String>(
+                    self.trading_holes(series, cal, &known, chunk)
+                        .await?
+                        .last()
+                        .copied(),
+                )
+            })
+            .await?;
+        let Some((_claimed, chunk)) = narrowed else {
             return Ok(Step::Fetched);
         };
         let rank = flight.lifted(Arc::new(|| line::Priority::Background), &[chunk]);
@@ -1614,6 +1639,22 @@ mod tests {
         assert_eq!(other(), line::Priority::Background);
         drop(held);
         chart.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_fetch_narrowed_to_older_minutes_leaves_the_newer_ones_free_to_read() {
+        let flight = InFlight::default();
+        let (_held, fetching) = flight
+            .claim_narrowed(minutes(0, 120), |span| async move {
+                Ok::<_, ()>(Some(Span::new(span.start, minutes(0, 60).end)))
+            })
+            .await
+            .unwrap()
+            .expect("an older hole is left to fetch");
+        assert_eq!(fetching, minutes(0, 60));
+        tokio::time::timeout(Duration::from_secs(1), flight.claim(&[minutes(60, 120)]))
+            .await
+            .expect("the newer minutes the fetch dropped are claimed at once");
     }
 
     #[tokio::test]

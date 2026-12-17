@@ -46,7 +46,7 @@ use crate::provider::{BarsRequest, MarketDataProvider};
 
 pub const MAX_BAR_PRINTS: u64 = 5_000_000;
 
-pub const RECORDED_FROM: &str = "For a connection that keeps no trade history (Rithmic), the prints are what the hub records and saves: it records every market on the user's watchlists for as long as Tessera is open (setting market.recordWatchlists, on by default) and any other instrument while a chart on the desk shows it (a call keeps it recording for a minute), saves every print with its aggressor side per contract and trade date (the newest 60 sessions by default, setting market.savedTradeSessions), and, in the background, reads the session before that recording back to the session's open, from the saved days first and then from the connection's tick replay. An earlier span is answered from the saved days; while the instrument records, the session time missing there is pulled from the tick replay, newest half hour first, one request at a time, and saved, back to the open of the oldest of the call's daysToLoad sessions (default 2: this session and the one before; older bars are read from the saved days only); loaded says how many of those sessions the answer holds. Every answer covers every print saved or recorded in its span, and gaps lists the spans of session time in it with none (closed hours and weekends are never gaps): nothing there is known, so read a gap as missing history, never as a quiet market; a bar or session that touches a gap is left out or names it. filling (true) means the hub is asking the connection's tick replay for some of those gaps: ask again shortly and they shrink. filling false with gaps left: nothing more is coming for now (the connection refused, or keeps nothing that old); a span the connection refused, and anything older, is not asked for again before the next session, even after a restart, and loaded.refused says so.";
+pub const RECORDED_FROM: &str = "For a connection that keeps no trade history (Rithmic), the prints are what the hub records and saves: it records every market on the user's watchlists for as long as Tessera is open (setting market.recordWatchlists, on by default) and any other instrument while a chart on the desk shows it (a call keeps it recording for a minute), saves every print with its aggressor side per contract and trade date (the newest 60 sessions by default, setting market.savedTradeSessions), and, in the background, reads the session before that recording back to the session's open, from the saved days first and then from the connection's tick replay. An earlier span is answered from the saved days; while the instrument records, the session time missing there is pulled from the tick replay, the minute the recording joined first (the whole session when it opened under half an hour before; the newest half hour once market.get_trades or market.get_big_trades has read the instrument's prints), then newest half hour first, one request at a time, and saved, back to the open of the oldest of the call's daysToLoad sessions (default 2: this session and the one before; older bars are read from the saved days only); loaded says how many of those sessions the answer holds. Every answer covers every print saved or recorded in its span, and gaps lists the spans of session time in it with none (closed hours and weekends are never gaps): nothing there is known, so read a gap as missing history, never as a quiet market; a bar or session that touches a gap is left out or names it. filling (true) means the hub is asking the connection's tick replay for some of those gaps: ask again shortly and they shrink. filling false with gaps left: nothing more is coming for now (the connection refused, or keeps nothing that old); a span the connection refused, and anything older, is not asked for again before the next session, even after a restart, and loaded.refused says so.";
 
 pub const DEFAULT_PROFILE_ROWS: u32 = 60;
 pub const MAX_PROFILE_ROWS: u32 = 500;
@@ -721,6 +721,16 @@ impl GetVolumeProfile {
         };
         let pulls = Pulls::Since(floor);
         let _recording = self.hub.study_as(&s.id, asker(ctx));
+        if mode == ProfileMode::Composite {
+            let spans: Vec<(Timestamp, Timestamp)> = wanted
+                .iter()
+                .flat_map(|w| w.pieces.iter().map(|p| (p.from, p.to)))
+                .collect();
+            self.hub
+                .want_flow_together(&s.id, &spans, ctx.now, pulls)
+                .await
+                .map_err(market_error)?;
+        }
         let mut source = None;
         let mut built = Vec::with_capacity(wanted.len());
         for w in wanted.iter().rev() {
@@ -1226,6 +1236,7 @@ impl Tool for GetBigTrades {
             BigFilter::Auto(_) => contract,
         };
         let _recording = self.0.study_as(&s.id, asker(ctx));
+        self.0.reads_prints(&s.id);
         let cal = s.spec.sessions;
         let mut models: Vec<Arc<BigTradeModel>> = Vec::new();
         for at in [from, Timestamp(to.0 - 1)] {

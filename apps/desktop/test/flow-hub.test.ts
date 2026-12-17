@@ -595,6 +595,78 @@ describe('the order-flow hub', () => {
     release();
   });
 
+  it('asks a filling footprint page again as soon as the runtime holds more of the past, without waiting out its pause', async () => {
+    let asked = 0;
+    const rt = fakeRuntime({
+      answers: {
+        'market.get_trades': () => tradesOutput(),
+        'market.get_footprint': () => {
+          asked++;
+          return footprintOutput([fpBar(T0, [[29_700, 1, 2]])], { lastBarOpen: true, truncated: false, filling: true });
+        },
+      },
+    });
+    const hub = new FlowHub({ now: () => T0 });
+    const { flow, release } = hub.acquire('NQ', 0.25, 2);
+    const stopTrades = flow.useTrades();
+    const footprints = flow.useFootprints('1m');
+    const held = (pastHeld: number): TradesUpdate => ({
+      instrument: 'NQZ6.CME',
+      seq: 0,
+      trades: [],
+      aggressorSource: 'exchange',
+      source,
+      pastHeld,
+    });
+    const sub = await vi.waitFor(() => rt.sub('market.trades'));
+    sub.event(held(1), 0);
+    await vi.waitFor(() => expect(asked).toBeGreaterThan(0));
+    await quiet();
+    const before = asked;
+    await quiet();
+    expect(asked, 'nothing more held: it waits').toBe(before);
+    sub.event(held(2), 1);
+    await quiet();
+    expect(asked, 'more held: it asks again at once').toBe(before + 1);
+    footprints.release();
+    stopTrades();
+    release();
+  });
+
+  it('asks a filling footprint page again at once when more of the past was held while it was being asked', async () => {
+    const rt = fakeRuntime({ answers: { 'market.get_trades': () => tradesOutput() } });
+    const hub = new FlowHub({ now: () => T0 });
+    const { flow, release } = hub.acquire('NQ', 0.25, 2);
+    const stopTrades = flow.useTrades();
+    const footprints = flow.useFootprints('1m');
+    const held = (pastHeld: number): TradesUpdate => ({
+      instrument: 'NQZ6.CME',
+      seq: 0,
+      trades: [],
+      aggressorSource: 'exchange',
+      source,
+      pastHeld,
+    });
+    const sub = await vi.waitFor(() => rt.sub('market.trades'));
+    sub.event(held(1), 0);
+    const filling = () =>
+      footprintOutput([fpBar(T0, [[29_700, 1, 2]])], { lastBarOpen: true, truncated: false, filling: true });
+    (await vi.waitFor(() => rt.pending('market.get_footprint'))).ok(filling());
+    await quiet();
+    const inFlight = await vi.waitFor(() => rt.pending('market.get_footprint'), { timeout: 60_000 });
+    const asked = rt.toolCalls('market.get_footprint').length;
+    sub.event(held(2), 1);
+    await quiet();
+    inFlight.ok(filling());
+    await quiet();
+    expect(rt.toolCalls('market.get_footprint'), 'held more while asking: it asks again at once').toHaveLength(
+      asked + 1,
+    );
+    footprints.release();
+    stopTrades();
+    release();
+  });
+
   it('reads older footprints a span needs all at once, a page of time each, then pages on from there', async () => {
     const rt = fakeRuntime();
     const hub = new FlowHub({ now: () => T0 });

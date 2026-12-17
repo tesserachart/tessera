@@ -551,6 +551,7 @@ impl Tool for GetTrades {
         let (_, spec) = provider.spec(&id).await.map_err(market_error)?;
         refuse_index(&id, &spec)?;
         let _recording = self.0.linger_as(PumpKey::Trades(id.clone()), asker(ctx));
+        self.0.reads_prints(&id);
         let threshold = match input.min_size {
             Some(MinSize::Auto(_)) => Some(flow::big_trade_threshold(&self.0, &id, ctx.now).await?),
             _ => None,

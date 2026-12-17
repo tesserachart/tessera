@@ -377,6 +377,19 @@ impl Past {
         Some(Span::new(from, to)).filter(|s| !s.is_empty())
     }
 
+    pub(crate) fn owes_newest(&self, cut: &Cut, span: i64) -> bool {
+        let Some((generation, _)) = cut.recording else {
+            return false;
+        };
+        if self.filling != Some(generation) || self.joins == Some(generation) {
+            return false;
+        }
+        match &self.fill {
+            Some((g, run)) if *g == generation => run.to - run.from < span,
+            _ => true,
+        }
+    }
+
     pub(crate) fn whole(&self, cut: &Cut) -> Vec<Span> {
         let before = cut.recording.and(cut.first).unwrap_or(i64::MAX);
         let mut out: Vec<Span> = self
@@ -615,6 +628,22 @@ mod tests {
             None,
             "a read that ended leaves the span to what it held"
         );
+    }
+
+    #[test]
+    fn a_session_read_owes_its_newest_span_until_it_has_replayed_that_far_back() {
+        let mut d = Desk::new(10);
+        let g = d.begin();
+        d.record(500..505);
+        let owes = |d: &Desk| d.past.owes_newest(&d.tape.cut(), 30);
+        assert!(owes(&d), "nothing replayed yet");
+        assert_eq!(d.past.next_gap(g, 0, 500), Some((0, 500)));
+        d.past.commit(g, 490, &[]);
+        assert!(owes(&d), "only the newest 10 replayed");
+        d.past.commit(g, 470, &[]);
+        assert!(!owes(&d), "the newest 30 replayed");
+        d.past.end_fill(g);
+        assert!(!owes(&d), "a read that ended owes nothing");
     }
 
     #[test]

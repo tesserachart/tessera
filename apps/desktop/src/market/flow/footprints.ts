@@ -64,7 +64,7 @@ export class FootprintFeed {
   firstOpen: number | null = null;
   gaps: readonly TimeSpan[] = NO_GAPS;
   private readonly running = new Lifetime();
-  private readonly refill = new Refill(this.running);
+  private readonly refill = new Refill(this.running, (resume) => this.flow.onHeldMore(resume));
   private phase: 'loading' | 'live' | 'failed' = 'loading';
   private buffer: FootprintUpdate[] = [];
   private loads = 0;

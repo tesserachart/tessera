@@ -197,29 +197,45 @@ export class Refill {
       open = false;
       if (this.asking.get(key) === asking) this.asking.delete(key);
     };
-    const again = (attempt: number) =>
+    const again = (attempt: number, ms = sessionAgainMs(attempt)) =>
       this.running.after(
-        sessionAgainMs(attempt),
-        () =>
+        ms,
+        () => {
+          const heard = this.heardMore();
           this.running.run(
             question,
             (answer) => {
+              const more = heard();
               if (answer.filling) {
                 progress?.(answer);
-                again(attempt + 1);
+                again(attempt + 1, more ? 0 : undefined);
                 return;
               }
               end();
               settled(answer);
             },
             (e) => {
+              heard();
               end();
               failed?.(e);
             },
-          ),
+          );
+        },
         this.wake,
       );
     again(1);
+  }
+
+  private heardMore(): () => boolean {
+    let more = false;
+    const off = this.wake?.(() => {
+      more = true;
+    });
+    const stop = this.running.hold(() => off?.());
+    return () => {
+      stop();
+      return more;
+    };
   }
 }
 

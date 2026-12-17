@@ -938,13 +938,31 @@ async fn closing_the_order_flow_chart_mid_load_and_reopening_never_asks_a_range_
     eprintln!("History requests to the fake Rithmic gateway, NQ 5m closed mid-load and reopened:");
     print_requests("ticks", &ticks, closed_with.0);
     print_requests("minutes", &minutes, closed_with.1);
-    assert_eq!(asked_twice(&ticks), vec![], "prints asked twice");
+    let saved = h.state.market.hub().saved_trades().unwrap();
+    saved.settle();
+    let kept = Contract::new(rithmic::CONNECTION_ID, &nq);
+    let answered_with_prints = |(again, _): &(Span, Span)| {
+        saved
+            .store()
+            .missing(kept.key(), again.start, again.end)
+            .unwrap()
+            .is_empty()
+    };
+    let twice: Vec<(Span, Span)> = asked_twice(&ticks)
+        .into_iter()
+        .filter(answered_with_prints)
+        .collect();
+    assert_eq!(
+        twice,
+        vec![],
+        "prints asked twice (a recent span answered with none is asked again by design)"
+    );
     assert_eq!(asked_twice(&minutes), vec![], "profile minutes asked twice");
     h.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_composite_asks_its_finished_sessions_together() {
+async fn a_composite_asks_its_sessions_together() {
     let dir = tempfile::tempdir().unwrap();
     let replays = ReplayLog::default();
     let h = start_serving(
@@ -982,15 +1000,16 @@ async fn a_composite_asks_its_finished_sessions_together() {
             .count()
     };
     let asked = replays.asked_minutes();
-    assert!(
-        asked.len() <= 3,
-        "five sessions, one still trading, take at most three asks: {asked:?}"
+    assert_eq!(
+        asked.len(),
+        1,
+        "five sessions, one still trading, take one ask: {asked:?}"
     );
     assert!(
         asked
             .iter()
-            .any(|(_, from, to)| sessions_in(*from, *to) >= 3),
-        "finished sessions share one ask: {asked:?}"
+            .any(|(_, from, to)| sessions_in(*from, *to) >= 4),
+        "the finished sessions share the ask: {asked:?}"
     );
     h.shutdown().await.unwrap();
 }
