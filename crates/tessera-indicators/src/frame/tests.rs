@@ -1076,6 +1076,79 @@ fn known_except(m: &Market, unknown: std::ops::Range<usize>) -> Frame {
     f
 }
 
+fn answering(m: &Market, ask: &FlowAsk, answered: std::ops::Range<usize>) -> FlowRead {
+    let mut read = read_of(m, ask);
+    for (t, bar) in ask.opens.iter().zip(&mut read.bars) {
+        let i = m.bars.iter().position(|b| b.t == *t).unwrap();
+        if !answered.contains(&i) {
+            *bar = None;
+        }
+    }
+    read
+}
+
+#[test]
+fn a_piece_of_a_pull_lands_only_once_it_makes_its_session_whole() {
+    let m = market(2, 36, false);
+    let (key, study) = built("delta", json!({"reset": "session"}));
+    let n = m.bars.len();
+    let edge = n - 8..n;
+    let mut f = known_except(&m, edge.clone());
+    let (_, before) = cvd_snapshot(&mut f, &key, &study);
+    let unknown = |f: &Frame| {
+        (0..n)
+            .filter(|i| !f.rows[*i].flow.known())
+            .collect::<Vec<_>>()
+    };
+
+    f.refill_unknown();
+    let ask = next_ask(&f).unwrap();
+    let part = answering(&m, &ask, n - 4..n);
+    f.put_flow_reads_of_whole_sessions(&[(ask, part)]);
+    let (_, after_part) = cvd_snapshot(&mut f, &key, &study);
+    assert_eq!(
+        unknown(&f),
+        edge.clone().collect::<Vec<_>>(),
+        "a piece that leaves its session short waits"
+    );
+    assert_eq!(
+        after_part.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        before.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "nothing drawn moves"
+    );
+
+    f.refill_unknown();
+    let ask = next_ask(&f).unwrap();
+    let rest = answering(&m, &ask, edge.start..n - 1);
+    f.put_flow_reads_of_whole_sessions(&[(ask, rest)]);
+    assert_eq!(
+        unknown(&f),
+        vec![n - 1],
+        "the session is whole but for the bar still forming"
+    );
+
+    f.refill_unknown();
+    let ask = next_ask(&f).unwrap();
+    let forming = answering(&m, &ask, n - 1..n);
+    f.put_flow_reads_of_whole_sessions(&[(ask, forming)]);
+    assert_eq!(
+        unknown(&f),
+        Vec::<usize>::new(),
+        "the bar still forming lands on a whole session"
+    );
+
+    let mut cold = known_except(&m, n - 120..n);
+    cold.refill_unknown();
+    let ask = next_ask(&cold).unwrap();
+    let newest = answering(&m, &ask, n - 6..n);
+    cold.put_flow_reads_of_whole_sessions(&[(ask, newest)]);
+    assert_eq!(
+        (0..n).filter(|i| !cold.rows[*i].flow.known()).count(),
+        120,
+        "the newest half hour of a session read from cold waits for the rest of it"
+    );
+}
+
 #[test]
 fn each_session_counts_its_cvd_from_its_first_known_bar() {
     let m = market(2, 36, false);

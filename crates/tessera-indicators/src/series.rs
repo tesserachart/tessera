@@ -284,6 +284,7 @@ async fn follow(svc: Arc<IndicatorsService>, cell: Arc<FrameCell>, feeds: Feeds)
     every_second.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut flow_feed = None;
     let mut filled = None;
+    let mut landed = None;
     let mut rewritten = hub.as_ref().and_then(|h| h.prints_rewritten());
     loop {
         let wants_flow = hub.is_some() && tf.is_some() && cache.wants_flow(&cell).await;
@@ -297,6 +298,9 @@ async fn follow(svc: Arc<IndicatorsService>, cell: Arc<FrameCell>, feeds: Feeds)
         }
         if wants_flow && filled.is_none() {
             filled = hub.as_ref().and_then(|h| h.prints_filled(&key.instrument));
+        }
+        if wants_flow && landed.is_none() {
+            landed = hub.as_ref().and_then(|h| h.prints_landed(&key.instrument));
         }
         if wants_flow
             && let Some(h) = hub.as_ref()
@@ -363,6 +367,15 @@ async fn follow(svc: Arc<IndicatorsService>, cell: Arc<FrameCell>, feeds: Feeds)
             }, if wants_flow => match r {
                 Ok(()) => cache.refill(&cell).await,
                 Err(_) => filled = None,
+            },
+            r = async {
+                match landed.as_mut() {
+                    Some(l) => l.changed().await,
+                    None => std::future::pending().await,
+                }
+            }, if wants_flow => match r {
+                Ok(()) => cache.refill_whole_sessions(&cell).await,
+                Err(_) => landed = None,
             },
             r = async {
                 match rewritten.as_mut() {

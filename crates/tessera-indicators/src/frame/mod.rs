@@ -3,7 +3,7 @@ mod rows;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -899,6 +899,42 @@ impl Frame {
             }
         }
         k
+    }
+
+    pub fn put_flow_reads_of_whole_sessions(
+        &mut self,
+        reads: &[(FlowAsk, FlowRead)],
+    ) -> Option<usize> {
+        if self.completes_its_sessions(reads) {
+            return self.put_flow_reads(reads);
+        }
+        self.flow.filling |= reads.iter().any(|(_, read)| read.filling);
+        None
+    }
+
+    fn completes_its_sessions(&self, reads: &[(FlowAsk, FlowRead)]) -> bool {
+        let answered: HashSet<i64> = reads
+            .iter()
+            .flat_map(|(ask, read)| {
+                ask.opens
+                    .iter()
+                    .zip(&read.bars)
+                    .filter(|(_, f)| f.is_some())
+                    .map(|(t, _)| t.0)
+            })
+            .collect();
+        let forming = self.rows.last();
+        let settled = || self.rows.iter().filter(|r| Some(r.t) != forming);
+        let days: HashSet<u64> = self
+            .rows
+            .iter()
+            .filter(|r| answered.contains(&r.t))
+            .map(|r| r.day.to_bits())
+            .collect();
+        !days.is_empty()
+            && settled()
+                .filter(|r| days.contains(&r.day.to_bits()))
+                .all(|r| r.flow.known() || answered.contains(&r.t))
     }
 
     pub fn put_flow_tail(&mut self, ask: &FlowAsk, read: &FlowRead) -> Option<usize> {

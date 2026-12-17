@@ -25,6 +25,8 @@ use crate::frame::{
 };
 use crate::studies::{Needs, Pulls, Study};
 
+type PutFlowReads = fn(&mut Frame, &[(FlowAsk, FlowRead)]) -> Option<usize>;
+
 pub(crate) const INDICATOR_CACHE_BYTES: usize = 64 << 20;
 pub(crate) const MAX_FRAME_BARS: usize = CHART_MAX_BARS;
 pub(crate) const DEFAULT_BARS: usize = 1_500;
@@ -699,6 +701,17 @@ impl IndicatorCache {
     }
 
     pub async fn settle_flow(&self, cell: &Arc<FrameCell>, from: i64, pulls: Option<Pulls>) {
+        self.read_flow_into(cell, from, pulls, Frame::put_flow_reads)
+            .await;
+    }
+
+    async fn read_flow_into(
+        &self,
+        cell: &Arc<FrameCell>,
+        from: i64,
+        pulls: Option<Pulls>,
+        put: PutFlowReads,
+    ) {
         let (Some(hub), Some(tf)) = (self.hub.clone(), cell.key.tf()) else {
             return;
         };
@@ -721,7 +734,7 @@ impl IndicatorCache {
         let reads = self.read_flows(&hub, &cell.key.instrument, tf, asks).await;
         self.edit(cell, move |f| {
             if f.holds(&mark) {
-                f.put_flow_reads(&reads);
+                put(f, &reads);
             }
         })
         .await;
@@ -799,6 +812,17 @@ impl IndicatorCache {
     pub async fn refill(&self, cell: &Arc<FrameCell>) {
         cell.frame.lock().await.refill_unknown();
         self.settle_flow(cell, i64::MIN, None).await;
+    }
+
+    pub async fn refill_whole_sessions(&self, cell: &Arc<FrameCell>) {
+        cell.frame.lock().await.refill_unknown();
+        self.read_flow_into(
+            cell,
+            i64::MIN,
+            None,
+            Frame::put_flow_reads_of_whole_sessions,
+        )
+        .await;
     }
 
     pub async fn flow_tail(&self, cell: &Arc<FrameCell>) {

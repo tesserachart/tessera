@@ -343,6 +343,35 @@ async fn the_forming_minutes_go_stale_as_the_market_moves_not_as_the_wall_clock_
 }
 
 #[tokio::test]
+async fn a_read_that_needs_only_bar_opens_never_waits_for_another_read_asking_the_forming_minutes()
+{
+    let d = Arc::new(desk_with(|f| f.delay = Duration::from_millis(1500)).await);
+    let held = d.read(d.latest(Timeframe::M1, 300), Read::Recent).await;
+    d.fake.forget();
+    let asking = {
+        let d = Arc::clone(&d);
+        tokio::spawn(async move { d.read(d.latest(Timeframe::M1, 300), Read::Through).await })
+    };
+    while d.fake.requests().is_empty() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let began = tokio::time::Instant::now();
+    let recent = d.read(d.latest(Timeframe::M1, 300), Read::Recent).await;
+    assert!(
+        began.elapsed() < Duration::from_millis(500),
+        "waited {:?} for the other read's answer",
+        began.elapsed()
+    );
+    assert_eq!(recent, held);
+    assert_eq!(asking.await.unwrap(), held);
+    assert_eq!(
+        d.fake.requests().len(),
+        1,
+        "only the chart's own read asked"
+    );
+}
+
+#[tokio::test]
 async fn cold_reads_at_once_share_one_ask_for_their_minutes_and_the_forming_ones() {
     let d = desk_with(|f| f.delay = Duration::from_millis(50)).await;
     let reads = (0..3).map(|_| d.read(d.latest(Timeframe::M1, 300), Read::Through));

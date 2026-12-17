@@ -738,19 +738,23 @@ impl BarCache {
         let to = tail_to(plan, now);
         let live = to.is_none();
         let waited_from = tokio::time::Instant::now();
-        let fetching = live.then(|| self.tail_lock(s));
+        let kept_tail = || {
+            self.tails.lock().get(s).cloned().filter(|t| {
+                let fresh = match plan.read {
+                    Read::Recent => now.0.saturating_sub(t.as_of.0) < TAIL_FRESH,
+                    Read::Through | Read::Kept => t.at >= plan.began.min(waited_from),
+                };
+                let reaches = to.is_none_or(|to| t.as_of > to);
+                t.kept_before == plan.kept_before && fresh && reaches
+            })
+        };
+        let recent = (plan.read == Read::Recent).then(kept_tail).flatten();
+        let fetching = (live && recent.is_none()).then(|| self.tail_lock(s));
         let _one = match &fetching {
             Some(l) => Some(l.lock().await),
             None => None,
         };
-        let kept = self.tails.lock().get(s).cloned().filter(|t| {
-            let fresh = match plan.read {
-                Read::Recent => now.0.saturating_sub(t.as_of.0) < TAIL_FRESH,
-                Read::Through | Read::Kept => t.at >= plan.began.min(waited_from),
-            };
-            let reaches = to.is_none_or(|to| t.as_of > to);
-            t.kept_before == plan.kept_before && fresh && reaches
-        });
+        let kept = recent.or_else(kept_tail);
         let bars = match kept {
             Some(t) => t.bars,
             None => {
