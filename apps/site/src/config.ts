@@ -17,6 +17,8 @@ export const DOWNLOAD_META =
     ? `Free, open-source alpha · ${ON_PLATFORMS} · ${RELEASE_DOWNLOADS.find((d) => d.platform === PLATFORMS[0])!.meta}`
     : `Free, open-source alpha · ${ON_PLATFORMS}`;
 
+export const DISCORD_URL = 'https://discord.gg/gQYfRPUMCc';
+
 export const NAME = 'Tessera';
 export const TAGLINE = 'Every piece, in place.';
 
