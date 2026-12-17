@@ -715,7 +715,12 @@ fn order_flow_chart(tf: &str) -> Vec<(&'static str, Value)> {
     ]
 }
 
-async fn open_order_flow_chart(h: &RuntimeHandle, tf: &str) -> common::Client {
+struct Desk {
+    client: common::Client,
+    history: String,
+}
+
+async fn open_order_flow_chart(h: &RuntimeHandle, tf: &str) -> Desk {
     let desk = subscribe_order_flow_chart(h, tf).await;
     for (tool, ask) in order_flow_chart(tf) {
         settled_answer(&h.state.invoker, tool, &ask).await;
@@ -723,8 +728,9 @@ async fn open_order_flow_chart(h: &RuntimeHandle, tf: &str) -> common::Client {
     desk
 }
 
-async fn subscribe_order_flow_chart(h: &RuntimeHandle, tf: &str) -> common::Client {
-    let mut desk = common::Client::new(h).await;
+async fn subscribe_order_flow_chart(h: &RuntimeHandle, tf: &str) -> Desk {
+    let mut client = common::Client::new(h).await;
+    let mut history = String::new();
     for (topic, params) in [
         ("market.bars", json!({"instrument": "NQ", "tf": tf})),
         ("market.history", json!({"instrument": "NQ", "tf": tf})),
@@ -734,10 +740,14 @@ async fn subscribe_order_flow_chart(h: &RuntimeHandle, tf: &str) -> common::Clie
         ),
         ("market.trades", json!({"instruments": ["NQ"]})),
     ] {
-        desk.ok("subscribe", json!({"topic": topic, "params": params}))
+        let sub = client
+            .ok("subscribe", json!({"topic": topic, "params": params}))
             .await;
+        if topic == "market.history" {
+            history = sub["subscriptionId"].as_str().unwrap().to_owned();
+        }
     }
-    desk
+    Desk { client, history }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -783,9 +793,12 @@ fn overlapping(asked: &[(InstrumentId, i64, i64)], held: &[Span]) -> Vec<Span> {
         .collect()
 }
 
-async fn quiet(h: &RuntimeHandle, id: &InstrumentId) {
+async fn quiet(h: &RuntimeHandle, id: &InstrumentId, desk: &mut Desk) {
     let hub = h.state.market.hub();
     settle("the chart stops pulling", || hub.pulling(id), |p| !p).await;
+    desk.client
+        .event(&desk.history, |e| e["data"]["filling"] == false)
+        .await;
     hub.saved_trades().unwrap().settle();
 }
 
@@ -808,9 +821,9 @@ async fn reopening_the_order_flow_chart_and_switching_timeframes_asks_nothing_al
     connect(&h.state.invoker).await;
 
     let mut steps: Vec<(String, Asked)> = Vec::new();
-    let desk = open_order_flow_chart(&h, ORDER_FLOW_TF).await;
+    let mut desk = open_order_flow_chart(&h, ORDER_FLOW_TF).await;
     let nq = replays.asked_bars()[0].0.clone();
-    quiet(&h, &nq).await;
+    quiet(&h, &nq, &mut desk).await;
     steps.push((format!("open {ORDER_FLOW_TF}"), Asked::of(&replays)));
     drop(desk);
 
@@ -821,8 +834,8 @@ async fn reopening_the_order_flow_chart_and_switching_timeframes_asks_nothing_al
     {
         let before = Asked::of(&replays);
         let held_before = held(&h, &nq);
-        let desk = open_order_flow_chart(&h, tf).await;
-        quiet(&h, &nq).await;
+        let mut desk = open_order_flow_chart(&h, tf).await;
+        quiet(&h, &nq, &mut desk).await;
         drop(desk);
         let ticks = &replays.asked()[before.ticks..];
         let minutes = &replays.asked_minutes()[before.minutes..];
@@ -929,9 +942,9 @@ async fn closing_the_order_flow_chart_mid_load_and_reopening_never_asks_a_range_
     drop(desk);
     let closed_with = (replays.asked().len(), replays.asked_minutes().len());
 
-    let desk = open_order_flow_chart(&h, ORDER_FLOW_TF).await;
+    let mut desk = open_order_flow_chart(&h, ORDER_FLOW_TF).await;
     let nq = replays.asked_bars()[0].0.clone();
-    quiet(&h, &nq).await;
+    quiet(&h, &nq, &mut desk).await;
     drop(desk);
 
     let (ticks, minutes) = (replays.asked(), replays.asked_minutes());
