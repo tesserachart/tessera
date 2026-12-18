@@ -8,54 +8,46 @@ import chartPhone from '../assets/shots/chart-phone.webp';
 import chart from '../assets/shots/chart.webp';
 import orderFlowPhone from '../assets/shots/order-flow-phone.webp';
 import orderFlow from '../assets/shots/order-flow.webp';
+import { SECTIONS, type SectionId } from '../config';
 
 interface Feature {
-  id: string;
-  title: string;
   text: string;
   shot: ImageMetadata;
   alt: string;
   width: number;
 }
 
-const features: Feature[] = [
-  {
-    id: 'chart',
-    title: 'The chart',
+const content: Record<SectionId, Feature> = {
+  chart: {
     text: 'Candles with volume profile, big trades and cumulative delta, drawn from your own market data.',
     shot: chart,
     alt: 'A five-minute NQ chart in Tessera with volume profile, big trade bubbles and cumulative delta.',
     width: 1120,
   },
-  {
-    id: 'order-flow',
-    title: 'Order flow',
+  'order-flow': {
     text: 'A footprint with bid and ask at every price, the DOM ladder and time and sales, side by side.',
     shot: orderFlow,
     alt: 'A one-minute NQ footprint chart with bid and ask volume per price, imbalances and delta per bar, beside the DOM ladder and time and sales.',
     width: 1120,
   },
-  {
-    id: 'agent',
-    title: 'An agent that trades',
-    text: 'In full access it places, changes and closes orders on its own, and your risk limits apply to every order it sends. You choose how much it may do, from read only to full access.',
+  agent: {
+    text: 'The agent drafts orders and you approve each one. Give a session full access and it places, changes and closes orders itself, inside your risk limits.',
     shot: agent,
     alt: 'The trade panel and the analyst in full access mode: it has bought one NQ with a 40-tick stop and an 80-tick target, and reports the stop risk of $200 against a $300 per-trade limit.',
     width: 640,
   },
-  {
-    id: 'your-ai',
-    title: 'Your AI, your data',
+  'your-ai': {
     text: 'The agent runs on your own Claude Code or Codex plan. Prices and orders come through your own Rithmic login, and any levels API joins with the analyst’s help. No house AI, no data to buy.',
     shot: aiData,
     alt: 'Tessera settings: Codex and Claude Code as models on your own subscription, and the Add connection menu with Rithmic and any levels API.',
     width: 720,
   },
-];
+};
+const features = SECTIONS.map((s) => ({ id: s.id, title: s.name, ...content[s.id] }));
 
 const PHONE = 560;
 
-const phoneCrops: Record<string, ImageMetadata> = {
+const phoneCrops: Partial<Record<SectionId, ImageMetadata>> = {
   chart: chartPhone,
   'order-flow': orderFlowPhone,
   agent: agentPhone,

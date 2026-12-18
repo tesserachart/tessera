@@ -11,7 +11,7 @@ interface Props {
 const { title, description, sections, updated = LEGAL_UPDATED } = Astro.props;
 ---
 
-<Base title={title} description={description} compactNav>
+<Base title={title} description={description}>
   <article class="legal wrap">
     <header class="head">
       <p class="dateline serif">Last updated {updated}</p>

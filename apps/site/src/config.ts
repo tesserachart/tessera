@@ -19,6 +19,14 @@ export const DOWNLOAD_META =
 
 export const DISCORD_URL = 'https://discord.gg/gQYfRPUMCc';
 
+export const SECTIONS = [
+  { id: 'chart', name: 'Chart' },
+  { id: 'order-flow', name: 'Order flow' },
+  { id: 'agent', name: 'Agent' },
+  { id: 'your-ai', name: 'Your AI' },
+] as const;
+export type SectionId = (typeof SECTIONS)[number]['id'];
+
 export const NAME = 'Tessera';
 export const TAGLINE = 'Every piece, in place.';
 

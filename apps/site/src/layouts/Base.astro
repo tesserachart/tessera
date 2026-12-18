@@ -8,11 +8,10 @@ import '../styles/global.css';
 interface Props {
   title?: string;
   description?: string;
-  compactNav?: boolean;
   noindex?: boolean;
 }
 
-const { title, description = DESCRIPTION, compactNav = false, noindex = false } = Astro.props;
+const { title, description = DESCRIPTION, noindex = false } = Astro.props;
 const fullTitle = title ? `${title} · ${NAME}` : `${NAME} · ${TAGLINE}`;
 const canonical = new URL(Astro.url.pathname.replace(/\/$/, '') || '/', Astro.site);
 const ogImage = new URL('/og.png', Astro.site);
@@ -59,7 +58,7 @@ const motionFlag = `document.documentElement.dataset.motion=matchMedia('(prefers
     <a class="skip" href="#main">
       Skip to content
     </a>
-    <Nav compact={compactNav} />
+    <Nav />
     <main id="main">
       <slot />
     </main>

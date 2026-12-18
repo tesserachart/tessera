@@ -1,6 +1,6 @@
 ---
 import wordmarkUrl from '@tessera/ui/brand/wordmark.svg?url';
-import { DISCORD_URL, DOWNLOAD_META, ENTITY_FULL } from '../config';
+import { DISCORD_URL, DOWNLOAD_META, ENTITY_FULL, SECTIONS } from '../config';
 
 const year = 2026;
 ---
@@ -15,10 +15,9 @@ const year = 2026;
         <div>
           <p class="h">Product</p>
           <a href="/download">Download</a>
-          <a href="/#chart">The chart</a>
-          <a href="/#order-flow">Order flow</a>
-          <a href="/#agent">The agent</a>
-          <a href="/#your-ai">Your AI and data</a>
+          {SECTIONS.map((s) => (
+            <a href={`/#${s.id}`}>{s.name}</a>
+          ))}
           <a href={DISCORD_URL}>Discord</a>
         </div>
         <div>
