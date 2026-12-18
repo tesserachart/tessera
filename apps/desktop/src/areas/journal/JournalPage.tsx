@@ -5,6 +5,7 @@ import { useHasTool, useTools, valueOf } from '../../app/tools.ts';
 import { RithmicAttribution } from '../../shell/RithmicMarks.tsx';
 import { askAboutPeriod } from './actions.ts';
 import { useCatalog, useJournalLive, useRithmicShown, useScopedFilter, useStats } from './data.ts';
+import { NO_JOURNAL } from './model/format.ts';
 import { RANGES, type RangeKey } from './model/scope.ts';
 import { Analytics, AnalyticsSample } from './sections/Analytics.tsx';
 import { Dashboard, DashboardSample } from './sections/Dashboard.tsx';
@@ -69,7 +70,7 @@ function JournalSectionPage({ section }: { section: JournalSection }) {
   if (!has)
     return (
       <div className="t-blank">
-        <p>This runtime has no journal yet.</p>
+        <p>{NO_JOURNAL}</p>
       </div>
     );
   switch (section) {

@@ -1360,17 +1360,28 @@
   overflow: auto;
 }
 .jr-tile-head {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-1) var(--sp-3);
+  display: flow-root;
   padding-bottom: var(--sp-2);
 }
-.jr-tile-head > :not(.jr-tile-sub) {
-  flex-shrink: 0;
+.jr-tile-head > button {
+  float: right;
+  margin-left: var(--sp-3);
+}
+.jr-tile-head > :not(button) {
+  vertical-align: middle;
+}
+.jr-tile-head > :not(button, .jr-tile-sub) {
+  margin-right: var(--sp-3);
+}
+.jr-tile-head > .gr-spark {
+  display: inline-block;
+}
+.jr-tile-head > .jr-figure {
+  line-height: var(--control-h-s);
 }
 .jr-tile-sub {
-  flex: 1 1 0;
-  min-width: 0;
+  display: inline-block;
+  max-width: 100%;
   overflow: hidden;
   font-size: var(--fs-meta);
   text-overflow: ellipsis;

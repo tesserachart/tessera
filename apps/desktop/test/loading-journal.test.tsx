@@ -37,6 +37,7 @@ import {
 } from './support/loading.tsx';
 import { journalTrade } from './support/journal.ts';
 import { JournalTile } from '../src/workspace/tiles/JournalTile.tsx';
+import { NO_JOURNAL } from '../src/areas/journal/model/format.ts';
 import type { IDockviewPanelProps } from 'dockview-react';
 
 const TILE_PROPS = { api: { id: 'journal' } } as unknown as IDockviewPanelProps;
@@ -362,14 +363,14 @@ describe('the journal shows a loading state, then all of a section at once', () 
     const { container } = mountWith(client, <JournalPage />, null);
     await settle();
     const body = () => container.querySelector('.jr-body')!;
-    expect(visibleText(body())).not.toMatch(/no journal/i);
+    expect(visibleText(body())).not.toContain(NO_JOURNAL);
     expect(body().querySelector('[aria-busy="true"]')).not.toBeNull();
     await act(async () => {
       release();
       await listing;
     });
     await settle();
-    expect(visibleText(body())).not.toMatch(/no journal/i);
+    expect(visibleText(body())).not.toContain(NO_JOURNAL);
     expect(body().querySelector('[aria-busy="true"]')).not.toBeNull();
   });
 
@@ -378,11 +379,12 @@ describe('the journal shows a loading state, then all of a section at once', () 
     const { container } = mountWith(held.client, <JournalTile {...TILE_PROPS} />, null);
     await settle();
     const busy = () => container.querySelector('[aria-busy="true"]');
-    expect(visibleText(container)).not.toMatch(/no journal/i);
+    expect(visibleText(container)).not.toContain(NO_JOURNAL);
     expect(busy()).not.toBeNull();
     act(() => seedTools(JOURNAL_TOOLS));
     await settle();
-    expect(visibleText(container)).not.toMatch(/no journal|No trades yet/i);
+    expect(visibleText(container)).not.toContain(NO_JOURNAL);
+    expect(visibleText(container)).not.toContain('No trades yet');
     expect(busy()).not.toBeNull();
     while (held.waiting > 0) {
       await act(async () => {
@@ -402,7 +404,7 @@ describe('the journal shows a loading state, then all of a section at once', () 
     act(() => seedTools(['market.get_candles']));
     await settle();
     expect(container.querySelector('[aria-busy="true"]')).toBeNull();
-    expect(visibleText(container)).toBe('This runtime has no journal.');
+    expect(visibleText(container)).toBe(NO_JOURNAL);
   });
 
   it('the account select waits for the catalog', async () => {

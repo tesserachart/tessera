@@ -2,6 +2,8 @@ import type { Emotion, ExitReason, Side, TradeResult } from '@tessera/protocol';
 import { MINUS } from '@tessera/ui';
 import { displayZone } from '../../../state/timeZone.ts';
 
+export const NO_JOURNAL = 'The journal isn’t available here.';
+
 const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
 const WEEKDAYS_LONG = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'] as const;
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;

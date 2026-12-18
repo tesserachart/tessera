@@ -1,13 +1,41 @@
 import { Button, Loaded, cx, formatMoney } from '@tessera/ui';
+import type { Bucket } from '@tessera/protocol';
 import type { IDockviewPanelProps } from 'dockview-react';
 import { useHasTool, valueOf } from '../../app/tools.ts';
 import { showArea } from '../../areas/store.ts';
 import { useJournalLive, useToday, useTrades } from '../../areas/journal/data.ts';
-import { clock, pct, plural, rLabel, sideWord, tradeOpen } from '../../areas/journal/model/format.ts';
+import { NO_JOURNAL, clock, pct, plural, rLabel, sideWord, tradeOpen } from '../../areas/journal/model/format.ts';
 import { Spark, sparkDraws } from '../../graphs/index.ts';
 import { openDay, openTrade } from '../../areas/journal/store.ts';
 import { registerTile } from './registry.ts';
 import '../../areas/journal/journal.css';
+
+function daySentence(s: Bucket | undefined): string {
+  if (!s?.n) return 'No trades yet today';
+  return `${plural(s.n, 'trade')} · ${pct(s.winRate, 0)} won${s.nR ? ` · ${rLabel(s.totalR)}` : ''}`;
+}
+
+interface JournalTileHeadProps {
+  net: number | undefined;
+  curve: number[];
+  sentence: string;
+  onOpen?: () => void;
+}
+
+function JournalTileHead({ net, curve, sentence, onOpen }: JournalTileHeadProps) {
+  return (
+    <div className="jr-tile-head">
+      <Button size="s" variant="quiet" onClick={onOpen}>
+        Today’s page
+      </Button>
+      <span className={cx('jr-figure s', net === undefined ? null : net > 0 ? 'up' : net < 0 ? 'down' : null)}>
+        {net === undefined ? '—' : formatMoney(net, { signed: true })}
+      </span>
+      {sparkDraws(curve) && <Spark values={curve} width={72} height={22} />}
+      <span className="text-t3 jr-tile-sub">{sentence}</span>
+    </div>
+  );
+}
 
 function JournalTileBody() {
   useJournalLive();
@@ -24,30 +52,18 @@ function JournalTileBody() {
     openTrade(id);
     showArea('journal');
   };
-  if (!has) return <div className="jr-empty">This runtime has no journal.</div>;
+  if (!has) return <div className="jr-empty">{NO_JOURNAL}</div>;
   return (
     <div className="jr-tile">
-      <div className="jr-tile-head">
-        <span className={cx('jr-figure s', s && s.net > 0 ? 'up' : s && s.net < 0 ? 'down' : null)}>
-          {s ? formatMoney(s.net, { signed: true }) : '—'}
-        </span>
-        {sparkDraws(curve) && <Spark values={curve} width={72} height={22} />}
-        <span className="text-t3 jr-tile-sub">
-          {s?.n
-            ? `${plural(s.n, 'trade')} · ${pct(s.winRate, 0)} won${s.nR ? ` · ${rLabel(s.totalR)}` : ''}`
-            : 'No trades yet today'}
-        </span>
-        <Button
-          size="s"
-          variant="quiet"
-          onClick={() => {
-            openDay(today);
-            showArea('journal');
-          }}
-        >
-          Today’s page
-        </Button>
-      </div>
+      <JournalTileHead
+        net={s?.net}
+        curve={curve}
+        sentence={daySentence(s)}
+        onOpen={() => {
+          openDay(today);
+          showArea('journal');
+        }}
+      />
       <ol className="jr-mini-trades jr-tile-list">
         {trades.map((t) => (
           <li key={t.id}>
@@ -70,13 +86,7 @@ function JournalTileBody() {
 function JournalTileSample() {
   return (
     <div className="jr-tile">
-      <div className="jr-tile-head">
-        <span className="jr-figure s">+$0.00</span>
-        <span className="text-t3 jr-tile-sub">0 trades · 0% won</span>
-        <Button size="s" variant="quiet">
-          Today’s page
-        </Button>
-      </div>
+      <JournalTileHead net={0} curve={[]} sentence={daySentence(undefined)} />
     </div>
   );
 }
