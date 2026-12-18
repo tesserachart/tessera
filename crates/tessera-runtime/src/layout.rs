@@ -678,6 +678,24 @@ impl LayoutService {
         })
     }
 
+    pub fn big_trade_markets(&self) -> Vec<InstrumentId> {
+        let active = self.active_id();
+        let layouts = self.layouts.lock();
+        let mut desks: Vec<&Layout> = layouts.values().filter(|l| l.revision > 0).collect();
+        desks.sort_by_key(|l| (l.id != active, std::cmp::Reverse(l.updated_at)));
+        let mut out: Vec<InstrumentId> = Vec::new();
+        for chart in desks.iter().flat_map(|l| l.charts.values()) {
+            let shows = chart
+                .layers
+                .iter()
+                .any(|l| l.visible && LayerKind::parse(&l.kind) == Some(LayerKind::BigTrades));
+            if shows && !out.contains(&chart.instrument) {
+                out.push(chart.instrument.clone());
+            }
+        }
+        out
+    }
+
     pub fn set_active(&self, id: &str) -> bool {
         if !self.layouts.lock().contains_key(id) {
             return false;

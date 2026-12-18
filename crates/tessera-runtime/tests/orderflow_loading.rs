@@ -282,6 +282,78 @@ async fn an_nq_footprint_shows_its_first_bars_within_seconds_and_a_second_open_a
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_desk_showing_big_trades_saves_the_auto_sessions_once_signed_in_with_no_chart_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let secrets = Secrets::in_memory();
+    let replays = ReplayLog::default();
+    let h = start_serving(
+        &data,
+        &secrets,
+        Serves {
+            replay_pause: Duration::ZERO,
+            replays: replays.clone(),
+            ..Serves::default()
+        },
+    )
+    .await;
+    let inv = h.state.invoker.clone();
+    connect(&inv).await;
+    let chart = json!({"layoutId": "default", "tileId": "chart-1"});
+    let with = |more: Value| {
+        let mut input = chart.clone();
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        input
+    };
+    call_user(&inv, "chart.set_symbol", with(json!({"instrument": "NQ"}))).await;
+    call_user(&inv, "chart.add_layer", with(json!({"kind": "big_trades"}))).await;
+
+    let saved = h.state.market.hub().saved_trades().unwrap();
+    let cal = SessionCalendar::CmeEquityIndex;
+    let model = [
+        "2026-09-25",
+        "2026-09-28",
+        "2026-09-29",
+        "2026-09-30",
+        "2026-10-01",
+    ]
+    .map(|d| cal.session(d.parse().unwrap()).unwrap());
+    let began = Instant::now();
+    let nq = loop {
+        saved.settle();
+        let asked = replays.asked();
+        if let Some((id, _, _)) = asked.first() {
+            let held = Contract::new(rithmic::CONNECTION_ID, id);
+            let whole = model.iter().all(|s| {
+                saved
+                    .store()
+                    .missing(held.key(), s.open.0, s.close.0)
+                    .unwrap()
+                    .is_empty()
+            });
+            if whole {
+                break id.clone();
+            }
+        }
+        assert!(
+            began.elapsed() < SETTLED_WITHIN,
+            "Auto's five sessions are not saved after {SETTLED_WITHIN:?}: {asked:?}"
+        );
+        tokio::time::sleep(ASK_AGAIN).await;
+    };
+    assert!(nq.symbol().starts_with("NQ"), "{nq}");
+    assert!(
+        replays.asked_bars().is_empty(),
+        "no chart asked for bars: {:?}",
+        replays.asked_bars()
+    );
+    h.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn refused_history_says_so_and_is_not_asked_again_after_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");

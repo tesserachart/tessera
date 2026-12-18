@@ -81,6 +81,8 @@ const { values: args } = parseArgs({
     save: { type: 'boolean' },
     json: { type: 'boolean' },
     trace: { type: 'boolean' },
+    'open-after': { type: 'string', default: '60' },
+    feed: { type: 'string' },
   },
 });
 
@@ -94,9 +96,14 @@ const repo = resolve(import.meta.dirname, '../../..');
 const uiDir = join(repo, 'apps/desktop/dist');
 const baselinePath = join(repo, 'apps/desktop/bench', scene.baseline);
 
-// One live Rithmic connection (Apex, NQ, 26 Nov 2026, #606) answers a tick replay after about 1.2 s, then sends
-// about 9,000 prints a second, shared by every replay running at once.
-const LIVE_FEED = { requestMs: 1_200, printsPerSecond: 9_000 };
+// One live Rithmic connection (Apex, NQ, 9 Dec 2026, #620) answers a history request after about 0.16 s, then streams
+// about 15,000 prints a second, one request at a time.
+const MEASURED_FEED = { requestMs: 160, printsPerSecond: 15_000 };
+const LIVE_FEED = args.feed
+  ? (([requestMs, printsPerSecond]) => ({ requestMs: Number(requestMs), printsPerSecond: Number(printsPerSecond) }))(
+      args.feed.split(':'),
+    )
+  : MEASURED_FEED;
 const DAY_BEFORE = '2026-10-01T17:30:00-04:00';
 interface Quirks {
   minutesToday?: 'silent' | 'refused';
@@ -124,14 +131,17 @@ const sceneKinds: readonly string[] = scene.template
   ? (TEMPLATE_KINDS[scene.template] ?? [])
   : scene.layers.map((l) => l.kind);
 const STUDIES = ALL_STUDIES.filter((s) => s.kind === null || sceneKinds.includes(s.kind));
-type Mode = 'cold' | 'reload' | 'warm' | 'next-day' | 'added' | 'busy';
-const MODES = (['cold', 'reload', 'warm', 'next-day', 'added', 'busy'] as const).filter((m) =>
+type Mode = 'cold' | 'reload' | 'warm' | 'next-day' | 'added' | 'busy' | 'sign-in';
+const MODES = (['cold', 'reload', 'warm', 'next-day', 'added', 'busy', 'sign-in'] as const).filter((m) =>
   args.scenes.split(',').includes(m),
 );
 if (MODES.length === 0 || ((MODES.includes('warm') || MODES.includes('reload')) && !MODES.includes('cold'))) {
-  console.error('[bench] --scenes lists cold, reload, warm, next-day, added or busy; reload and warm need cold');
+  console.error(
+    '[bench] --scenes lists cold, reload, warm, next-day, added, busy or sign-in; reload and warm need cold',
+  );
   process.exit(2);
 }
+const OPEN_AFTER_MS = Number(args['open-after']) * 1000;
 if (MODES.includes('busy') && Number(args.fill) === 0) {
   console.error('[bench] the busy scene opens the desk while a history fill runs: --fill must be above 0');
   process.exit(2);
@@ -357,6 +367,7 @@ async function openChart(sim: Sim, mode: Mode): Promise<{ layerKinds: Map<string
         throw new Error('[bench] busy: the history fill was not running when the desk opened');
     }
   }
+  if (mode === 'sign-in') await new Promise((done) => setTimeout(done, OPEN_AFTER_MS));
   return { layerKinds, fill };
 }
 
@@ -702,7 +713,7 @@ function delta(now: number | null, before: number | null): string {
 }
 
 function report(sheet: Sheet, runs: readonly Run[], baseline: Baseline | null): void {
-  const feed = `${(LIVE_FEED.requestMs / 1000).toFixed(1)} s a request, ${LIVE_FEED.printsPerSecond.toLocaleString('en-US')} prints/s`;
+  const feed = `${(LIVE_FEED.requestMs / 1000).toFixed(2)} s a request, ${LIVE_FEED.printsPerSecond.toLocaleString('en-US')} prints/s`;
   const studies =
     setup.template ??
     scene.layers.map((l) => (l.params ? `${l.kind} ${JSON.stringify(l.params.inputs)}` : l.kind)).join(', ');
@@ -730,6 +741,10 @@ function report(sheet: Sheet, runs: readonly Run[], baseline: Baseline | null): 
   if (MODES.includes('busy'))
     console.info(
       `busy: an empty data directory, the desk opened ${String(BUSY_AFTER_MS / 1000)} s after the history fill started, while it streams`,
+    );
+  if (MODES.includes('sign-in'))
+    console.info(
+      `sign-in: an empty data directory, signed in and the desk saved, the app opened ${String(OPEN_AFTER_MS / 1000)} s later`,
     );
   if (MODES.includes('added'))
     console.info(

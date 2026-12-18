@@ -667,7 +667,7 @@ async fn pull(
 }
 
 fn pulls_in_front(flow: &Flow) -> bool {
-    flow.is_studied()
+    flow.goes_in_front()
         || (flow.model_asked.load(Ordering::Relaxed) && !flow.held().is_some_and(|k| k.loading))
 }
 

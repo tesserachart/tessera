@@ -5,6 +5,7 @@ pub mod cli;
 pub mod connections;
 pub mod connectors;
 pub mod depth_archive;
+pub mod desk_models;
 pub mod drawing_templates;
 pub mod from_install_dir;
 pub mod from_nightly;
@@ -970,6 +971,12 @@ impl Runtime {
             Arc::clone(state.market.hub()),
             Arc::clone(&market),
             &state.settings,
+        ));
+        tasks.push(desk_models::spawn(
+            Arc::clone(state.market.hub()),
+            &market,
+            &state.layouts,
+            &state.bus,
         ));
 
         let waiting_for_roots = state.layouts.place_pending_charts().await;

@@ -1956,6 +1956,42 @@ async fn a_quotes_snapshot_waits_for_the_slowest_instrument_not_all_of_them_in_t
 }
 
 #[tokio::test]
+async fn a_model_kept_whole_tells_the_markets_readers_to_ask_again_and_a_partial_one_does_not() {
+    let hub = desk(1).hub;
+    let nq = id("NQZ6.CME");
+    let _recording = hub.acquire(PumpKey::Trades(nq.clone())).unwrap();
+    let landed = hub.prints_landed(&nq).unwrap();
+    let date = chrono::NaiveDate::from_ymd_opt(2026, 10, 2).unwrap();
+    let keep = |fresh: ModelFresh| {
+        let contract = Contract {
+            tick: Price::from_f64(0.25).unwrap(),
+            lot: 1.0,
+            floor: Qty::from(8),
+            multiplier: 20.0,
+            min_notional: MIN_NOTIONAL,
+        };
+        let model = ModelBuilder::new(SessionCalendar::CmeEquityIndex, contract)
+            .build(date, ModelCoverage::default());
+        hub.keep_big_trade_model(
+            "mock",
+            &nq,
+            date,
+            Grouping::default(),
+            Arc::new(model),
+            fresh,
+        );
+    };
+    let before = *landed.borrow();
+    keep(ModelFresh {
+        for_at_most: Some(Duration::from_secs(60)),
+        ..ModelFresh::default()
+    });
+    assert_eq!(*landed.borrow(), before, "a partial model is no news");
+    keep(ModelFresh::default());
+    assert_eq!(*landed.borrow(), before + 1);
+}
+
+#[tokio::test]
 async fn keeping_a_days_big_trade_model_leaves_the_instruments_other_days_served() {
     let hub = desk(1).hub;
     let nq = id("NQZ6.CME");

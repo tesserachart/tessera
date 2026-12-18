@@ -132,6 +132,7 @@ struct Flow {
     prints_read: AtomicBool,
     model_asked: AtomicBool,
     model_kept_for: Mutex<Option<chrono::NaiveDate>>,
+    on_desk: AtomicBool,
 }
 
 impl Flow {
@@ -263,6 +264,7 @@ impl Flow {
             prints_read: AtomicBool::new(false),
             model_asked: AtomicBool::new(false),
             model_kept_for: Mutex::new(None),
+            on_desk: AtomicBool::new(false),
         }
     }
 
@@ -279,6 +281,14 @@ impl Flow {
 
     fn is_studied(&self) -> bool {
         self.studies.load(Ordering::Relaxed) > 0
+    }
+
+    fn is_on_desk(&self) -> bool {
+        self.on_desk.load(Ordering::Relaxed)
+    }
+
+    fn goes_in_front(&self) -> bool {
+        self.is_studied() || self.is_on_desk()
     }
 
     fn keeps_model_for(&self, date: chrono::NaiveDate) -> bool {
@@ -489,6 +499,7 @@ pub struct MarketHub {
     archive: Mutex<Option<Arc<dyn DepthArchive>>>,
     saved: Mutex<Option<Arc<SavedTrades>>>,
     kept: Mutex<HashMap<InstrumentId, MarketPumpGuard>>,
+    desk: Mutex<HashMap<InstrumentId, MarketPumpGuard>>,
     live: Arc<Liveness>,
 }
 
@@ -1342,7 +1353,7 @@ async fn fill_session(
             };
             let studied_now = Arc::clone(&f.studied_now).notified_owned();
             let gap = f.past.lock().next_gap(generation, session.open.0, join_at);
-            (gap, f.is_studied(), studied_now)
+            (gap, f.goes_in_front(), studied_now)
         };
         let Some((floor, to)) = gap else {
             return Ok(());
@@ -1382,12 +1393,10 @@ fn first_step_size(session_open: i64, join_at: i64, prints_read: bool) -> i64 {
 
 fn studied_as(flow: &Weak<Flow>, studied: line::Priority) -> line::Rank {
     let flow = Weak::clone(flow);
-    Arc::new(move || {
-        if flow.upgrade().is_some_and(|f| f.is_studied()) {
-            studied
-        } else {
-            line::Priority::Background
-        }
+    Arc::new(move || match flow.upgrade() {
+        Some(f) if f.is_studied() => studied,
+        Some(f) if f.is_on_desk() => line::Priority::Prints,
+        _ => line::Priority::Background,
     })
 }
 
@@ -1608,6 +1617,7 @@ impl MarketHub {
             archive: Mutex::new(None),
             saved: Mutex::new(None),
             kept: Mutex::new(HashMap::new()),
+            desk: Mutex::new(HashMap::new()),
             live: Arc::default(),
         })
     }
@@ -1691,6 +1701,37 @@ impl MarketHub {
         let mut recording: Vec<InstrumentId> = kept.keys().cloned().collect();
         recording.sort();
         recording
+    }
+
+    pub fn keep_models(&self, wanted: &[InstrumentId]) -> Vec<InstrumentId> {
+        let mut desk = self.desk.lock();
+        desk.retain(|id, _| {
+            let stays = wanted.contains(id);
+            if !stays && let Some(f) = self.flows.lock().get(id) {
+                f.on_desk.store(false, Ordering::Relaxed);
+            }
+            stays
+        });
+        for id in wanted {
+            if !desk.contains_key(id) {
+                match self.acquire(PumpKey::Trades(id.clone())) {
+                    Ok(guard) => {
+                        desk.insert(id.clone(), guard);
+                    }
+                    Err(e) => {
+                        tracing::debug!(instrument = %id, error = %e, "no model kept");
+                        continue;
+                    }
+                }
+            }
+            if let Some(f) = self.flows.lock().get(id) {
+                f.on_desk.store(true, Ordering::Relaxed);
+            }
+            self.keep_model_sessions(id);
+        }
+        let mut kept: Vec<InstrumentId> = desk.keys().cloned().collect();
+        kept.sort();
+        kept
     }
 
     pub fn router(&self) -> &Arc<MarketRouter> {
@@ -1930,6 +1971,12 @@ impl MarketHub {
                 sessions_pulled: fresh.sessions_pulled,
             },
         );
+        drop(kept);
+        if stale_at.is_none()
+            && let Some(f) = self.flows.lock().get(id)
+        {
+            f.step_landed();
+        }
     }
 
     pub fn pump_count(&self) -> usize {

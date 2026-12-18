@@ -1056,6 +1056,48 @@ async fn a_charted_market_keeps_its_five_model_sessions_saved_behind_every_study
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_market_the_desk_shows_big_trades_on_keeps_its_model_before_any_chart_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let saved = saved_in(&dir);
+    let fake = Replays::new(at(10, 2, 10, 0));
+    let hub = hub(&fake, &saved);
+    let es = InstrumentId::new("ESZ6.CME").unwrap();
+    hub.keep_recording(std::slice::from_ref(&es));
+    assert_eq!(hub.keep_models(&[nq()]), vec![nq()]);
+    let model = [(9, 25), (9, 28), (9, 29), (9, 30), (10, 1)].map(|(m, d)| session(m, d));
+    settle_async(
+        "the model's sessions saved",
+        || async { pulled_whole(&hub, &model).await },
+        |whole| *whole,
+    )
+    .await;
+    assert_eq!(hub.pump_count(), 2, "no chart opened a feed");
+    let asked = fake.asked_as.lock().clone();
+    let desk: Vec<Priority> = asked
+        .iter()
+        .filter(|(i, _)| *i == nq())
+        .map(|(_, p)| *p)
+        .collect();
+    assert!(
+        desk.iter().all(|p| *p == Priority::Prints),
+        "the desk's market goes behind every chart and ahead of the background: {desk:?}"
+    );
+    let today = session(10, 2).start;
+    let spans = fake.asked();
+    let model_piece = |k: usize| asked[k].0 == nq() && spans[k].end <= today;
+    let first = (0..asked.len()).find(|k| model_piece(*k)).unwrap();
+    let last = (0..asked.len()).rfind(|k| model_piece(*k)).unwrap();
+    assert!(
+        (first..=last).all(model_piece),
+        "the watched market waits until the desk's model is in: {asked:?}"
+    );
+
+    assert!(hub.keep_models(&[]).is_empty());
+    hub.keep_recording(&[]);
+    closed_chart(&hub).await;
+}
+
 async fn pulled_whole(hub: &MarketHub, sessions: &[Span]) -> bool {
     for s in sessions {
         let mut got = Vec::new();
