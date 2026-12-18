@@ -17,7 +17,7 @@ This directory is the maintained source for verifying Tessera's user-facing beha
 
 ## Features
 
-- [Desk charts](desk-charts.md): a chart tile's timeframe (any typed interval: 15s, 90m, 2D, 377T) and symbol, stored in the workspace's layout; the view an agent asks for, or why not; hiding one chart's price.
+- [Desk charts](desk-charts.md): a chart tile's timeframe (any typed interval: 15s, 90m, 2D, 377T) and symbol, stored in the workspace's layout; the view an agent asks for, or why not; hiding one chart's price; a chart saved on an expired contract moving to the front month.
 - [Themes](themes.md): one theme for the whole app and its charts: seven built-ins in five families (Tessera, Solarized, Night Owl, Nord, Gruvbox; dark and light), a switch that repaints every surface live, themes the trader saves, duplicates, renames, exports, imports and deletes, every app colour in Settings › Appearance, and the agent's read, set and save.
 - [Drawings from other charts](drawing-sources.md): a drawing stays on the chart it was made on; a chart shows another chart's drawings only when its Settings… pick that chart, by chart and not by timeframe, and a new chart picks none.
 - [Drawing tools](drawing-tools.md): cross line, trend angle (its degrees), fib extension (three anchors, its target levels) and fib fan on the drawing rail, edited, styled, kept in templates and drawn by the agent.

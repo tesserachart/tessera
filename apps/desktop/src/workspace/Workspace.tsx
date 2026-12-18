@@ -72,6 +72,7 @@ import { preferredInstrument } from '../frame/workspaces.ts';
 import { buildDockFromLayout, dockShape, isLoadableDock, newWorkspaceLayout, reconcileDock } from './layouts.ts';
 import { adoptUnknownTiles, restoreUnknownTiles, tileComponents, tileMinWidth, tileRoom } from './tiles/index.ts';
 import { deskRequestHandlers } from './deskRequests.ts';
+import { moveExpiredCharts } from './expiredCharts.ts';
 import { noteDocument } from './document.ts';
 import { keepExisting, keepShown, type Kept } from './kept.ts';
 import { takeDeskRequests } from './tileRequests.ts';
@@ -259,6 +260,8 @@ function WorkspaceDock({
     stopPopouts.current = resumePopouts(layoutId);
     const layout = read(layoutsStore).layouts[layoutId];
     if (layout && !dockSaveBlocked.current && takeDeskRequests(layout, requests)) void saveLayout(ctx);
+    if (layout && ctx.tools.has('market.get_contract_spec') && ctx.tools.has('layout.save'))
+      void moveExpiredCharts(layoutId, clock.now);
   });
 
   const leave = useEffectEvent(() => {
