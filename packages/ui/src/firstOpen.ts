@@ -20,7 +20,7 @@ export const WINDOWS_FIRST_OPEN: FirstOpen = {
   intro:
     'The alpha is not signed for Windows yet, so the first time you run the installer, Microsoft Defender SmartScreen stops it until you allow it. You do this once.',
   steps: [
-    'If your browser says the file is not commonly downloaded, keep it: in Edge, open the downloads list, choose … next to the file, then Keep, then Show more › Keep anyway.',
+    'If your browser says the file is not commonly downloaded, keep it. In Edge, open the downloads list and choose … next to the file. Then choose Keep, then Show more › Keep anyway.',
     'Open the installer. Windows says it protected your PC; choose More info, then Run anyway.',
     'Follow the installer, then open Tessera from the Start menu. From then on it updates itself.',
   ],

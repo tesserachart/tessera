@@ -1,0 +1,63 @@
+---
+import { downloads, PLATFORM_NAMES } from '@tessera/ui/downloads';
+import { PLATFORMS, UPDATES_URL } from '../config';
+
+const builds = downloads(UPDATES_URL, PLATFORMS);
+const rows: { name: string; text: string }[] = [
+  {
+    name: 'A Rithmic login',
+    text: 'Your broker or prop firm gives you one. It carries the market data, the accounts and the orders.',
+  },
+  {
+    name: 'Claude Code or Codex',
+    text: 'You sign in to it with your own Claude or ChatGPT plan. Without one, everything except the analyst still works.',
+  },
+  {
+    name: 'A Tessera account',
+    text: 'It is free. You sign in with Google or an email code the first time the app opens.',
+  },
+  {
+    name: 'A computer it runs on',
+    text: `${builds.map((b) => `${PLATFORM_NAMES[b.platform]}: ${b.meta}`).join('. ')}.`,
+  },
+];
+---
+
+<dl class="bring">
+  {rows.map((row) => (
+    <div class="row">
+      <dt>{row.name}</dt>
+      <dd>{row.text}</dd>
+    </div>
+  ))}
+</dl>
+
+<style>
+  .bring {
+    width: 100%;
+    border-bottom: 1px solid var(--line);
+  }
+  .row {
+    display: grid;
+    gap: 4px;
+    padding-block: 18px;
+    border-top: 1px solid var(--line);
+  }
+  dt {
+    font-family: var(--serif);
+    font-size: clamp(1.25rem, 1.1rem + 0.5vw, 1.5rem);
+    line-height: 1.2;
+    color: var(--t1);
+  }
+  dd {
+    max-width: 34em;
+  }
+  @media (min-width: 700px) {
+    .row {
+      grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+      gap: var(--gap);
+      align-items: baseline;
+      padding-block: 22px;
+    }
+  }
+</style>

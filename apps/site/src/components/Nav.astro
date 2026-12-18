@@ -8,69 +8,67 @@ const onDownload = path === '/download';
 const href = (id: string) => (home ? `#${id}` : `/#${id}`);
 ---
 
-<header class="nav" data-nav>
-  <div class="nav-in wrap">
+<header class="nav">
+  <div class="wrap in">
     <a class="brand" href="/" aria-label="Tessera, home">
-      <img src={wordmarkUrl} alt="" width="92" height="29" />
+      <img src={wordmarkUrl} alt="" width="76" height="24" />
     </a>
-    <nav class="links" aria-label="Sections">
-      {SECTIONS.map((s) => (
-        <a href={href(s.id)}>{s.name}</a>
-      ))}
-    </nav>
-    {onDownload ? (
-      <span class="btn btn-s cta current" aria-current="page">
-        Download
-      </span>
-    ) : (
-      <a class="btn btn-primary btn-s cta" href="/download">
-        Download
-      </a>
-    )}
+    <div class="right">
+      <nav class="links" aria-label="Sections">
+        {SECTIONS.map((s) => (
+          <a href={href(s.id)}>{s.name}</a>
+        ))}
+      </nav>
+      {onDownload ? (
+        <span class="here" aria-current="page">
+          Download
+        </span>
+      ) : (
+        <a class="btn btn-primary btn-s" href="/download">
+          Download
+        </a>
+      )}
+    </div>
   </div>
 </header>
 
 <style>
   .nav {
-    position: fixed;
-    inset: 0 0 auto;
+    position: sticky;
+    top: 0;
     z-index: 50;
-    height: 72px;
-    background: transparent;
-    border-bottom: 1px solid transparent;
-    transition:
-      transform 420ms var(--ease-out-strong),
-      background-color 200ms linear,
-      border-color 200ms linear;
-  }
-  .nav.is-solid {
+    height: var(--nav-h);
     background: var(--ink);
-    border-bottom-color: var(--line);
+    border-bottom: 1px solid var(--line);
   }
-  .nav.is-hidden {
-    transform: translate3d(0, -100%, 0);
-  }
-  .nav-in {
+  .in {
     height: 100%;
     display: grid;
-    grid-template-columns: 1fr auto 1fr;
+    grid-template-columns: minmax(0, 1fr) auto;
     align-items: center;
-    gap: 24px;
+    gap: var(--gap);
   }
   .brand {
     justify-self: start;
     display: block;
-    padding: 6px 0;
+    padding: 8px 0;
   }
   .brand img {
-    height: 29px;
+    height: 24px;
     width: auto;
   }
-  .links {
+  .right {
     display: flex;
-    gap: clamp(20px, 2.6vw, 40px);
-    font-size: 0.9375rem;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+  }
+  .links {
+    display: none;
+    gap: 20px;
+    font-size: var(--fs-small);
     color: var(--t2);
+    white-space: nowrap;
   }
   .links a {
     padding: 8px 0;
@@ -79,22 +77,25 @@ const href = (id: string) => (home ? `#${id}` : `/#${id}`);
   .links a:hover {
     color: var(--t1);
   }
-  .cta {
-    justify-self: end;
-    grid-column: 3;
+  .here {
+    font-size: var(--fs-small);
+    color: var(--t3);
+    padding-inline: 16px;
   }
-  .current {
-    color: var(--t2);
-    font-weight: 400;
-    border-color: transparent;
-    cursor: default;
+  @media (min-width: 960px) {
+    .in {
+      grid-template-columns: minmax(0, 1fr) minmax(var(--side), max-content);
+    }
+    .right {
+      justify-content: flex-end;
+    }
   }
-  .current:active {
-    transform: none;
-  }
-  @media (max-width: 820px) {
+  @media (min-width: 1240px) {
     .links {
-      display: none;
+      display: flex;
+    }
+    .right {
+      justify-content: space-between;
     }
   }
 </style>

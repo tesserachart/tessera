@@ -2,7 +2,7 @@
 import { Font } from 'astro:assets';
 import Footer from '../components/Footer.astro';
 import Nav from '../components/Nav.astro';
-import { DESCRIPTION, NAME, TAGLINE } from '../config';
+import { DESCRIPTION, HEADLINE, NAME, PAGE_TITLE } from '../config';
 import '../styles/global.css';
 
 interface Props {
@@ -12,15 +12,13 @@ interface Props {
 }
 
 const { title, description = DESCRIPTION, noindex = false } = Astro.props;
-const fullTitle = title ? `${title} · ${NAME}` : `${NAME} · ${TAGLINE}`;
+const fullTitle = title ? `${title} · ${NAME}` : `${NAME} · ${PAGE_TITLE}`;
 const canonical = new URL(Astro.url.pathname.replace(/\/$/, '') || '/', Astro.site);
 const ogImage = new URL('/og.png', Astro.site);
-
-const motionFlag = `document.documentElement.dataset.motion=matchMedia('(prefers-reduced-motion: reduce)').matches?'reduced':'full'`;
 ---
 
 <!doctype html>
-<html lang="en" data-motion="reduced">
+<html lang="en">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
@@ -28,7 +26,7 @@ const motionFlag = `document.documentElement.dataset.motion=matchMedia('(prefers
     <meta name="description" content={description} />
     <link rel="canonical" href={canonical} />
     {noindex && <meta name="robots" content="noindex" />}
-    <meta name="theme-color" content="#05070c" />
+    <meta name="theme-color" content="#05080b" />
     <meta name="color-scheme" content="dark" />
 
     <link rel="icon" href="/favicon.ico" sizes="32x32" />
@@ -44,7 +42,7 @@ const motionFlag = `document.documentElement.dataset.motion=matchMedia('(prefers
     <meta property="og:image" content={ogImage} />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
-    <meta property="og:image:alt" content={`${NAME}: ${TAGLINE}`} />
+    <meta property="og:image:alt" content={`${NAME}. ${HEADLINE}`} />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:title" content={fullTitle} />
     <meta name="twitter:description" content={description} />
@@ -52,7 +50,6 @@ const motionFlag = `document.documentElement.dataset.motion=matchMedia('(prefers
 
     <Font cssVariable="--font-serif" preload={[{ style: 'normal' }]} />
     <Font cssVariable="--font-sans" preload />
-    <script is:inline set:html={motionFlag} />
   </head>
   <body>
     <a class="skip" href="#main">
@@ -63,8 +60,5 @@ const motionFlag = `document.documentElement.dataset.motion=matchMedia('(prefers
       <slot />
     </main>
     <Footer />
-    <script>
-      import '../scripts/reveal';
-    </script>
   </body>
 </html>

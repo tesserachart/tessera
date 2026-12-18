@@ -20,16 +20,16 @@ export const DOWNLOAD_META =
 export const DISCORD_URL = 'https://discord.gg/gQYfRPUMCc';
 
 export const SECTIONS = [
-  { id: 'chart', name: 'Chart' },
   { id: 'order-flow', name: 'Order flow' },
-  { id: 'agent', name: 'Agent' },
-  { id: 'your-ai', name: 'Your AI' },
+  { id: 'analyst', name: 'Analyst' },
+  { id: 'limits', name: 'Risk limits' },
+  { id: 'research', name: 'Research' },
 ] as const;
-export type SectionId = (typeof SECTIONS)[number]['id'];
 
 export const NAME = 'Tessera';
-export const TAGLINE = 'Every piece, in place.';
+export const HEADLINE = 'We built a free order flow desk and put your own AI in it.';
+export const PAGE_TITLE = 'Free order flow desk with your own AI';
 
-export const DESCRIPTION = `A trading desk for ${ON_PLATFORMS}: charts and order flow, the ladder and Rithmic execution, custom indicators, research, a journal and your own Claude Code or Codex as an analyst, built as one.`;
+export const DESCRIPTION = `Tessera is a free, open-source order flow desk for ${ON_PLATFORMS}. It has footprint and volume profile charts, a Rithmic ladder, a trade copier, research and a journal. Your own Claude Code or Codex runs the analyst.`;
 
 export { CONTACT_EMAIL, LEGAL_UPDATED } from '@tessera/ui/legal';

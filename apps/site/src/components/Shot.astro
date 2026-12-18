@@ -1,0 +1,163 @@
+---
+import type { ImageMetadata } from 'astro';
+import { getImage, Image } from 'astro:assets';
+import { boxStyle, PHONE_MAX, shrinksSomewhere, widthsUpTo, WINDOW, type Box, type Frame } from '../lib/shots';
+
+interface Props {
+  shot: ImageMetadata;
+  phone?: ImageMetadata;
+  alt: string;
+  width: number;
+  phoneWidth?: number;
+  map: ImageMetadata;
+  frame?: Frame;
+  box: Box;
+  phoneBox?: Box;
+  where: string;
+  caption: string;
+  end?: boolean;
+}
+
+const {
+  shot,
+  phone,
+  alt,
+  width,
+  phoneWidth = width,
+  map,
+  frame = WINDOW,
+  box,
+  phoneBox,
+  where,
+  caption,
+  end = false,
+} = Astro.props;
+const phoneSet = phone ? await getImage({ src: phone, widths: widthsUpTo(phone, [480, 720]) }) : undefined;
+const fullSize = shrinksSomewhere(width, phoneWidth) ? await getImage({ src: shot }) : undefined;
+const MAP_WIDTH = 240;
+---
+
+<figure class:list={['shot', { end }]} style={`--w:${String(width)}px;--pw:${String(phoneWidth)}px`}>
+  <picture>
+    {phone && phoneSet && (
+      <source
+        media={`(max-width: ${String(PHONE_MAX)}px)`}
+        srcset={phoneSet.srcSet.attribute}
+        sizes={`min(100vw, ${String(phoneWidth)}px)`}
+        width={phone.width}
+        height={phone.height}
+      />
+    )}
+    <Image
+      src={shot}
+      alt={alt}
+      widths={widthsUpTo(shot, [640, 960, 1280, 1760])}
+      sizes={`(max-width: 959px) min(100vw, ${String(width)}px), min(66vw, ${String(width)}px)`}
+      loading="lazy"
+      decoding="async"
+    />
+  </picture>
+  <figcaption>
+    <span class="map" aria-hidden="true">
+      <Image
+        src={map}
+        alt=""
+        width={MAP_WIDTH}
+        height={Math.round((MAP_WIDTH * map.height) / map.width)}
+        loading="lazy"
+        decoding="async"
+      />
+      <span class:list={['box', { desk: phoneBox }]} style={boxStyle(box, frame)} />
+      {phoneBox && <span class="box phone" style={boxStyle(phoneBox, frame)} />}
+    </span>
+    <span class="txt">
+      <span class="where">{where}</span>
+      <span>
+        {caption}
+        {fullSize && (
+          <>
+            {' '}
+            <a class="link" href={fullSize.src}>
+              Open full size
+            </a>
+          </>
+        )}
+      </span>
+    </span>
+  </figcaption>
+</figure>
+
+<style>
+  .shot {
+    width: min(100%, var(--pw));
+    display: grid;
+    gap: 14px;
+  }
+  .shot picture {
+    border: 1px solid var(--line);
+    background: var(--ink-2);
+  }
+  .shot picture :global(img) {
+    width: 100%;
+    height: auto;
+  }
+  figcaption {
+    display: grid;
+    grid-template-columns: 96px minmax(0, 1fr);
+    align-items: center;
+    gap: 14px;
+    min-width: min(100%, 300px);
+    font-size: var(--fs-meta);
+    line-height: 1.45;
+    color: var(--t3);
+  }
+  .map {
+    position: relative;
+    display: block;
+    border: 1px solid var(--line);
+  }
+  .map :global(img) {
+    width: 100%;
+    height: auto;
+    opacity: 0.7;
+  }
+  .box {
+    position: absolute;
+    border: 1px solid var(--brass);
+    background: rgba(216, 178, 106, 0.16);
+  }
+  .txt {
+    display: grid;
+    gap: 2px;
+  }
+  .where {
+    color: var(--t2);
+    font-weight: 500;
+  }
+  .box.phone {
+    display: none;
+  }
+  @media (max-width: 699px) {
+    .box.desk {
+      display: none;
+    }
+    .box.phone {
+      display: block;
+    }
+  }
+  @media (min-width: 700px) {
+    .shot {
+      width: min(100%, var(--w));
+    }
+    .shot.end {
+      justify-self: end;
+    }
+    figcaption {
+      grid-template-columns: 120px minmax(0, 1fr);
+      width: max(100%, 340px);
+    }
+    .shot.end figcaption {
+      justify-self: end;
+    }
+  }
+</style>

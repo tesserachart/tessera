@@ -1,0 +1,311 @@
+---
+import type { ImageMetadata } from 'astro';
+import { getImage, Image } from 'astro:assets';
+import chartPhone from '../assets/shots/desk-chart-phone.webp';
+import chart from '../assets/shots/desk-chart.webp';
+import draftPhone from '../assets/shots/desk-draft-phone.webp';
+import draft from '../assets/shots/desk-draft.webp';
+import footprintPhone from '../assets/shots/desk-footprint-phone.webp';
+import footprint from '../assets/shots/desk-footprint.webp';
+import positionPhone from '../assets/shots/desk-position-phone.webp';
+import position from '../assets/shots/desk-position.webp';
+import { HEADLINE, ON_PLATFORMS } from '../config';
+import { PHONE_MAX, widthsUpTo } from '../lib/shots';
+
+interface Frame {
+  id: string;
+  name: string;
+  shot: ImageMetadata;
+  phone: ImageMetadata;
+  alt: string;
+  caption: string;
+}
+
+const frames: Frame[] = [
+  {
+    id: 'chart',
+    name: 'Chart',
+    shot: chart,
+    phone: chartPhone,
+    alt: 'The Tessera desk with a one-minute NQ chart, its volume profile, big trades and cumulative delta. The DOM ladder, time and sales and the trade ticket sit beside the chart.',
+    caption:
+      'The desk shows NQ on a one-minute chart with its volume profile, big trades and cumulative delta. The ladder, the tape and the order ticket sit beside it.',
+  },
+  {
+    id: 'footprint',
+    name: 'Footprint',
+    shot: footprint,
+    phone: footprintPhone,
+    alt: 'The same chart zoomed in to three footprint bars, each price showing bid volume and ask volume, with delta per bar underneath.',
+    caption: 'Zoom in and each bar becomes a footprint, with bid and ask volume on each price row.',
+  },
+  {
+    id: 'draft',
+    name: 'Draft',
+    shot: draft,
+    phone: draftPhone,
+    alt: 'A draft order in the Analyst panel to buy 1 NQ at 20,633.25 limit with a stop and a target. An MCP client drafted it, and the card has Approve on paper, Edit and Reject. The same order shows as a dashed tag on the chart.',
+    caption:
+      'An MCP client drafted this buy limit with its stop and target. It waits for you to approve, edit or reject it.',
+  },
+  {
+    id: 'position',
+    name: 'Position',
+    shot: position,
+    phone: positionPhone,
+    alt: 'A long position of 1 NQ from 20,641.50 on the Paper account, with stop and target tags on the chart and on the ladder.',
+    caption: 'The Paper account is long 1 NQ from 20,641.50, with a 40-tick stop and an 80-tick target working.',
+  },
+];
+
+const built = await Promise.all(
+  frames.map(async (f) => ({
+    ...f,
+    phoneSet: await getImage({ src: f.phone, widths: widthsUpTo(f.phone, [480, 720]) }),
+    full: await getImage({ src: f.shot }),
+  })),
+);
+---
+
+<section class="hero" aria-labelledby="hero-title">
+  <div class="wrap grid" data-seek>
+    <h1 id="hero-title">{HEADLINE}</h1>
+    <p class="sub">
+      Tessera is free and open source under Apache 2.0, in alpha on {ON_PLATFORMS}. You bring a Rithmic login for data
+      and orders, and the analyst runs on the Claude or ChatGPT plan you already pay for.
+    </p>
+    <div class="get">
+      <a class="btn btn-primary" href="/download">
+        Download Tessera
+      </a>
+      <a class="link" href="#install">
+        Install from the terminal
+      </a>
+    </div>
+
+    <div class="frames">
+      {built.map((f, i) => (
+        <div
+          class:list={['frame', { on: i === 0 }]}
+          role="tabpanel"
+          id={`frame-${f.id}`}
+          aria-labelledby={`seek-${f.id}`}
+          aria-describedby={`cap-${f.id}`}
+        >
+          <picture>
+            <source
+              media={`(max-width: ${String(PHONE_MAX)}px)`}
+              srcset={f.phoneSet.srcSet.attribute}
+              sizes="100vw"
+              width={f.phone.width}
+              height={f.phone.height}
+            />
+            <Image
+              src={f.shot}
+              alt={f.alt}
+              widths={widthsUpTo(f.shot, [960, 1440, 1920])}
+              sizes="(max-width: 959px) 100vw, 976px"
+              loading={i === 0 ? 'eager' : 'lazy'}
+              fetchpriority={i === 0 ? 'high' : 'auto'}
+              decoding="async"
+            />
+          </picture>
+        </div>
+      ))}
+    </div>
+
+    <div class="side">
+      <div class="seek" role="tablist" aria-label="Four moments on the desk">
+        {built.map((f, i) => (
+          <button
+            type="button"
+            role="tab"
+            id={`seek-${f.id}`}
+            aria-controls={`frame-${f.id}`}
+            aria-selected={i === 0 ? 'true' : 'false'}
+            tabindex={i === 0 ? 0 : -1}
+            data-caption={`cap-${f.id}`}
+          >
+            {f.name}
+          </button>
+        ))}
+      </div>
+      <div class="caps">
+        {built.map((f, i) => (
+          <p id={`cap-${f.id}`} hidden={i !== 0}>
+            {f.caption}{' '}
+            <a class="link full" href={f.full.src}>
+              Open full size
+            </a>
+          </p>
+        ))}
+      </div>
+    </div>
+  </div>
+</section>
+
+<script>
+  import '../scripts/seek';
+</script>
+
+<style>
+  .hero {
+    padding-block: clamp(20px, 3.2vw, 40px) clamp(40px, 6vw, 80px);
+  }
+  .grid {
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+  }
+  h1 {
+    max-width: 17em;
+  }
+  .sub {
+    order: 3;
+    max-width: 38em;
+  }
+  .get {
+    order: 4;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 14px 24px;
+    font-size: var(--fs-small);
+  }
+  .frames {
+    order: 1;
+    display: grid;
+    aspect-ratio: 4 / 5;
+    border: 1px solid var(--line);
+    background: var(--ink-2);
+  }
+  .frame {
+    grid-area: 1 / 1;
+    min-width: 0;
+    min-height: 0;
+    transition:
+      opacity var(--dur-seek) var(--ease-out),
+      visibility var(--dur-seek) linear;
+  }
+  .frame:not(.on) {
+    opacity: 0;
+    visibility: hidden;
+  }
+  .frame picture,
+  .frame :global(img) {
+    width: 100%;
+    height: 100%;
+  }
+  .frame :global(img) {
+    object-fit: cover;
+  }
+  .side {
+    order: 2;
+    display: grid;
+    gap: 14px;
+    margin-top: -20px;
+  }
+  .seek {
+    display: flex;
+    flex-wrap: wrap;
+  }
+  .seek button {
+    flex: 1 0 auto;
+    min-height: 48px;
+    padding-inline: 6px;
+    font-size: var(--fs-small);
+    font-weight: 500;
+    color: var(--t3);
+    box-shadow: inset 0 -1px 0 var(--line);
+    transition:
+      color var(--dur-hover) linear,
+      box-shadow var(--dur-seek) var(--ease-out);
+  }
+  .seek button:hover {
+    color: var(--t2);
+  }
+  .seek button[aria-selected='true'] {
+    color: var(--t1);
+    box-shadow: inset 0 -2px 0 var(--brass);
+  }
+  .caps {
+    min-height: 5.6em;
+    font-size: var(--fs-small);
+    line-height: 1.55;
+  }
+  .full {
+    display: none;
+  }
+
+  @media (min-width: 700px) {
+    .frames {
+      aspect-ratio: 8 / 5;
+    }
+    .caps {
+      min-height: 3.2em;
+    }
+  }
+
+  @media (min-width: 960px) {
+    .grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) var(--side);
+      grid-template-rows: auto auto auto;
+      gap: 0 var(--gap);
+    }
+    h1 {
+      grid-column: 1;
+      grid-row: 1;
+    }
+    .sub {
+      grid-column: 1;
+      grid-row: 2;
+      margin-top: 16px;
+    }
+    .get {
+      grid-column: 2;
+      grid-row: 1 / span 2;
+      align-self: end;
+    }
+    .frames {
+      grid-column: 1;
+      grid-row: 3;
+      margin-top: clamp(24px, 2.8vw, 36px);
+    }
+    .side {
+      grid-column: 2;
+      grid-row: 3;
+      margin-top: clamp(24px, 2.8vw, 36px);
+      grid-template-rows: auto 1fr;
+      gap: 24px;
+    }
+    .seek {
+      flex-direction: column;
+      flex-wrap: nowrap;
+    }
+    .seek button {
+      flex: none;
+      min-height: clamp(52px, 5.4vw, 72px);
+      padding-inline: 20px 0;
+      text-align: left;
+      font-family: var(--serif);
+      font-size: clamp(1.5rem, 1.1rem + 0.9vw, 2rem);
+      font-weight: 400;
+      line-height: 1;
+      box-shadow: inset 1px 0 0 var(--line);
+    }
+    .seek button[aria-selected='true'] {
+      box-shadow: inset 2px 0 0 var(--brass);
+    }
+    .caps {
+      align-self: end;
+      min-height: 0;
+      font-size: var(--fs-body);
+      line-height: 1.6;
+    }
+    .full {
+      display: inline;
+      white-space: nowrap;
+    }
+  }
+</style>

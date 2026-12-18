@@ -72,20 +72,21 @@ const pickVisitorTab = `(${pickTab.toString()})(document.currentScript.previousE
 
 <style>
   .install {
-    width: min(100%, 680px);
+    width: min(100%, 720px);
     display: grid;
-    justify-items: center;
-    gap: 14px;
+    justify-items: start;
+    gap: 12px;
   }
   .tabs {
     display: inline-flex;
-    padding: 3px;
-    border: 1px solid var(--line-2);
+    flex-wrap: wrap;
+    max-width: 100%;
+    border: 1px solid var(--line);
     background: var(--ink-2);
   }
   .tabs button {
     min-width: 104px;
-    height: 34px;
+    min-height: 36px;
     padding-inline: 18px;
     font-size: var(--fs-small);
     font-weight: 500;
@@ -93,6 +94,9 @@ const pickVisitorTab = `(${pickTab.toString()})(document.currentScript.previousE
     transition:
       color var(--dur-hover) linear,
       background-color var(--dur-hover) linear;
+  }
+  .tabs button + button {
+    border-left: 1px solid var(--line);
   }
   .tabs button:hover {
     color: var(--t2);
@@ -103,21 +107,15 @@ const pickVisitorTab = `(${pickTab.toString()})(document.currentScript.previousE
   }
   .panel {
     width: 100%;
-    border: 1px solid var(--line-2);
+    border: 1px solid var(--line);
     background: var(--ink-2);
-    text-align: left;
-  }
-  .rows {
-    list-style: none;
-    margin: 0;
-    padding: 0;
   }
   .row {
     display: grid;
     grid-template-columns: 8.5rem minmax(0, 1fr) auto;
     align-items: center;
     gap: 16px;
-    min-height: 54px;
+    min-height: 56px;
     padding: 8px 8px 8px 18px;
   }
   .row + .row {
@@ -145,8 +143,8 @@ const pickVisitorTab = `(${pickTab.toString()})(document.currentScript.previousE
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 96px;
-    height: 36px;
+    min-width: 96px;
+    min-height: 38px;
     padding-inline: 14px;
     font-size: var(--fs-meta);
     font-weight: 600;
@@ -157,7 +155,7 @@ const pickVisitorTab = `(${pickTab.toString()})(document.currentScript.previousE
       background-color var(--dur-hover) linear;
   }
   .act:hover {
-    border-color: rgba(220, 236, 240, 0.5);
+    border-color: var(--t2);
   }
   .act-primary {
     background: var(--mist);
@@ -165,14 +163,13 @@ const pickVisitorTab = `(${pickTab.toString()})(document.currentScript.previousE
     color: var(--ink);
   }
   .act-primary:hover {
-    background: #eef6f8;
-    border-color: #eef6f8;
+    background: var(--mist-hover);
+    border-color: var(--mist-hover);
   }
   .soon {
     padding: 18px;
     font-size: var(--fs-small);
     color: var(--t2);
-    text-align: center;
   }
   @media (max-width: 560px) {
     .tabs {

@@ -1,0 +1,56 @@
+---
+interface Props {
+  id: string;
+  title: string;
+}
+
+const { id, title } = Astro.props;
+---
+
+<section class="piece" id={id} aria-labelledby={`${id}-title`}>
+  <div class="wrap cols">
+    <div class="words">
+      <h2 id={`${id}-title`}>{title}</h2>
+      <slot />
+    </div>
+    <div class="shots">
+      <slot name="shots" />
+    </div>
+  </div>
+</section>
+
+<style>
+  .piece {
+    border-top: 1px solid var(--line);
+    padding-block: var(--section);
+  }
+  .words {
+    display: grid;
+    align-content: start;
+    gap: 16px;
+    max-width: 36em;
+  }
+  .words h2 {
+    margin-bottom: 4px;
+  }
+  .shots {
+    display: grid;
+    justify-items: start;
+    align-content: start;
+    gap: clamp(32px, 4vw, 56px);
+    min-width: 0;
+  }
+  @media (min-width: 960px) {
+    .words {
+      grid-column: 2;
+      grid-row: 1;
+      position: sticky;
+      top: calc(var(--nav-h) + 32px);
+      align-self: start;
+    }
+    .shots {
+      grid-column: 1;
+      grid-row: 1;
+    }
+  }
+</style>

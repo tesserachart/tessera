@@ -1,10 +1,255 @@
 ---
-import Features from '../components/Features.astro';
-import Hero from '../components/Hero.astro';
+import analyst from '../assets/shots/analyst.webp';
+import copierPhone from '../assets/shots/copier-phone.webp';
+import copier from '../assets/shots/copier.webp';
+import draftPhone from '../assets/shots/draft-phone.webp';
+import draft from '../assets/shots/draft.webp';
+import footprintPhone from '../assets/shots/footprint-phone.webp';
+import footprint from '../assets/shots/footprint.webp';
+import journalPhone from '../assets/shots/journal-phone.webp';
+import journal from '../assets/shots/journal.webp';
+import ladderPhone from '../assets/shots/ladder-phone.webp';
+import ladder from '../assets/shots/ladder.webp';
+import limits from '../assets/shots/limits.webp';
+import mapAnalyst from '../assets/shots/map-analyst.webp';
+import mapCopier from '../assets/shots/map-copier.webp';
+import mapDraft from '../assets/shots/map-draft.webp';
+import mapFootprint from '../assets/shots/map-footprint.webp';
+import mapJournal from '../assets/shots/map-journal.webp';
+import mapLadder from '../assets/shots/map-ladder.webp';
+import mapLimits from '../assets/shots/map-limits.webp';
+import mapRefusal from '../assets/shots/map-refusal.webp';
+import mapResearch from '../assets/shots/map-research.webp';
+import refusal from '../assets/shots/refusal.webp';
+import researchPhone from '../assets/shots/research-phone.webp';
+import research from '../assets/shots/research.webp';
+import Bring from '../components/Bring.astro';
+import Desk from '../components/Desk.astro';
+import Install from '../components/Install.astro';
+import Piece from '../components/Piece.astro';
+import Shot from '../components/Shot.astro';
 import Base from '../layouts/Base.astro';
 ---
 
 <Base>
-  <Hero />
-  <Features />
+  <Desk />
+
+  <Piece id="order-flow" title="The footprint shows what traded at the bid and at the ask.">
+    <p>
+      Each bar lists bid volume and ask volume price by price, and marks the imbalances. Volume profile, market profile,
+      big trades, CVD and VWAP load from the same indicator menu. Big trades set their own size threshold from the five
+      sessions before.
+    </p>
+    <p>
+      Bars can be time, tick, range, volume, delta or renko. All of it comes with the app, and there is no order flow
+      licence to buy.
+    </p>
+    <Shot
+      slot="shots"
+      shot={footprint}
+      phone={footprintPhone}
+      width={720}
+      phoneWidth={440}
+      alt="Three one-minute NQ footprint bars. Each price row shows bid volume and ask volume, imbalances are highlighted, and the delta of each bar is drawn underneath."
+      map={mapFootprint}
+      box={{ x: 72, y: 38, w: 646, h: 710 }}
+      phoneBox={{ x: 72, y: 38, w: 440, h: 546 }}
+      where="Desk, chart panel"
+      caption="This is NQ Z6 on one-minute bars, zoomed in until the footprint shows."
+    />
+  </Piece>
+
+  <Piece id="ladder" title="Trade from the ladder on your own Rithmic login.">
+    <p>
+      Tessera connects with the Rithmic login your broker or prop firm gave you. Market data, accounts and orders all
+      run on that login, and the password stays in your system keychain.
+    </p>
+    <p>
+      Click a price on the ladder or use the ticket, and a bracket adds the stop and the target for you. A Rithmic
+      account takes orders only after you switch it on in Settings, so a new login starts out read-only.
+    </p>
+    <Shot
+      slot="shots"
+      shot={ladder}
+      phone={ladderPhone}
+      width={634}
+      phoneWidth={291}
+      end
+      alt="The DOM ladder and the trade ticket. The ladder marks a long position of one contract, its stop at 20,631.50 and its target at 20,661.50. The ticket shows the bracket of 40 and 80 ticks and both working orders."
+      map={mapLadder}
+      box={{ x: 806, y: 0, w: 634, h: 624 }}
+      phoneBox={{ x: 806, y: 0, w: 291, h: 530 }}
+      where="Desk, DOM and Trade panels"
+      caption="The Paper account is long from 20,641.50. The ladder marks the position, the stop and the target."
+    />
+  </Piece>
+
+  <Piece id="analyst" title="Your Claude or ChatGPT plan runs the analyst.">
+    <p>
+      The analyst is Claude Code or Codex, running on your computer under your own subscription. Tessera has no model of
+      its own and never asks for an API key.
+    </p>
+    <p>
+      It reads the chart you have open and answers from your data. Ask it for an indicator and it writes one in
+      JavaScript. You choose how far it can go with four modes, from Read only to Full access.
+    </p>
+    <p>You can also use Tessera from Claude Desktop, Claude Code, Codex or Cursor while the app is open.</p>
+    <Shot
+      slot="shots"
+      shot={analyst}
+      width={343}
+      end
+      alt="The Analyst panel. It offers to turn on Codex or Claude Code. The mode menu lists Read only, Supervised, Auto-modify and Full access with what each one may do."
+      map={mapAnalyst}
+      frame={{ width: 1440, height: 680 }}
+      box={{ x: 1097, y: 0, w: 343, h: 647 }}
+      where="Desk, Analyst panel"
+      caption="This is the panel before a model is on, with the mode menu open."
+    />
+  </Piece>
+
+  <Piece id="draft" title="The analyst drafts the order and you approve it.">
+    <p>
+      An order from the analyst arrives as a draft in Supervised and Auto-modify. The card shows the price, the stop,
+      the target and how long the draft stays open. You approve it, edit it or reject it, and a draft you ignore expires
+      unsent.
+    </p>
+    <p>
+      Full access is the one mode where the analyst places, changes and closes orders without asking, and you turn it on
+      yourself. An agent that connects from outside the app can only draft.
+    </p>
+    <Shot
+      slot="shots"
+      shot={draft}
+      phone={draftPhone}
+      width={1040}
+      phoneWidth={328}
+      alt="A draft card to buy 1 NQ Z6 at 20,633.25 limit, 8.00 below last. Its stop is 20,623.25 and its target is 20,653.25. An MCP client drafted it with one minute left, and the card has Approve on paper, Edit and Reject. A dashed tag on the chart marks the same order."
+      map={mapDraft}
+      box={{ x: 400, y: 210, w: 1040, h: 520 }}
+      phoneBox={{ x: 1105, y: 372, w: 328, h: 354 }}
+      where="Desk, chart and Analyst panel"
+      caption="An MCP client drafted this order on Paper. The dashed tag on the chart is the same order."
+    />
+  </Piece>
+
+  <Piece id="limits" title="Your risk limits stop an order before it leaves.">
+    <p>
+      Set a daily loss limit, a max risk per trade, a max position and a max number of trades a day. Tessera checks
+      every order that opens or adds to a position against them, whether it comes from you, the analyst or the copier.
+    </p>
+    <p>
+      The order in this capture would have risked $400 against a $250 limit, so Tessera refused it. Exits, cancels and
+      flatten always go through. The limits are off until you set them.
+    </p>
+    <Shot
+      slot="shots"
+      shot={limits}
+      width={788}
+      alt="Risk limits in Settings. The daily loss limit is 500 USD and the max risk per trade is 250 USD. Max contracts an order is 2, max position is 2 and max trades a day is 6."
+      map={mapLimits}
+      box={{ x: 478, y: 300, w: 788, h: 342 }}
+      where="Settings, Trading and risk"
+      caption="We set these limits for this page."
+    />
+    <Shot
+      slot="shots"
+      shot={refusal}
+      width={343}
+      end
+      alt="The trade ticket with two contracts and a 40-tick stop. Under the order buttons it says: This stop risks $400: over your $250 a trade."
+      map={mapRefusal}
+      box={{ x: 1097, y: 38, w: 343, h: 548 }}
+      where="Desk, Trade panel"
+      caption="Two contracts with a 40-tick stop risk $400, so the order was refused."
+    />
+  </Piece>
+
+  <Piece id="copier" title="Trade one account and the others follow.">
+    <p>
+      Pick a leader and up to 50 followers. Tessera copies each entry with its bracket, in the same contract or its
+      micro, and every follower keeps its own risk limits.
+    </p>
+    <p>Flatten all closes the whole group at once. Resync brings a follower back to what the leader holds.</p>
+    <Shot
+      slot="shots"
+      shot={copier}
+      phone={copierPhone}
+      width={920}
+      phoneWidth={414}
+      alt="A copy group with Paper as the leader and Paper 2 and Paper 3 as followers. Both followers hold long 1 NQ Z6 and are in sync. Recent copies reads: Buy 1 NQZ6 market, copied to 2 of 2."
+      map={mapCopier}
+      box={{ x: 312, y: 38, w: 920, h: 252 }}
+      phoneBox={{ x: 312, y: 38, w: 414, h: 252 }}
+      where="Trade copier"
+      caption="One market buy on Paper was copied to both followers."
+    />
+  </Piece>
+
+  <Piece id="research" title="Test an idea before you risk money on it.">
+    <p>
+      Write a rule or a script, or ask the analyst to test an idea for you. Research splits the history into development
+      and later sessions, compares the result with placebo runs, and gives a verdict: Qualified, Lead or Rejected.
+    </p>
+    <p>
+      We ran a 9/21 EMA cross on NQ for this page and it came back Rejected, because the later sessions lost money. A
+      verdict measures past data and promises nothing about your next trade.
+    </p>
+    <Shot
+      slot="shots"
+      shot={research}
+      phone={researchPhone}
+      width={1068}
+      phoneWidth={300}
+      alt="A research run named NQ EMA 9/21 trend with the verdict Rejected. The later sessions lost money in the base case and 6 of 8 gates failed. A table compares development and later sessions above an equity curve and its drawdown."
+      map={mapResearch}
+      box={{ x: 372, y: 38, w: 1068, h: 622 }}
+      phoneBox={{ x: 72, y: 0, w: 300, h: 212 }}
+      where="Research"
+      caption="The run covers 20 sessions of five-minute NQ bars from the test market."
+    />
+  </Piece>
+
+  <Piece id="journal" title="Every fill goes into the journal by itself.">
+    <p>
+      Every fill from a connected account lands in the journal as a trade. Tessera records the entry, the exit, the size
+      and the R for you. You add the setup, a rating and your notes when you review it.
+    </p>
+    <p>
+      Trades from another platform come in as a CSV export. The importer reads Tradovate, NinjaTrader, TopstepX,
+      ProjectX, R | Trader and Apex files.
+    </p>
+    <Shot
+      slot="shots"
+      shot={journal}
+      phone={journalPhone}
+      width={1160}
+      phoneWidth={426}
+      alt="The journal's trades table with four NQ trades from 2 October. Each has entry 20,641.50, exit 20,641.25, size 1 and a loss of $10.74. Columns for setup, rating and reviewed follow."
+      map={mapJournal}
+      box={{ x: 76, y: 44, w: 1160, h: 400 }}
+      phoneBox={{ x: 98, y: 208, w: 552, h: 196 }}
+      where="Journal, Trades"
+      caption="These are the four paper trades we made for this page."
+    />
+  </Piece>
+
+  <Piece id="free" title="Tessera is free and the code is open.">
+    <p>
+      The app costs nothing and its code is licensed under Apache 2.0. Tessera is in alpha, so things change between
+      versions. You need four things to run it.
+    </p>
+    <Bring slot="shots" />
+  </Piece>
+
+  <Piece id="install" title="Install Tessera on your computer.">
+    <p>
+      Copy the command for your computer, or download the installer. The{' '}
+      <a class="link" href="/download">
+        install guide
+      </a>{' '}
+      covers the first-open steps on each system.
+    </p>
+    <Install slot="shots" />
+  </Piece>
 </Base>

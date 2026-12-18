@@ -1,30 +1,13 @@
 ---
 import appIcon from '@tessera/ui/brand/appicon.svg?url';
 import { downloads, LINUX_DEB_PATH, PLATFORM_NAMES } from '@tessera/ui/downloads';
-import Words from '../components/Words.astro';
+import Bring from '../components/Bring.astro';
+import Piece from '../components/Piece.astro';
 import { DISCORD_URL, ON_PLATFORMS, PLATFORMS, UPDATES_URL } from '../config';
 import Base from '../layouts/Base.astro';
 
 const builds = downloads(UPDATES_URL, PLATFORMS);
 const debUrl = `${UPDATES_URL.replace(/\/+$/, '')}/${LINUX_DEB_PATH}`;
-const needs: { title: string; text: string }[] = [
-  {
-    title: 'A Tessera account',
-    text: 'Free, and made the first time Tessera opens: you sign in with Google or a code sent to your email.',
-  },
-  {
-    title: 'A computer it runs on',
-    text: `${builds.map((b) => `${PLATFORM_NAMES[b.platform]}: ${b.meta}`).join('. ')}.`,
-  },
-  {
-    title: 'Claude Code or Codex, for the analyst',
-    text: 'Installed and signed in to your own Claude or ChatGPT plan. Tessera finds the CLI on your computer. Without one, everything else works.',
-  },
-  {
-    title: 'A Rithmic login, for live data and trading',
-    text: 'From your broker or prop firm. Your charts and orders run on it.',
-  },
-];
 const before: Partial<Record<keyof typeof PLATFORM_NAMES, string>> = {
   mac: 'Open the downloaded .dmg and drag Tessera into Applications.',
 };
@@ -34,88 +17,77 @@ const before: Partial<Record<keyof typeof PLATFORM_NAMES, string>> = {
   title="Download"
   description={`Download the free, open-source Tessera alpha for ${ON_PLATFORMS}. What you need, how to install it, and how to start.`}
 >
-  <section class="dl wrap">
-    <div class="hero">
-      <img class="icon" src={appIcon} alt="" width="168" height="168" data-reveal />
-      <Words as="h1" class="display-s" text="Download Tessera" />
-      <p class="lede" data-reveal style="--d:3">
-        Charts and order flow, Rithmic execution, custom indicators, research, a journal and your own Claude Code or
-        Codex as an analyst, built as one.
-      </p>
-      <div class="cta" data-reveal style="--d:4">
-        <ul class="builds">
-          {builds.map((b) => (
-            <li>
-              <a class="btn btn-primary" href={b.url}>
-                Download for {PLATFORM_NAMES[b.platform]}
-              </a>
-              <p class="meta">{b.meta}</p>
-            </li>
-          ))}
-        </ul>
-        <p class="meta">Free, open-source alpha under Apache 2.0. Sign in with Google or your email when it opens.</p>
+  <section class="top">
+    <div class="wrap cols">
+      <div class="lead">
+        <img class="icon" src={appIcon} alt="" width="72" height="72" />
+        <h1>Download Tessera</h1>
+        <p class="sub">
+          The app is free and open source under Apache 2.0, in alpha on {ON_PLATFORMS}. Pick your build, then follow the
+          first-open steps for your system.
+        </p>
       </div>
-    </div>
-
-    <div class="cols">
-      <div data-reveal>
-        <h2 class="serif">What you need</h2>
-        <ul class="list">
-          {needs.map((n) => (
-            <li>
-              <strong>{n.title}</strong>
-              <span>{n.text}</span>
-            </li>
-          ))}
-        </ul>
-      </div>
-      <div data-reveal style="--d:1">
-        <h2 class="serif">Install</h2>
-        <ol class="list steps">
-          {builds.map((b, i) => (
-            <li id={`first-open-${b.platform}`}>
-              <span class="n">{String(i + 1).padStart(2, '0')}</span>
-              <strong>On {PLATFORM_NAMES[b.platform]}</strong>
-              {before[b.platform] && <span>{before[b.platform]}</span>}
-              <span>{b.firstOpen.intro}</span>
-              <ol class="sub">
-                {b.firstOpen.steps.map((step) => (
-                  <li>{step}</li>
-                ))}
-              </ol>
-              {b.firstOpen.alternative && <span>{b.firstOpen.alternative}</span>}
-              {b.platform === 'linux' && (
-                <span>
-                  <a class="link" href={debUrl}>
-                    Download the .deb
-                  </a>
-                </span>
-              )}
-            </li>
-          ))}
+      <ul class="builds">
+        {builds.map((b) => (
           <li>
-            <span class="n">{String(builds.length + 1).padStart(2, '0')}</span>
-            <strong>Sign in and connect</strong>
-            <span>
-              Sign in with Google or your email, then add your Rithmic login under Connections (it is stored in your
-              system’s keychain). The analyst column picks up Claude Code or Codex if it is installed.
-            </span>
-            <span>
-              If you get stuck or find a bug, ask in{' '}
-              <a class="link" href={DISCORD_URL}>
-                the Discord
-              </a>
-              .
-            </span>
+            <a class="btn btn-primary" href={b.url}>
+              Download for {PLATFORM_NAMES[b.platform]}
+            </a>
+            <p class="meta">{b.meta}</p>
           </li>
-        </ol>
-      </div>
+        ))}
+      </ul>
     </div>
+  </section>
 
-    <div class="note" data-reveal>
-      <p>
-        <strong>This is an alpha.</strong> Expect rough edges and changes between versions. Trading futures involves
-        substantial risk of loss; Tessera is software, not advice. Read the{' '}
+  <Piece id="need" title="You need four things to run it.">
+    <p>
+      The analyst is the only part that needs Claude Code or Codex. Charts, order flow, trading, the copier, research
+      and the journal work without one.
+    </p>
+    <Bring slot="shots" />
+  </Piece>
+
+  <Piece id="first-open" title="Open Tessera for the first time.">
+    <p>The first launch takes a few extra steps on each system. You do them once.</p>
+    <p>
+      If you get stuck or find a bug, ask in{' '}
+      <a class="link" href={DISCORD_URL}>
+        the Discord
+      </a>
+      .
+    </p>
+    <div class="guide" slot="shots">
+      {builds.map((b) => (
+        <div class="os" id={`first-open-${b.platform}`}>
+          <h3>On {PLATFORM_NAMES[b.platform]}</h3>
+          {before[b.platform] && <p>{before[b.platform]}</p>}
+          <p>{b.firstOpen.intro}</p>
+          <ol>
+            {b.firstOpen.steps.map((step) => (
+              <li>{step}</li>
+            ))}
+          </ol>
+          {b.firstOpen.alternative && <p>{b.firstOpen.alternative}</p>}
+          {b.platform === 'linux' && (
+            <p>
+              <a class="link" href={debUrl}>
+                Download the .deb
+              </a>
+            </p>
+          )}
+        </div>
+      ))}
+      <div class="os">
+        <h3>Then sign in and connect</h3>
+        <p>
+          Sign in with Google or your email, then add your Rithmic login under Connections. It is stored in your
+          system’s keychain. The Analyst panel picks up Claude Code or Codex if it is installed.
+        </p>
+      </div>
+      <p class="note">
+        <strong>Tessera is in alpha</strong>, so things change between versions. Trading futures involves substantial
+        risk of loss; Tessera is software, not advice. Read the{' '}
         <a class="link" href="/risk">
           risk disclaimer
         </a>
@@ -130,110 +102,66 @@ const before: Partial<Record<keyof typeof PLATFORM_NAMES, string>> = {
         before you start.
       </p>
     </div>
-  </section>
+  </Piece>
 </Base>
 
 <style>
-  .dl {
-    padding-top: clamp(132px, 15vw, 196px);
-    padding-bottom: clamp(96px, 10vw, 160px);
+  .top {
+    padding-block: clamp(32px, 5vw, 72px) var(--section);
   }
-  .hero {
+  .lead {
     display: grid;
-    justify-items: center;
-    text-align: center;
-    gap: clamp(20px, 2.4vw, 32px);
+    justify-items: start;
+    gap: 16px;
   }
   .icon {
-    width: clamp(120px, 12vw, 168px);
-    height: auto;
+    width: 72px;
+    height: 72px;
     margin-bottom: 8px;
   }
-  .cta {
-    display: grid;
-    justify-items: center;
-    gap: 14px;
+  .sub {
+    max-width: 38em;
   }
   .builds {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: center;
-    gap: 20px 28px;
+    display: grid;
+    align-content: end;
+    gap: 20px;
   }
   .builds li {
     display: grid;
-    justify-items: center;
-    gap: 10px;
+    justify-items: start;
+    gap: 8px;
   }
-  .cols {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: clamp(40px, 6vw, 96px);
-    margin-top: clamp(80px, 10vw, 144px);
-    padding-top: clamp(40px, 5vw, 64px);
-    border-top: 1px solid var(--line);
-  }
-  .cols h2 {
-    font-size: var(--fs-title);
-    line-height: 1.1;
-    margin-bottom: 24px;
-  }
-  .list {
-    list-style: none;
-    margin: 0;
-    padding: 0;
+  .guide {
+    width: 100%;
+    max-width: 46em;
     display: grid;
     gap: 0;
   }
-  .list > li {
+  .os {
     display: grid;
-    gap: 6px;
-    padding-block: 18px;
+    gap: 12px;
+    padding-block: 24px;
     border-top: 1px solid var(--line);
+    scroll-margin-top: calc(var(--nav-h) + 16px);
   }
-  .list strong {
-    font-weight: 600;
-    color: var(--t1);
+  .os h3 {
+    font-size: clamp(1.25rem, 1.1rem + 0.5vw, 1.5rem);
+    line-height: 1.2;
   }
-  .list span {
-    color: var(--t2);
-    line-height: 1.6;
-  }
-  .sub {
+  .os ol {
     display: grid;
     gap: 8px;
-    margin: 4px 0;
-    padding-left: 1.25em;
-    color: var(--t2);
-    line-height: 1.6;
+    padding-left: 1.4em;
+    list-style: decimal;
   }
-  .sub li::marker {
-    color: var(--t3);
-    font-variant-numeric: tabular-nums;
-  }
-  .steps .n {
-    font-size: var(--fs-meta);
+  .os li::marker {
     color: var(--t3);
     font-variant-numeric: tabular-nums;
   }
   .note {
-    margin-top: clamp(64px, 8vw, 112px);
-    padding: clamp(20px, 3vw, 32px);
-    border: 1px solid var(--line-2);
+    padding: clamp(18px, 2.4vw, 24px);
+    border: 1px solid var(--line);
     background: var(--ink-2);
-    color: var(--t2);
-    line-height: 1.6;
-    max-width: 56rem;
-  }
-  .note strong {
-    color: var(--t1);
-  }
-  @media (max-width: 899px) {
-    .cols {
-      grid-template-columns: 1fr;
-    }
   }
 </style>
