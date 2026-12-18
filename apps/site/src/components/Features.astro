@@ -1,9 +1,12 @@
 ---
 import type { ImageMetadata } from 'astro';
-import { Image } from 'astro:assets';
+import { getImage, Image } from 'astro:assets';
+import agentPhone from '../assets/shots/agent-phone.webp';
 import agent from '../assets/shots/agent.webp';
 import aiData from '../assets/shots/ai-data.webp';
+import chartPhone from '../assets/shots/chart-phone.webp';
 import chart from '../assets/shots/chart.webp';
+import orderFlowPhone from '../assets/shots/order-flow-phone.webp';
 import orderFlow from '../assets/shots/order-flow.webp';
 
 interface Feature {
@@ -49,39 +52,78 @@ const features: Feature[] = [
     width: 720,
   },
 ];
+
+const PHONE = 560;
+
+const phoneCrops: Record<string, ImageMetadata> = {
+  chart: chartPhone,
+  'order-flow': orderFlowPhone,
+  agent: agentPhone,
+};
+
+const widthsUpTo = (img: ImageMetadata, steps: number[]): number[] =>
+  steps.filter((w) => w < img.width).concat(img.width);
+
+const phoneSources = new Map(
+  await Promise.all(
+    Object.entries(phoneCrops).map(async ([id, crop]) => {
+      const img = await getImage({ src: crop, widths: widthsUpTo(crop, [400]) });
+      return [id, { crop, img }] as const;
+    }),
+  ),
+);
 ---
 
 <section class="features" aria-label="What is in Tessera">
-  {features.map((f) => (
-    <article class="feature wrap" id={f.id} data-reveal>
-      <div class="copy">
-        <h2 class="serif">{f.title}</h2>
-        <p>{f.text}</p>
-      </div>
-      <figure class="shot" style={`--w:${String(f.width)}px`}>
-        <Image
-          src={f.shot}
-          alt={f.alt}
-          widths={[640, 1120, 1600].filter((w) => w < f.shot.width).concat(f.shot.width)}
-          sizes={`(max-width: ${String(f.width)}px) 100vw, ${String(f.width)}px`}
-          loading="lazy"
-          decoding="async"
-        />
-      </figure>
-    </article>
-  ))}
+  {features.map((f, i) => {
+    const phone = phoneSources.get(f.id);
+    const lead = i === 0;
+    return (
+      <article class:list={['feature', 'wrap', { lead }]} id={f.id} data-reveal>
+        <div class="copy">
+          <h2 class="serif">{f.title}</h2>
+          <p>{f.text}</p>
+        </div>
+        <figure class="shot" style={`--w:${String(f.width)}px`}>
+          <picture>
+            {phone && (
+              <source
+                media={`(max-width: ${String(PHONE)}px)`}
+                srcset={phone.img.srcSet.attribute}
+                sizes="100vw"
+                width={phone.crop.width}
+                height={phone.crop.height}
+              />
+            )}
+            <Image
+              src={f.shot}
+              alt={f.alt}
+              widths={widthsUpTo(f.shot, [640, 1120, 1600])}
+              sizes={`(max-width: ${String(f.width)}px) 100vw, ${String(f.width)}px`}
+              loading={lead ? 'eager' : 'lazy'}
+              fetchpriority={lead ? 'high' : 'auto'}
+              decoding="async"
+            />
+          </picture>
+        </figure>
+      </article>
+    );
+  })}
 </section>
 
 <style>
   .features {
     display: grid;
     gap: clamp(112px, 12vw, 176px);
-    padding-block: clamp(48px, 6vw, 96px) clamp(112px, 12vw, 176px);
+    padding-block: clamp(40px, 4vw, 64px) clamp(112px, 12vw, 176px);
   }
   .feature {
     display: grid;
     justify-items: center;
     gap: clamp(28px, 3vw, 40px);
+  }
+  .lead .copy {
+    order: 1;
   }
   .copy {
     display: grid;

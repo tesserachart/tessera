@@ -72,11 +72,12 @@ const year = 2026;
     height: auto;
   }
   .cols {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(160px, auto));
+    display: flex;
+    flex-wrap: wrap;
     gap: 32px clamp(40px, 8vw, 120px);
   }
   .cols div {
+    min-width: 160px;
     display: grid;
     align-content: start;
     gap: 12px;
