@@ -20,7 +20,7 @@ export function MetricCard({
   return (
     <div className={cx('jk-metric', className)}>
       <div className="jk-metric-head">
-        <span className="jk-caps">{title}</span>
+        <span className="jk-label">{title}</span>
         {tip ? (
           <Tooltip content={<TipBody tip={tip} />} side="top">
             <button type="button" className="jk-info" aria-label={`About ${title}`}>

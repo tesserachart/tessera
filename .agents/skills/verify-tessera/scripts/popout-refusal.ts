@@ -93,7 +93,7 @@ try {
   await ticket.getByRole('button', { name: 'Sell market', exact: true }).click({ timeout: 30_000 });
   await pop.waitForTimeout(2_000);
   report(`outage: Sell market in the pop-out; pop-out notices "${await footer(pop, 'Notices')}"`);
-  await ticket.getByRole('button', { name: 'Flat', exact: true }).click({ timeout: 30_000 });
+  await ticket.getByRole('button', { name: 'Flatten', exact: true }).click({ timeout: 30_000 });
   await pop.waitForTimeout(2_000);
   const popSays = await footer(pop, 'Notices');
   const mainSays = await footer(main, 'Status and notices');

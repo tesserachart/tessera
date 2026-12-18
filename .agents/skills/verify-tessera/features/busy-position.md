@@ -11,7 +11,7 @@ With a position and its stop and target open, the desk keeps up with a busy tape
 
 ## How to get to it (user POV)
 
-- The Trade ticket: `Stop distance` and `Target distance` under `region "Bracket"`, then `button "Buy market"`, `button "Reverse"` and `button "Flat"`.
+- The Trade ticket: `Stop distance` and `Target distance` under `region "Bracket"`, then `button "Buy market"`, `button "Reverse"` and `button "Flatten"`.
 - `"Paper read-out"`: `Position` reads `+1 @ …`, then `−1 @ …` after Reverse, then `Flat`.
 - The NQ chart's position tag (`group "Long 1 · … · …"`, test id `tag-entry`) with its P/L moving on every quote.
 

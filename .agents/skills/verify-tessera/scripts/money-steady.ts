@@ -129,7 +129,7 @@ try {
   }
   if (!ROWS.some((r) => ((summary[r] as { changes: number } | undefined)?.changes ?? 0) > 0))
     failures.push('no value changed while sampling: the market did not tick');
-  await ticket.getByRole('button', { name: 'Flat', exact: true }).click();
+  await ticket.getByRole('button', { name: 'Flatten', exact: true }).click();
   await until(async () => (await held()) === 'flat', 10_000, 'flat');
 } catch (err) {
   failures.push(err instanceof Error ? err.message.split('\n')[0]! : String(err));

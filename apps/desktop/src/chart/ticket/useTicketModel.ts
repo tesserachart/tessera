@@ -352,7 +352,7 @@ export function useTicketModel(chart: TicketChart, trade: TicketTrade, inst: Tic
   const toCancel = cancelSelection(rows);
   const cancelOff = exitsOff || toCancel.orders.length === 0;
   const flatOff = exitsOff || (position.qty === 0 && working === 0);
-  const kept = `the position’s stop and target stay (× one, or Flat)`;
+  const kept = `the position’s stop and target stay (× one, or Flatten)`;
   const cancelTip =
     exitWhy ??
     (toCancel.orders.length === 0

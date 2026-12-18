@@ -131,7 +131,7 @@ export const THEME_KEYS = {
   ],
   font: ['serif', 'sans', 'fig'],
   fontWeight: ['em', 'normal', 'strong'],
-  tracking: ['caps'],
+  tracking: [],
   radius: ['pill', 'appicon'],
   shadow: ['ring', 'ring-card', 'fall-off'],
   ease: ['out', 'in', 'linear', 'out-strong', 'in-out', 'panel'],

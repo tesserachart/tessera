@@ -82,7 +82,7 @@ export function gridKind(o: GridOrder): EntryKind {
 }
 
 export const NO_ACCOUNT_WHY = 'Connect an account to trade';
-export const MARKET_WAITS = 'Market orders wait for live prices; Flat, closes and Reverse still go';
+export const MARKET_WAITS = 'Market orders wait for live prices; Flatten, closes and Reverse still go';
 
 export function opensContracts(side: Side, qty: number, held: number): boolean {
   return qty > (side === 'buy' ? Math.max(0, -held) : Math.max(0, held));

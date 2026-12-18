@@ -409,13 +409,13 @@ function TimeTab({ s, filter }: { s: JournalStats; filter: TradeFilter }) {
                 <span className={cx('ja-session-v', tone(b.net))}>{formatMoney(b.net, { signed: true })}</span>
                 <span className="ja-session-figs">
                   <span>
-                    <span className="jk-caps">Trades</span> {b.n}
+                    <span className="jk-label">Trades</span> {b.n}
                   </span>
                   <span>
-                    <span className="jk-caps">Win</span> {pct(b.winRate, 0)}
+                    <span className="jk-label">Win</span> {pct(b.winRate, 0)}
                   </span>
                   <span>
-                    <span className="jk-caps">Avg</span> {formatMoney(b.avg, { signed: true })}
+                    <span className="jk-label">Avg</span> {formatMoney(b.avg, { signed: true })}
                   </span>
                 </span>
               </button>
@@ -551,11 +551,11 @@ function RiskTab({ s }: { s: JournalStats }) {
         >
           <div className="ja-kelly">
             <div>
-              <span className="jk-caps">Kelly</span>
+              <span className="jk-label">Kelly</span>
               <b className={tone(o.kellyPct)}>{o.kellyPct === null ? '—' : `${o.kellyPct.toFixed(1)}%`}</b>
             </div>
             <div>
-              <span className="jk-caps">Half Kelly</span>
+              <span className="jk-label">Half Kelly</span>
               <b>{o.kellyPct === null ? '—' : `${(o.kellyPct / 2).toFixed(1)}%`}</b>
             </div>
           </div>
@@ -761,17 +761,17 @@ function BehaviourTab({ s }: { s: JournalStats }) {
         <Panel chrome="streaks" title="Streaks">
           <div className="ja-kelly">
             <div>
-              <span className="jk-caps">Current</span>
+              <span className="jk-label">Current</span>
               <b className={streak > 0 ? 'up' : streak < 0 ? 'down' : undefined}>
                 {streak === 0 ? '—' : `${String(Math.abs(streak))}${streak > 0 ? 'W' : 'L'}`}
               </b>
             </div>
             <div>
-              <span className="jk-caps">Longest win</span>
+              <span className="jk-label">Longest win</span>
               <b className="up">{o.maxWinStreak}</b>
             </div>
             <div>
-              <span className="jk-caps">Longest loss</span>
+              <span className="jk-label">Longest loss</span>
               <b className="down">{o.maxLossStreak}</b>
             </div>
           </div>
@@ -806,7 +806,7 @@ function BehaviourTab({ s }: { s: JournalStats }) {
           <div className="ja-after">
             {after.map(({ b, label }) => (
               <div key={label} className={cx('ja-after-card', b.n < SMALL_N && 'is-small')}>
-                <span className="jk-caps">{label}</span>
+                <span className="jk-label">{label}</span>
                 <b className={tone(b.avg)}>{b.n ? formatMoney(b.avg, { signed: true }) : '—'}</b>
                 <span className="text-t3 text-(length:--text-meta) tabular-nums">
                   {b.n ? `win ${pct(b.winRate, 0)} · n ${String(b.n)}` : 'none yet'}

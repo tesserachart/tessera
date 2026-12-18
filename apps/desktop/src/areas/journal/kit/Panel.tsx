@@ -80,7 +80,7 @@ export function Section({
   return (
     <section className={cx('jk-section', className)}>
       <header className="jk-section-head">
-        <h4 className="jk-caps">{title}</h4>
+        <h4 className="jk-label">{title}</h4>
         {actions ? <div className="jk-actions">{actions}</div> : null}
       </header>
       <div className="jk-section-body">{children}</div>

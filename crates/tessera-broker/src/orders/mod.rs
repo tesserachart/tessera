@@ -86,8 +86,8 @@ fn no_live_prices(down: &ProviderHealth) -> String {
         (None, _, None) => format!("{name} has no live prices"),
     };
     format!(
-        "{lost}. New market orders wait until its prices are back; Flat, closes and Reverse still \
-         go. Nothing sent."
+        "{lost}. New market orders wait until its prices are back; Flatten, closes and Reverse \
+         still go. Nothing sent."
     )
 }
 
@@ -2016,7 +2016,7 @@ mod tests {
 
     #[test]
     fn no_live_prices_says_where_the_login_stands() {
-        let rest = "New market orders wait until its prices are back; Flat, closes and Reverse \
+        let rest = "New market orders wait until its prices are back; Flatten, closes and Reverse \
                     still go. Nothing sent.";
         let reconnecting = ConnectionPhase::Reconnecting {
             attempt: 2,

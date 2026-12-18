@@ -394,7 +394,7 @@ function DayEntryFrame({ s, children }: { s: Bucket | undefined; children: React
       <ScrollArea className="jt-scroll">
         <div className="jy-main-pad">
           <div className="jy-entry-head">
-            <span className="jk-caps">Journal entry</span>
+            <span className="jk-label">Journal entry</span>
             {s?.n ? (
               <span className="jy-figs">
                 <span>

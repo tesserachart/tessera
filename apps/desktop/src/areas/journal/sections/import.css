@@ -28,8 +28,6 @@
   padding: var(--sp-2) var(--sp-3);
   border: 1px solid var(--line);
   font: 500 var(--fs-meta) / var(--lh-meta) var(--fig);
-  letter-spacing: var(--tr-caps);
-  text-transform: uppercase;
   color: var(--t3);
 }
 .ji-steps li.is-on {

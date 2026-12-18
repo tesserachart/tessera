@@ -128,7 +128,7 @@ function Fig({ label, children, tone: t }: { label: string; children: React.Reac
   return (
     <div className="jd-fig">
       <span className={cx('v', t)}>{children}</span>
-      <span className="jk-caps">{label}</span>
+      <span className="jk-label">{label}</span>
     </div>
   );
 }
@@ -252,7 +252,7 @@ function JournalStatusBody({ d, onStart }: { d: DayEntry; onStart: (status: Jour
     <div className="jd-status">
       <div className="jd-status-top">
         <span className={cx('jd-status-tile', s.tone)}>
-          <span className="jk-caps">Today</span>
+          <span className="jk-label">Today</span>
           <b>{s.label}</b>
         </span>
         <span className="text-t3 jd-status-date">{longDate(d.date)}</span>
@@ -341,7 +341,7 @@ function PnlCalendarBody({ month, today, days, onMonth }: MonthProps) {
                 title={dayLabel(d.date)}
               >
                 <span className="jd-cal-date">
-                  <span className="jk-caps">{monthLabel(d.date.slice(0, 7)).slice(0, 3)}</span>
+                  <span className="jk-label">{monthLabel(d.date.slice(0, 7)).slice(0, 3)}</span>
                   <b>{Number(d.date.slice(8))}</b>
                   {d.date === today ? <span className="jd-today-badge">Today</span> : null}
                   {d.cell?.journaled ? <span className="jd-cal-note" aria-label="Journaled" /> : null}
@@ -449,7 +449,7 @@ function SnapshotBody({ v: { all: a, curve } }: { v: SnapshotView }) {
       </div>
       <div className="jd-snap-foot">
         <div>
-          <span className="jk-caps">Total P&L</span>
+          <span className="jk-label">Total P&L</span>
           <div className={cx('jd-mid', tone(a.net))}>{formatMoney(a.net, { signed: true })}</div>
         </div>
         <Spark values={curve} width={112} height={32} />
@@ -679,7 +679,7 @@ function RecentTradesBody({ v: { trades, day, now } }: { v: RecentView }) {
         ))}
       </ol>
       <div className="jd-recent-foot">
-        <span className="jk-caps">Today</span>
+        <span className="jk-label">Today</span>
         <span className="text-t3">{plural(day?.n ?? 0, 'trade')}</span>
         <span className={cx('r', tone(day?.net))}>{formatMoney(day?.net ?? 0, { signed: true })}</span>
       </div>
@@ -731,7 +731,7 @@ function ComplianceBody({ c }: { c: ComplianceOutput }) {
       <div className="jd-comp-top">
         <Gauge share={c.overall} size={64} tone={complianceTone(c.overall)} />
         <div>
-          <span className="jk-caps">Last 30 days</span>
+          <span className="jk-label">Last 30 days</span>
           <div className="text-t3 jd-comp-n">{plural(c.tradesWithSetups, 'trade')} tracked</div>
         </div>
       </div>
@@ -740,7 +740,7 @@ function ComplianceBody({ c }: { c: ComplianceOutput }) {
           const v = c.byCategory[k.key];
           return (
             <div key={k.key} className="jd-comp-cat">
-              <span className="jk-caps">{k.label}</span>
+              <span className="jk-label">{k.label}</span>
               <ProgressBar value={v} tone={complianceTone(v)} label={`${k.label} rules followed`} />
               <span className="text-t3 text-right">{v === null ? '—' : pct(v * 100, 0)}</span>
             </div>
@@ -749,7 +749,7 @@ function ComplianceBody({ c }: { c: ComplianceOutput }) {
       </div>
       {c.missed.length ? (
         <div className="jd-comp-missed">
-          <span className="jk-caps">Most missed</span>
+          <span className="jk-label">Most missed</span>
           {c.missed.slice(0, 3).map((m) => (
             <div key={`${m.setupId}-${m.ruleId}`} className="jd-comp-rule" title={m.setupName}>
               <span className="down">{m.ruleName}</span>

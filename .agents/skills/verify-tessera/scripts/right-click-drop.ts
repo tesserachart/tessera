@@ -86,7 +86,7 @@ try {
   const working = async () => (await orders()).filter((o) => o.status === 'working').length;
   const clearDesk = async () => {
     if ((await positions()) > 0) {
-      await ticket.getByRole('button', { name: 'Flat', exact: true }).click({ timeout: 30_000 });
+      await ticket.getByRole('button', { name: 'Flatten', exact: true }).click({ timeout: 30_000 });
       await until(async () => (await positions()) === 0, 30_000, 'the account is flat');
     }
     if ((await working()) > 0) {

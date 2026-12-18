@@ -34,7 +34,7 @@ const DROPPED: HealthUpdate = {
 };
 
 const GATE =
-  'Mock market dropped and is reconnecting. New market orders wait until its prices are back; Flat, closes and Reverse still go. Nothing sent.';
+  'Mock market dropped and is reconnecting. New market orders wait until its prices are back; Flatten, closes and Reverse still go. Nothing sent.';
 const REASON = GATE.replace(/\. Nothing sent\.$/, '');
 
 const NQ_QUOTE: Quote = {
@@ -255,7 +255,7 @@ describe('the ticket while prices are down', () => {
     openedAt: 1,
   };
 
-  it('dims a market order that would open, says why, and leaves closes, limits, Flat and Reverse lit', async () => {
+  it('dims a market order that would open, says why, and leaves closes, limits, Flatten and Reverse lit', async () => {
     const l = await desk(runtimeLink({}));
     const { result, rerender } = renderHook(({ trade }) => useTicketModel(NQ_CHART, trade, NQ_TICKET), {
       initialProps: { trade: FLAT_TRADE },

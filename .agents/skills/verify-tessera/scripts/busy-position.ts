@@ -157,10 +157,10 @@ try {
   late('Reverse', reverse);
   await shot('2-reversed.png');
 
-  const flatten = await timed('Flat', (qty) => qty === 'flat', (words) => /(^|\s)Flat$/.test(words));
+  const flatten = await timed('Flatten', (qty) => qty === 'flat', (words) => /(^|\s)Flat$/.test(words));
   evidence.flatten = flatten;
   report(`flat: clicked ${String(flatten.clicked)} ms, runtime ${String(flatten.runtime)} ms, page ${String(flatten.shown)} ms`);
-  late('Flat', flatten);
+  late('Flatten', flatten);
   await shot('3-flat.png');
 } catch (err) {
   failures.push(err instanceof Error ? err.message.split('\n')[0]! : String(err));

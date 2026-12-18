@@ -103,7 +103,7 @@ try {
 
   for (let n = 1; n <= Number(attemptsArg) && !attempts.some((a) => a.partial); n += 1) {
     if ((await position()) !== 0) {
-      await ticket.getByRole('button', { name: 'Flat', exact: true }).click();
+      await ticket.getByRole('button', { name: 'Flatten', exact: true }).click();
       await until(async () => (await position()) === 0, 20_000, 'flat');
     }
     const before = new Set(await entries());

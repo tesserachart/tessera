@@ -76,7 +76,6 @@
   --lh-figure: var(--text-figure--line-height);
   --fw-figure: var(--text-figure--font-weight);
   --tr-figure: var(--text-figure--letter-spacing);
-  --tr-caps: var(--tracking-caps);
   --fs-nav: var(--text-nav);
   --lh-nav: var(--text-nav--line-height);
   --fw-nav: var(--text-nav--font-weight);

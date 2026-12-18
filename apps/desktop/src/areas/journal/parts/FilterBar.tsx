@@ -298,7 +298,7 @@ export function AdvancedFilters({
   return (
     <div className="jr-adv">
       <div className="jr-fcol">
-        <span className="jk-caps">What</span>
+        <span className="jk-label">What</span>
         <Toggles
           label="Symbols"
           items={catalog?.symbols ?? []}
@@ -318,7 +318,7 @@ export function AdvancedFilters({
         />
       </div>
       <div className="jr-fcol">
-        <span className="jk-caps">When</span>
+        <span className="jk-label">When</span>
         <div className="jr-fgroup">
           <span className="jr-label">Date range</span>
           <div className="jr-range">
@@ -362,7 +362,7 @@ export function AdvancedFilters({
         />
       </div>
       <div className="jr-fcol">
-        <span className="jk-caps">How</span>
+        <span className="jk-label">How</span>
         <Range
           label="P&L range"
           lo={filter.minPnl}
@@ -386,7 +386,7 @@ export function AdvancedFilters({
         />
       </div>
       <div className="jr-fcol">
-        <span className="jk-caps">Result</span>
+        <span className="jk-label">Result</span>
         <Toggles
           label="Exit reason"
           items={RESULTS}

@@ -1455,8 +1455,6 @@
 .jr-trades .jr-table thead th {
   background: var(--ink-2);
   font: 500 var(--fs-meta) / var(--lh-meta) var(--fig);
-  letter-spacing: var(--tr-caps);
-  text-transform: uppercase;
   color: var(--t3);
 }
 .jr-trades .jr-table-wrap .jr-table th:first-child,

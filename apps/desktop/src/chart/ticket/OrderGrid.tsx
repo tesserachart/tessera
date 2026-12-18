@@ -104,7 +104,7 @@ export function OrderGrid({ m, tileId }: { m: TicketModel; tileId: string }) {
           onPress={exit}
         />
         <ExitButton
-          label="Flat"
+          label="Flatten"
           action="flattenHere"
           tip={m.flatTip}
           shortcut={shortcutOf('flatten')}

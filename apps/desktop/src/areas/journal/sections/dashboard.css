@@ -209,8 +209,6 @@
   border-bottom: 1px solid var(--line-2);
   text-align: center;
   font: 500 var(--fs-meta) / var(--lh-meta) var(--fig);
-  letter-spacing: var(--tr-caps);
-  text-transform: uppercase;
   color: var(--t3);
 }
 .jd-cal-grid {
@@ -249,7 +247,7 @@
   flex-wrap: wrap;
   gap: var(--sp-1);
 }
-.jd-cal-date .jk-caps {
+.jd-cal-date .jk-label {
   font-size: var(--fs-meta);
 }
 .jd-cal-date b {
@@ -260,8 +258,6 @@
   padding: 0 4px;
   background: var(--mist-12);
   font: 600 var(--fs-meta) / var(--lh-meta) var(--fig);
-  letter-spacing: var(--tr-caps);
-  text-transform: uppercase;
   color: var(--mist);
 }
 .jd-cal-note {

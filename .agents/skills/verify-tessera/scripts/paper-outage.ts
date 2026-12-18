@@ -116,7 +116,7 @@ try {
   if (after.length === 1) {
     const beforeFlat = await orderIds();
     const flatInto = ((Date.now() - dropped) / 1000).toFixed(1);
-    await ticket.getByRole('button', { name: 'Flat', exact: true }).click({ timeout: 30_000 });
+    await ticket.getByRole('button', { name: 'Flatten', exact: true }).click({ timeout: 30_000 });
     await page.waitForTimeout(2_000);
     const flatNotices = await statusLine();
     const flatSent = await newOrders(beforeFlat);

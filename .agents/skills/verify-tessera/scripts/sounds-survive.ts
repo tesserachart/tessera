@@ -143,7 +143,7 @@ try {
   await page.goto(`${info.origin}/#ticket=${encodeURIComponent(info.ticket ?? '')}`, { timeout: 180_000 });
   const ticket = page.getByRole('region', { name: /^Ticket: / });
   const buy = ticket.getByRole('button', { name: 'Buy market', exact: true });
-  const flat = ticket.getByRole('button', { name: 'Flat', exact: true });
+  const flat = ticket.getByRole('button', { name: 'Flatten', exact: true });
   await until(() => buy.isEnabled({ timeout: 1_000 }), 180_000, 'Buy market is on');
   if ((await positions()) > 0) {
     await flat.click();

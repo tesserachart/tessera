@@ -175,7 +175,7 @@
   color: var(--t3);
   text-decoration: line-through;
 }
-.jk-section-head .jk-caps::first-letter {
+.jk-section-head .jk-label::first-letter {
   text-transform: uppercase;
 }
 

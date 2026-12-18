@@ -57,7 +57,7 @@ test(
       await expect(screen.getByRole('table', 'Positions, orders and fills')).toBeVisible();
       await expect(screen.getByRole('row', /^NQ Z6 Long 1 20,641\.50/)).toBeVisible();
     } finally {
-      await ticket.getByRole('button', 'Flat').tap();
+      await ticket.getByRole('button', 'Flatten').tap();
       await expect(positionsTab).toHaveText('Positions');
     }
   },

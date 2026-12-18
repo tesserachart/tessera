@@ -119,7 +119,7 @@ try {
   await until(async () => (await newOrders(now)).some((o) => o === 'buy market filled'), 30_000, 'the buy fills');
   report(`connected: Buy market sent ${(await newOrders(now)).join(', ')}`);
   await shot('5-sent-now.png');
-  await ticket.getByRole('button', { name: 'Flat', exact: true }).click({ timeout: 30_000 });
+  await ticket.getByRole('button', { name: 'Flatten', exact: true }).click({ timeout: 30_000 });
 } catch (err) {
   failures.push(err instanceof Error ? err.message.split('\n')[0]! : String(err));
   await shot('failed.png');

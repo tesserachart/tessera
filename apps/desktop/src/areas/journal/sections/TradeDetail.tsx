@@ -277,7 +277,7 @@ function StatsTabBody({
     <>
       <div className="jt-hero">
         <div>
-          <span className="jk-caps">Net P&amp;L</span>
+          <span className="jk-label">Net P&amp;L</span>
           <div className={cx('jt-hero-v', tone(t.netPnl))}>{formatMoney(t.netPnl, { signed: true })}</div>
           <span className="text-t3 text-(length:--text-meta)">
             {tradeOpen(t) ? 'Realized so far · open' : `${resultWord(t.result)} · ${rLabel(t.rMultiple)}`}
@@ -344,7 +344,7 @@ function StatsTabBody({
       <div className="jt-excursion">
         <div className="jk-metric">
           <div className="jk-metric-head">
-            <span className="jk-caps">MAE</span>
+            <span className="jk-label">MAE</span>
             <Hint>
               {d.excursionNote ??
                 'Maximum adverse excursion: the largest move against the trade while it was held, from 1-minute bars.'}
@@ -355,7 +355,7 @@ function StatsTabBody({
         </div>
         <div className="jk-metric">
           <div className="jk-metric-head">
-            <span className="jk-caps">MFE</span>
+            <span className="jk-label">MFE</span>
             <Hint>
               Maximum favourable excursion: the largest move in the trade’s favour while it was held. Hindsight: no exit
               could have known it.

@@ -206,10 +206,10 @@ describe('the order grid', () => {
       ['Buy limit', 'Sell limit'],
       ['Buy stop', 'Sell stop'],
       ['Buy stop limit', 'Sell stop limit'],
-      ['Cancel', 'Breakeven', 'Reverse', 'Flat'],
+      ['Cancel', 'Breakeven', 'Reverse', 'Flatten'],
     ]);
     expect(screen.getByRole('button', { name: 'Buy limit' }).getAttribute('data-side')).toBe('buy');
-    expect(screen.getByRole('button', { name: 'Flat' }).getAttribute('data-side')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Flatten' }).getAttribute('data-side')).toBeNull();
   });
 
   it('shows the armed one pressed, what is off as off, and hands a press to the model', () => {
@@ -225,7 +225,7 @@ describe('the order grid', () => {
     expect(press).toHaveBeenLastCalledWith('sell', 'stop_limit');
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
     expect(cancelHere).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole('button', { name: 'Flat' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Flatten' }));
     expect(flattenHere).toHaveBeenCalledOnce();
   });
 
@@ -252,12 +252,12 @@ describe('the order grid', () => {
       revOff: true,
     });
     const view = render(<OrderGrid m={resting.m} tileId="chart-1" />);
-    const flat = screen.getByRole('button', { name: 'Flat' });
+    const flat = screen.getByRole('button', { name: 'Flatten' });
     expect(flat).toHaveProperty('disabled', false);
     expect(flat.className).toBe(screen.getByRole('button', { name: 'Cancel' }).className);
     view.unmount();
     render(<OrderGrid m={model().m} tileId="chart-1" />);
-    expect(screen.getByRole('button', { name: 'Flat' }).className).not.toBe(
+    expect(screen.getByRole('button', { name: 'Flatten' }).className).not.toBe(
       screen.getByRole('button', { name: 'Cancel' }).className,
     );
   });
@@ -290,7 +290,7 @@ describe('the order grid', () => {
       await screen.findAllByText(text);
     };
     grid();
-    await hover('Flat', 'Close the long 1 NQ Z6 at market and cancel its orders');
+    await hover('Flatten', 'Close the long 1 NQ Z6 at market and cancel its orders');
     expect(screen.queryByText('⌥X')).toBeNull();
     cleanup();
     putRuntimeSettings({ 'trade.orderHotkeys': { enabled: true, keys: { reverse: 'alt+e' } } }, false);
@@ -299,7 +299,7 @@ describe('the order grid', () => {
         ['Buy market', 'buy market', '⌥W'],
         ['Sell ask 20,630.50', 'sell touch', '⌥A'],
         ['Reverse', 'Reverse the long 1 NQ Z6 to short 1 at market, with the bracket', '⌥E'],
-        ['Flat', 'Close the long 1 NQ Z6 at market and cancel its orders', '⌥X'],
+        ['Flatten', 'Close the long 1 NQ Z6 at market and cancel its orders', '⌥X'],
       ] as const) {
         grid();
         await hover(name, text);

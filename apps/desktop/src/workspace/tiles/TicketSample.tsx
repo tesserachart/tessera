@@ -9,7 +9,7 @@ const ACCOUNT = SAMPLE_ACCOUNTS[0]!;
 const POSITION: PositionReadout = { words: 'Long 2 @ 21,480.25', qty: 2, pnl: 450, instrument: 'NQZ6.CME' };
 const FRESH = { position: null, prices: null };
 const PRESETS = ['1', '2', '5', '10'].map((q) => ({ value: q, label: q }));
-const EXITS = ['Cancel', 'Breakeven', 'Reverse', 'Flat'];
+const EXITS = ['Cancel', 'Breakeven', 'Reverse', 'Flatten'];
 const TOUCH = '00,000.00';
 
 const leaveTicket = () => undefined;
@@ -85,7 +85,7 @@ export function TicketSample() {
             <div className="tk-grid-row is-exits">
               {EXITS.map((word) => (
                 <span key={word} className="tk-hit">
-                  <button type="button" className={cx('tk-exit', word === 'Flat' && 'is-primary')}>
+                  <button type="button" className={cx('tk-exit', word === 'Flatten' && 'is-primary')}>
                     {word}
                   </button>
                 </span>

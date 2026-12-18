@@ -316,7 +316,7 @@ async fn the_agent_cannot_approve_its_own_draft_and_the_users_approval_sends_it_
 }
 
 const NO_LIVE_PRICES: &str = "Mock market dropped and is reconnecting. New market orders wait until its \
-                              prices are back; Flat, closes and Reverse still go. Nothing sent.";
+                              prices are back; Flatten, closes and Reverse still go. Nothing sent.";
 
 fn nq_market(side: &str, qty: u32) -> Value {
     json!({ "accountId": "paper-main", "instrument": "NQ", "side": side, "qty": qty, "orderType": "market" })
