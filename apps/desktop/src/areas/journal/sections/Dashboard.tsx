@@ -348,7 +348,7 @@ function PnlCalendarBody({ month, today, days, onMonth }: MonthProps) {
                 </span>
                 {s?.n && !future ? (
                   <span className="jd-cal-data">
-                    <span className="text-t3 font-fig text-meta normal-nums">{plural(s.n, 'Trade')}</span>
+                    <span className="text-t3 font-fig text-meta normal-nums">{plural(s.n, 'trade')}</span>
                     <span className={cx('v', tone(s.net))}>{formatMoney(s.net, { signed: true })}</span>
                   </span>
                 ) : null}

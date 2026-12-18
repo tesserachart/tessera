@@ -28,8 +28,23 @@ function shoutingRules(): string[] {
   return found;
 }
 
+function capitalisedCounts(): string[] {
+  const found: string[] = [];
+  for (const file of SCANNED.flatMap(files).filter((f) => !f.endsWith('.css'))) {
+    const text = readFileSync(join(root, file), 'utf8');
+    for (const [call] of text.matchAll(/\bplural\([^,()]+(?:\([^()]*\))?[^,()]*,\s*['"`][A-Z][^'"`]*['"`]/g)) {
+      found.push(`${file}: ${call}`);
+    }
+  }
+  return found;
+}
+
 describe('labels read in sentence case across the desk', () => {
   it('no stylesheet or inline style turns a label into capitals', () => {
     expect(shoutingRules()).toEqual([]);
+  });
+
+  it('a counted noun stays lower case, as in "2 trades"', () => {
+    expect(capitalisedCounts()).toEqual([]);
   });
 });
