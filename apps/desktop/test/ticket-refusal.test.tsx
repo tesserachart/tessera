@@ -130,3 +130,29 @@ describe('the ticket says why the paper account refused an order', () => {
     await waitFor(() => expect(result.current.refusal).toBeNull());
   });
 });
+
+describe('the ticket with no account connected', () => {
+  it('says Connect an account to trade on every order and exit button it turns off', async () => {
+    link = runtimeLink({});
+    await link.open();
+    quoteStore.apply(QUOTE);
+    const none: TicketTrade = { ...flat(1), update: null };
+    const { result } = renderHook(() => useTicketModel(CHART, none, TICKET, true));
+    const m = result.current;
+    const sides = ['buy', 'sell'] as const;
+    const orders = ['market', 'touch', 'limit', 'stop', 'stop_limit'] as const;
+    const said: [string, boolean, string][] = [
+      ...sides.flatMap((side) =>
+        orders.map((o): [string, boolean, string] => [`${side} ${o}`, m.off(side, o), m.tip(side, o)]),
+      ),
+      ['cancel', m.cancelOff, m.cancelTip],
+      ['breakeven', m.beOff, m.beTip],
+      ['reverse', m.revOff, m.revTip],
+      ['flat', m.flatOff, m.flatTip],
+    ];
+    for (const [what, off, tip] of said) {
+      expect(off, what).toBe(true);
+      expect(tip, what).toBe('Connect an account to trade');
+    }
+  });
+});

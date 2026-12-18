@@ -340,6 +340,8 @@
 }
 .t-sh-splash .doc p {
   margin: 0 0 var(--sp-3);
+  text-align: center;
+  text-wrap: balance;
 }
 .t-sh-splash .doc code {
   font: inherit;

@@ -26,6 +26,7 @@ import { orderEntrySwitchOf, useConnectionList } from '../../shell/orderEntry.ts
 import { pricesStale, streamStale, useFeeds, type ReadoutStale } from '../../shell/freshness.ts';
 import { useShellData } from '../../shell/shellData.ts';
 import { instrumentRoot } from '../../shell/oco.ts';
+import { NO_ACCOUNT_WHY } from '../../shell/ticket.ts';
 import { mathOf, useOco } from '../../shell/tradeContext.ts';
 import { nextPanelStep, settlePanelRequest, usePanelRequest } from '../../state/panelRequests.ts';
 import { patchTicket } from '../../state/tickets.ts';
@@ -282,7 +283,7 @@ const SizeRow = memo(function SizeRow({
           />
         </>
       )}
-      <Tooltip content="Size by the money risked at the stop you click">
+      <Tooltip content={disabled ? NO_ACCOUNT_WHY : 'Size by the money risked at the stop you click'}>
         <span className="tk-risk">
           <Switch
             checked={risking}

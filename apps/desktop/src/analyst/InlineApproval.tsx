@@ -2,7 +2,8 @@ import { type Approval, type ApprovalDecision } from '@tessera/protocol';
 import { Button, FormRow, TextInput, cx, useShown } from '@tessera/ui';
 import { useEffect, useRef, useState } from 'react';
 import { ARM_MS, applyEdit, describeApproval, editFields } from '../shell/approval.ts';
-import { failureText, ranUnread } from '../app/tools.ts';
+import { ranUnread } from '../app/tools.ts';
+import { approvalFailureWords } from '../shell/deskWords.ts';
 import { AlreadySending, resolveNow, runtimeFailureWords } from '../shell/tradeActions.ts';
 
 export function InlineApproval({ approval }: { approval: Approval }) {
@@ -41,7 +42,7 @@ export function InlineApproval({ approval }: { approval: Approval }) {
       });
     } catch (err) {
       if (err instanceof AlreadySending || ranUnread(err)) return;
-      setError(runtimeFailureWords(err) ?? failureText(err));
+      setError(runtimeFailureWords(err) ?? approvalFailureWords(err, decision));
       setBusy(null);
     }
   };

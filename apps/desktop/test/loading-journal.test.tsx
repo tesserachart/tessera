@@ -36,7 +36,11 @@ import {
   type HeldReads,
 } from './support/loading.tsx';
 import { journalTrade } from './support/journal.ts';
-import type { FakeClient } from './support/runtime.tsx';
+import { JournalTile } from '../src/workspace/tiles/JournalTile.tsx';
+import type { IDockviewPanelProps } from 'dockview-react';
+
+const TILE_PROPS = { api: { id: 'journal' } } as unknown as IDockviewPanelProps;
+import { seedTools, type FakeClient } from './support/runtime.tsx';
 
 vi.mock('@tessera/chart', async (original) => {
   const real = await original<typeof ChartModule>();
@@ -367,6 +371,38 @@ describe('the journal shows a loading state, then all of a section at once', () 
     await settle();
     expect(visibleText(body())).not.toMatch(/no journal/i);
     expect(body().querySelector('[aria-busy="true"]')).not.toBeNull();
+  });
+
+  it('the tile shows its skeleton until it knows whether there is a journal and what today holds', async () => {
+    const held = heldReads(SIM, WITH_TRADES);
+    const { container } = mountWith(held.client, <JournalTile {...TILE_PROPS} />, null);
+    await settle();
+    const busy = () => container.querySelector('[aria-busy="true"]');
+    expect(visibleText(container)).not.toMatch(/no journal/i);
+    expect(busy()).not.toBeNull();
+    act(() => seedTools(JOURNAL_TOOLS));
+    await settle();
+    expect(visibleText(container)).not.toMatch(/no journal|No trades yet/i);
+    expect(busy()).not.toBeNull();
+    while (held.waiting > 0) {
+      await act(async () => {
+        held.answerNext();
+        await Promise.resolve();
+      });
+      await settle();
+    }
+    expect(busy()).toBeNull();
+    expect(visibleText(container)).toContain('Today’s page');
+  });
+
+  it('the tile says there is no journal only once the tool list says so', async () => {
+    const held = heldReads(SIM, WITH_TRADES);
+    const { container } = mountWith(held.client, <JournalTile {...TILE_PROPS} />, null);
+    await settle();
+    act(() => seedTools(['market.get_candles']));
+    await settle();
+    expect(container.querySelector('[aria-busy="true"]')).toBeNull();
+    expect(visibleText(container)).toBe('This runtime has no journal.');
   });
 
   it('the account select waits for the catalog', async () => {

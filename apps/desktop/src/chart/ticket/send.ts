@@ -12,7 +12,7 @@ import {
   type ContractMath,
   type OcoConfig,
 } from '../../shell/oco.ts';
-import { gridKind, marketReference, orderInput, type GridOrder } from '../../shell/ticket.ts';
+import { NO_ACCOUNT_WHY, gridKind, marketReference, orderInput, type GridOrder } from '../../shell/ticket.ts';
 import { ocoMarket } from '../../shell/tradeContext.ts';
 import type { TicketSetup } from '../../state/tickets.ts';
 import { joinStopOf, type Bracket, type BracketMode } from '../brackets.ts';
@@ -121,7 +121,7 @@ export function ticketSendOf(
   },
 ): TicketSend | { why: string } {
   const { account, instrument, math, why, ...rest } = o;
-  if (!account) return { why: 'Connect an account to trade' };
+  if (!account) return { why: NO_ACCOUNT_WHY };
   if (why) return { why };
   if (!instrument || !math) return { why: 'No contract details yet' };
   return { ...rest, account, instrument, math };

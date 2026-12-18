@@ -81,6 +81,7 @@ export function gridKind(o: GridOrder): EntryKind {
   return o === 'touch' ? 'limit' : o;
 }
 
+export const NO_ACCOUNT_WHY = 'Connect an account to trade';
 export const MARKET_WAITS = 'Market orders wait for live prices; Flat, closes and Reverse still go';
 
 export function opensContracts(side: Side, qty: number, held: number): boolean {

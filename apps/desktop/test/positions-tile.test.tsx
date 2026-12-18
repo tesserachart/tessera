@@ -9,6 +9,7 @@ import {
 import { TooltipProvider } from '@tessera/ui';
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import type { IDockviewPanelProps } from 'dockview-react';
+import { useSyncExternalStore } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { queryClient } from '../src/app/queries.ts';
 import { EMPTY_SHELL_DATA, ShellDataContext, type ShellData } from '../src/shell/shellData.ts';
@@ -241,5 +242,52 @@ describe('the Rithmic and OMNE marks on the Positions tile', () => {
   it('never show for paper fills, imported fills or paper positions', async () => {
     const imported = todaysFills(1).map((f) => ({ ...f, source: 'csv:rithmic' }));
     expect(await marksWith([...todaysFills(2), ...imported], [longAt(20_000)])).toEqual([]);
+  });
+});
+
+describe('a flat desk says Flat only when it knows it holds nothing', () => {
+  async function flatDesk() {
+    const state = createStore<ConnectionState>(CONNECTED);
+    const behind = createStore(0);
+    const shell = createStore<ShellData>(DESK);
+    const { client } = answeringClient({ 'portfolio.get_fills': () => ({ fills: [] }) });
+    const live = { ...client, state, behind, subscribe: topicFeed().subscribe };
+    setTestServices(live);
+    seedTools(['portfolio.get_fills']);
+    function Desk() {
+      const value = useSyncExternalStore(shell.subscribe, shell.getSnapshot);
+      return (
+        <ShellDataContext.Provider value={value}>
+          <PositionsTile {...tileProps} />
+        </ShellDataContext.Provider>
+      );
+    }
+    const { container } = render(
+      <TestRuntime client={live}>
+        <Desk />
+      </TestRuntime>,
+    );
+    const said = () => container.querySelector('.pz-flat:not([role="status"] *)');
+    await waitFor(() => expect(said()?.textContent).toBe('Flat'));
+    return { state, behind, shell, said };
+  }
+
+  it('says Reconnecting… while the runtime is down, and Flat again once it is back', async () => {
+    const { state, said } = await flatDesk();
+    act(() => state.set({ ...CONNECTED, status: 'reconnecting', connectedAt: null }));
+    expect(said()?.textContent).toBe('Reconnecting…');
+    act(() => state.set(CONNECTED));
+    expect(said()?.textContent).toBe('Flat');
+  });
+
+  it('says Loading… while positions are read again, and how far behind while the page trails', async () => {
+    const { behind, shell, said } = await flatDesk();
+    act(() => shell.set({ ...DESK, tradingKnown: false }));
+    expect(said()?.textContent).toBe('Loading…');
+    act(() => shell.set(DESK));
+    act(() => behind.set(150_000));
+    expect(said()?.textContent).toBe('Positions 2 min behind');
+    act(() => behind.set(0));
+    expect(said()?.textContent).toBe('Flat');
   });
 });

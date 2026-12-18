@@ -25,7 +25,8 @@ import { mathOf, resolveOco } from './tradeContext.ts';
 import { accountUpdatesStore } from '../app/portfolio.ts';
 import { useStore } from '../app/store.ts';
 import { useTradeSettings } from '../state/tradeSettings.ts';
-import { failureText, ranUnread, useToolValue } from '../app/tools.ts';
+import { ranUnread, useToolValue } from '../app/tools.ts';
+import { approvalFailureWords } from './deskWords.ts';
 import { AlreadySending, approvalIntent, resolveNow, runtimeFailureWords, watchOrderLate } from './tradeActions.ts';
 import { useDisplayZone } from '../state/timeZone.ts';
 
@@ -92,7 +93,7 @@ export function ApprovalCard({
       return true;
     } catch (err) {
       if (err instanceof AlreadySending || ranUnread(err)) return true;
-      setError(runtimeFailureWords(err) ?? failureText(err));
+      setError(runtimeFailureWords(err) ?? approvalFailureWords(err, decision));
       if (err instanceof RequestTimeout) {
         const stop = watchOrderLate((update) => {
           if (update.key !== intent) return;

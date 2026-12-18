@@ -1,4 +1,11 @@
-import { ClientClosed, ConnectionLost, RequestTimeout, ToolFailed, type ProviderHealth } from '@tessera/protocol';
+import {
+  ClientClosed,
+  ConnectionLost,
+  RemoteError,
+  RequestTimeout,
+  ToolFailed,
+  type ProviderHealth,
+} from '@tessera/protocol';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
@@ -6,6 +13,7 @@ import { healthWords } from '../src/accounts/connections.ts';
 import { loadErrorWords } from '../src/chart/chartNotice.ts';
 import { feedState } from '../src/orderflow/dom/ladderModel.ts';
 import {
+  approvalFailureWords,
   connectionWords,
   deskErrorWords,
   FEED_FAILED,
@@ -235,6 +243,37 @@ describe('errors a trader sees', () => {
       if (ladder.kind === 'dropped') shown.push(ladder.words);
       for (const words of shown) expect(words, raw).not.toMatch(RAW_ON_SCREEN);
     }
+    vi.restoreAllMocks();
+  });
+
+  it('says why an approval did not go through in plain words, never the runtime’s own', () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const refused = (code: number, message: string) =>
+      new RemoteError({ method: 'approvals.resolve', code, message, data: null });
+    const said = [
+      [refused(-32010, 'preview hash mismatch: the approval changed since it was shown'), 'approve'],
+      [refused(-32011, 'approval is stale; ask for a fresh preview'), 'approve'],
+      [refused(-32012, 'approval apr_01J already Approved'), 'reject'],
+      [refused(-32004, 'approval apr_01J not found'), 'approve'],
+      [refused(-32002, 'only the user can resolve approvals'), 'approve'],
+      [refused(-32602, 'invalid edited input: tool orders.submit refused: bad_qty'), 'edit'],
+      [refused(-32603, 'thread panicked at tessera_tools::invoker'), 'approve'],
+      [refused(-32013, 'request rejected: [13] permission denied'), 'approve'],
+    ] as const;
+    expect(said.map(([e, d]) => approvalFailureWords(e, d))).toEqual([
+      'This draft changed since it was shown. Check it, then try again.',
+      'This draft expired. Ask for a fresh one.',
+      'This draft was already answered.',
+      'This draft is no longer there.',
+      'Only you can answer this draft.',
+      'The edit was not saved. Try again.',
+      'Not sent. Try again.',
+      'Not available on this login. Ask your broker about access.',
+    ]);
+    expect(approvalFailureWords(refused(-32602, 'invalid edited input: Quantity must be at least 1'), 'edit')).toBe(
+      'Quantity must be at least 1',
+    );
+    for (const [e, d] of said) expect(approvalFailureWords(e, d)).not.toMatch(RAW_ON_SCREEN);
     vi.restoreAllMocks();
   });
 });

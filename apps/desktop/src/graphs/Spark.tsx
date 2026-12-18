@@ -2,6 +2,7 @@ import { cx } from '@tessera/ui';
 import { scaleLinear } from '@visx/scale';
 import { LinePath } from '@visx/shape';
 import { cumsum } from '@visx/vendor/d3-array';
+import { sparkDraws } from './sparkDraws.ts';
 
 export function Spark({
   values,
@@ -12,7 +13,7 @@ export function Spark({
   width?: number;
   height?: number;
 }) {
-  if (values.length < 2) return <svg width={width} height={height} aria-hidden="true" />;
+  if (!sparkDraws(values)) return <svg width={width} height={height} aria-hidden="true" />;
   const path = [0, ...cumsum(values)];
   const end = path[path.length - 1] ?? 0;
   const lo = Math.min(...path);

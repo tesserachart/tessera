@@ -20,6 +20,7 @@ import {
 import { useConnectionList, useRuntimeEntry, takesOrderType } from '../../shell/orderEntry.ts';
 import {
   MARKET_WAITS,
+  NO_ACCOUNT_WHY,
   gridKind,
   gridPress,
   gridTip,
@@ -210,9 +211,8 @@ export function useTicketModel(chart: TicketChart, trade: TicketTrade, inst: Tic
   const blocked =
     disabled || runtimeWhy !== null || !instrument || inst.unavailable !== null || lockedLine !== null || planBlocks;
   const noQuote = inst.unavailable ?? (priced ? null : `No price for ${symbol} yet`);
-  const entryWhy = disabled
-    ? 'Connect an account to trade'
-    : (runtimeWhy ?? inst.unavailable ?? lockedLine ?? (planBlocks ? 'Fix the bracket first' : null));
+  const exitWhy = disabled ? NO_ACCOUNT_WHY : runtimeWhy;
+  const entryWhy = exitWhy ?? inst.unavailable ?? lockedLine ?? (planBlocks ? 'Fix the bracket first' : null);
   const why = entryWhy ?? (priced ? null : `No price for ${symbol} yet`);
 
   const stopRisk = risking
@@ -354,7 +354,7 @@ export function useTicketModel(chart: TicketChart, trade: TicketTrade, inst: Tic
   const flatOff = exitsOff || (position.qty === 0 && working === 0);
   const kept = `the position’s stop and target stay (× one, or Flat)`;
   const cancelTip =
-    runtimeWhy ??
+    exitWhy ??
     (toCancel.orders.length === 0
       ? toCancel.kept > 0
         ? `Nothing to cancel on ${symbol}: ${kept}`
@@ -363,7 +363,7 @@ export function useTicketModel(chart: TicketChart, trade: TicketTrade, inst: Tic
         ? `Cancel the working ${toCancel.orders.length === 1 ? 'order' : 'orders'} on ${symbol}; ${kept}`
         : `Cancel ${toCancel.orders.length === 1 ? 'the working order' : 'every working order'} on ${symbol}`);
   const flatTip =
-    runtimeWhy ??
+    exitWhy ??
     (flatOff
       ? `Flat on ${symbol}`
       : position.qty === 0
@@ -382,7 +382,7 @@ export function useTicketModel(chart: TicketChart, trade: TicketTrade, inst: Tic
   const be = breakevenOf(posBracket, math?.tick ?? 0, beOffset);
   const [beBusy, setBeBusy] = useState(false);
   const beOff = exitsOff || be.why !== null || beBusy;
-  const beTip = runtimeWhy ?? (exitsOff ? 'Breakeven' : breakevenTip(be, dp));
+  const beTip = exitWhy ?? (exitsOff ? 'Breakeven' : breakevenTip(be, dp));
   const breakevenHere = () => {
     if (beOff || !accountId || !posBracket) return;
     setBeBusy(true);
@@ -410,8 +410,7 @@ export function useTicketModel(chart: TicketChart, trade: TicketTrade, inst: Tic
   const revWhy = rev.why ?? inst.unavailable ?? lockedLine;
   const revOff = exitsOff || revWhy !== null || revBusy;
   const revTip =
-    runtimeWhy ??
-    (exitsOff ? 'Reverse' : (revWhy ?? reverseTip(rev, symbol, oco.on && (oco.stop.on || oco.target.on))));
+    exitWhy ?? (exitsOff ? 'Reverse' : (revWhy ?? reverseTip(rev, symbol, oco.on && (oco.stop.on || oco.target.on))));
   const reverseHere = () => {
     if (revOff || !send || !posBracket) return;
     const what = reverseWhat(rev, symbol);

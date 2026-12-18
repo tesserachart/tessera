@@ -1362,15 +1362,19 @@
 .jr-tile-head {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
   gap: var(--sp-1) var(--sp-3);
   padding-bottom: var(--sp-2);
 }
-.jr-tile-sub {
-  font-size: var(--fs-meta);
+.jr-tile-head > :not(.jr-tile-sub) {
+  flex-shrink: 0;
 }
-.jr-tile-open {
-  margin-left: auto;
+.jr-tile-sub {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  font-size: var(--fs-meta);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .jr-tile .jr-mini-trades button {
   grid-template-columns: 40px minmax(36px, auto) 40px 1fr auto;

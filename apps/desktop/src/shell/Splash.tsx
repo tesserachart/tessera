@@ -115,7 +115,9 @@ export function Splash() {
           : code === RUNTIME_STARTING
             ? 'Starting runtime'
             : failing
-              ? 'Runtime unreachable'
+              ? hostKind === 'tauri'
+                ? 'Tessera can’t start'
+                : 'Runtime unreachable'
               : hostKind === 'tauri'
                 ? 'Starting runtime'
                 : 'Connecting';
@@ -168,7 +170,7 @@ export function Splash() {
             connects as soon as it is ready.
           </p>
         ) : hostKind === 'tauri' ? (
-          <p>The desktop shell starts the runtime as a sidecar. It keeps retrying; the shell’s log has its output.</p>
+          <p>Trying again. If this stays, quit and reopen Tessera.</p>
         ) : (
           <p>
             The runtime is not answering yet; this page keeps retrying. In development <code>bun run dev</code> starts

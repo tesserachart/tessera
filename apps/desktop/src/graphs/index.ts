@@ -7,3 +7,4 @@ export { wallDates } from './scales.ts';
 export { LinesGraph } from './Lines.tsx';
 export { Donut, Gauge } from './Rings.tsx';
 export { Spark } from './Spark.tsx';
+export { sparkDraws } from './sparkDraws.ts';

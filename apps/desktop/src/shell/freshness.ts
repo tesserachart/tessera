@@ -40,6 +40,12 @@ export function streamStale(f: Feeds): Stale | null {
   return step === 0 ? null : { trust: 'behind', words: behindWords(step) };
 }
 
+export function flatWords(known: boolean, stream: Stale | null): string {
+  if (stream?.trust === 'stale') return 'Reconnecting…';
+  if (!known) return 'Loading…';
+  return stream ? `Positions ${stream.words}` : 'Flat';
+}
+
 export function pricesDown(f: Feeds, provider: string | null): boolean {
   return provider !== null && f.pricesDown.includes(provider);
 }

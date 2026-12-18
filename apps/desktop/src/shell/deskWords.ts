@@ -1,4 +1,12 @@
-import { ConnectionLost, RequestTimeout, ClientClosed, type ConnectionPhase } from '@tessera/protocol';
+import {
+  ConnectionLost,
+  RequestTimeout,
+  ClientClosed,
+  RemoteError,
+  RPC_ERROR_CODES,
+  type ApprovalDecision,
+  type ConnectionPhase,
+} from '@tessera/protocol';
 import { CHART_MAX_BARS, type LegendNotice } from '@tessera/chart';
 import { formatInt } from '@tessera/ui';
 import { failureText, toolCode } from '../app/tools.ts';
@@ -217,4 +225,27 @@ export function keepLocalChartChange(error: unknown): boolean {
   if (code === 'not_found') return false;
   if (error instanceof ConnectionLost || error instanceof ClientClosed) return true;
   return retryFeedError(error) || linkWords(failureText(error));
+}
+
+const APPROVAL_WORDS: ReadonlyMap<number, string> = new Map([
+  [RPC_ERROR_CODES.previewHashMismatch, 'This draft changed since it was shown. Check it, then try again.'],
+  [RPC_ERROR_CODES.stale, 'This draft expired. Ask for a fresh one.'],
+  [RPC_ERROR_CODES.alreadyResolved, 'This draft was already answered.'],
+  [RPC_ERROR_CODES.notFound, 'This draft is no longer there.'],
+  [RPC_ERROR_CODES.forbidden, 'Only you can answer this draft.'],
+]);
+
+const APPROVAL_FALLBACK: Record<ApprovalDecision, string> = {
+  approve: 'Not sent. Try again.',
+  reject: 'Not rejected. Try again.',
+  edit: 'The edit was not saved. Try again.',
+};
+
+const EDIT_REFUSED = /^invalid edited input:\s*/i;
+
+export function approvalFailureWords(error: unknown, decision: ApprovalDecision): string {
+  const said = error instanceof RemoteError ? APPROVAL_WORDS.get(error.code) : undefined;
+  if (said) return said;
+  const raw = failureText(error).replace(EDIT_REFUSED, '');
+  return screenWords(raw.charAt(0).toUpperCase() + raw.slice(1), APPROVAL_FALLBACK[decision]);
 }

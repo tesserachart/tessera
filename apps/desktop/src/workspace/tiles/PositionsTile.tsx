@@ -23,7 +23,7 @@ import { useHoldings, usePositions } from '../../app/portfolio.ts';
 import { restingPrice } from '../../chart/brackets.ts';
 import { displaySymbol, useInstrumentSpec } from '../../market/instruments.ts';
 import { useQuoteSource } from '../../market/quotes.ts';
-import { pricesStale, streamStale, useFeeds, type Feeds, type Stale } from '../../shell/freshness.ts';
+import { flatWords, pricesStale, streamStale, useFeeds, type Feeds, type Stale } from '../../shell/freshness.ts';
 import { useOrderEntry } from '../../shell/orderEntry.ts';
 import { useShellData } from '../../shell/shellData.ts';
 import { RithmicAttribution } from '../../shell/RithmicMarks.tsx';
@@ -331,7 +331,7 @@ function PositionsBody({ api }: IDockviewPanelProps) {
   if (empty) {
     return (
       <div className="tile positions-tile is-flat" data-focus-zone="table">
-        <p className="pz-flat">Flat</p>
+        <p className="pz-flat">{flatWords(known && fills !== null, stream)}</p>
       </div>
     );
   }
@@ -356,7 +356,7 @@ function PositionsBody({ api }: IDockviewPanelProps) {
             </TBody>
           ) : (
             <TBody>
-              <TGroup colSpan={COLS}>Flat</TGroup>
+              <TGroup colSpan={COLS}>{flatWords(known, stream)}</TGroup>
             </TBody>
           )}
           {orders.length > 0 ? (
