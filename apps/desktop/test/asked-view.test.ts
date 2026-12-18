@@ -42,10 +42,10 @@ describe('what a chart can show of what was asked', () => {
 
   it('says it in a few plain words', () => {
     const said = (end: HistoryEnd) => viewShortWords({ kind: 'bars', asked: 900, shown: 351, end }, ZONE);
-    expect(said('sessions')).toBe('351 of 900 bars: these bars reach back 5 sessions');
+    expect(said('sessions')).toBe('351 of 900 bars: a minute chart reaches further back');
     expect(said('start')).toBe('351 of 900 bars: no older history');
     expect(said('refused')).toBe('351 of 900 bars: older history isn’t available on this login');
-    expect(said('cap')).toBe('351 of 900 bars: a chart holds 50,000 bars at most');
+    expect(said('cap')).toBe('351 of 900 bars: a longer timeframe reaches further back');
     const day = (iso: string) => Date.parse(iso);
     expect(
       viewShortWords(

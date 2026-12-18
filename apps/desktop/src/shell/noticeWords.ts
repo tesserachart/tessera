@@ -15,6 +15,7 @@ export interface NoticeWords {
 const NOTHING_SENT = /[.\s]*\bNothing sent\.?$/;
 const NOT_SENT = 'Not sent';
 const DID_NOT_GO = 'It did not go through. Check Orders.';
+export const NOT_DONE = 'That did not go through. Try again.';
 
 function escaped(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -33,9 +34,9 @@ export function withoutAccount(text: string, account: string | null): string {
   return text.replace(new RegExp(`^${name} \\([^()]*\\) (?=\\S)`), 'This account ');
 }
 
-export function noticeWords(r: NoticeSource, account: string | null = null): NoticeWords {
+export function noticeWords(r: NoticeSource, account: string | null = null, fallback = DID_NOT_GO): NoticeWords {
   if (r.head) {
-    const under = noticeWords({ tone: r.tone, text: r.text, what: r.what }, account);
+    const under = noticeWords({ tone: r.tone, text: r.text, what: r.what }, account, fallback);
     return { title: r.head, detail: under.title === NOT_SENT ? under.detail : noticeLine(under) };
   }
   const text = withoutAccount(r.text.trim(), account);
@@ -45,7 +46,7 @@ export function noticeWords(r: NoticeSource, account: string | null = null): Not
     const why = screenWords(said.replace(NOTHING_SENT, ''), '');
     return { title: NOT_SENT, detail: why ? line(why) : null };
   }
-  const rest = r.tone === 'err' ? screenWords(said, DID_NOT_GO) : said;
+  const rest = r.tone === 'err' ? screenWords(said, fallback) : said;
   if (what) return { title: line(rest), detail: what };
   const cut = rest.indexOf('; ');
   if (cut > 0) return { title: line(rest.slice(0, cut)), detail: line(rest.slice(cut + 2)) };

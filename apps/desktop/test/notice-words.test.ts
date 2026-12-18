@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { chartToasts, noteOnChart } from '../src/chart/chartNotice.ts';
+import { AGAIN, chartToasts, noteOnChart } from '../src/chart/chartNotice.ts';
 import { noticeLine, noticeWords, withoutAccount } from '../src/shell/noticeWords.ts';
 
 const review = vi.hoisted(() => ({ loaded: false, revealApproval: vi.fn() }));
@@ -121,7 +121,7 @@ describe('a chart’s toasts', () => {
       .getSnapshot()
       .filter((t) => t.state === 'open');
 
-  it('shares outcomes across charts in the shell lane, with Retry on a refused exit', () => {
+  it('shares outcomes across charts in the shell lane, with Flatten again on a refused flatten', () => {
     noteOnChart(chart, {
       tone: 'ok',
       text: 'Buy 1 NQ Z6 at market: filled at 20,639.25',
@@ -135,16 +135,16 @@ describe('a chart’s toasts', () => {
     noteOnChart(
       chart,
       { tone: 'err', text: 'Eval 50K (Tessera Paper): Flatten failed' },
-      { account: 'Eval 50K', retry },
+      { account: 'Eval 50K', retry: { label: AGAIN.flatten, run: retry } },
     );
     const err = standing().at(-1)!;
-    expect([err.title, err.action?.label, err.ms]).toEqual(['Flatten failed', 'Retry', null]);
+    expect([err.title, err.action?.label, err.ms]).toEqual(['Flatten failed', 'Flatten again', null]);
     expect(err.detail).toContain('Eval 50K');
     chartToasts(chart).act(err.id);
     expect(retry).toHaveBeenCalledTimes(1);
     noteOnChart(chart, 'Saved the template My NQ flow');
     expect(standing().at(-1)?.title).toBe('Saved the template My NQ flow');
-    noteOnChart(chart, { tone: 'ok', text: 'Flat NQ Z6' }, { retry });
+    noteOnChart(chart, { tone: 'ok', text: 'Flat NQ Z6' }, { retry: { label: AGAIN.flatten, run: retry } });
     expect(standing().at(-1)?.action).toBeNull();
     noteOnChart(chart, { tone: 'info', text: 'Move drafted, approve it on the card', approval: true });
     expect(standing().at(-1)?.action?.label).toBe('Show');

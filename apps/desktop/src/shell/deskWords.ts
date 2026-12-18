@@ -7,12 +7,11 @@ import {
   type ApprovalDecision,
   type ConnectionPhase,
 } from '@tessera/protocol';
-import { CHART_MAX_BARS, type LegendNotice } from '@tessera/chart';
+import type { LegendNotice } from '@tessera/chart';
 import { formatInt } from '@tessera/ui';
 import { failureText, toolCode } from '../app/tools.ts';
 import type { HistoryEnd } from '../market/bars.ts';
 import type { Loaded } from '../market/flow/hub.ts';
-import { MAX_PRINT_BAR_SESSIONS } from '../market/intervals.ts';
 
 const NO_ANSWER = 'No answer from the feed.';
 const TAKEN_OVER = 'Another session of this login took over. Close it, then reconnect in Connections.';
@@ -66,8 +65,8 @@ export type ViewShortfall =
 const HISTORY_END_WORDS: Record<HistoryEnd, string> = {
   start: 'no older history',
   refused: 'older history isn’t available on this login',
-  cap: `a chart holds ${formatInt(CHART_MAX_BARS)} bars at most`,
-  sessions: `these bars reach back ${String(MAX_PRINT_BAR_SESSIONS)} sessions`,
+  cap: 'a longer timeframe reaches further back',
+  sessions: 'a minute chart reaches further back',
 };
 
 export function viewShortWords(short: ViewShortfall, zone: string): string {

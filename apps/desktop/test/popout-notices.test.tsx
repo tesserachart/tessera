@@ -3,7 +3,7 @@ import type { CopyNote, EventMeta } from '@tessera/protocol';
 import { act, cleanup, fireEvent, render, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { TileWindow } from '../src/app/TileWindow.tsx';
-import { noteOnChart } from '../src/chart/chartNotice.ts';
+import { AGAIN, noteOnChart } from '../src/chart/chartNotice.ts';
 import { TestRuntime, type FakeClient } from './support/runtime.tsx';
 
 const CHART = { layoutId: 'default', tileId: 'chart-nq' };
@@ -76,18 +76,18 @@ afterEach(() => {
 });
 
 describe('a pop-out chart window’s notices', () => {
-  it('shows a paper order refused in the pop-out there, with Retry, and not in the main window', async () => {
+  it('shows a paper order refused in the pop-out there, with Cancel orders again, and not in the main window', async () => {
     const main = await mainWindow();
     const popOut = popOutWindow();
     const retry = vi.fn();
 
-    act(() => noteOnChart(CHART, REFUSED, { account: 'Paper', retry }));
+    act(() => noteOnChart(CHART, REFUSED, { account: 'Paper', retry: { label: AGAIN.cancel, run: retry } }));
 
     const notices = within(popOut.container).getByLabelText('Desk notices');
     expect(within(notices).getByRole('alert').textContent).toBe(
       'Not sent · Paper · No live price for NQZ6 since 14:42',
     );
-    fireEvent.click(within(notices).getByRole('button', { name: 'Retry' }));
+    fireEvent.click(within(notices).getByRole('button', { name: 'Cancel orders again' }));
     expect(retry).toHaveBeenCalledTimes(1);
     expect(within(main.container).queryByLabelText('Desk notices')).toBeNull();
   });

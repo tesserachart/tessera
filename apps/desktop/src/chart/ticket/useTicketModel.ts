@@ -1,5 +1,5 @@
 import type { Order, Side } from '@tessera/protocol';
-import { formatPrice, formatMoney } from '@tessera/ui';
+import { formatPrice, formatMoney, type ToastAction } from '@tessera/ui';
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { limitLine, limitLockWords } from '../../accounts/limits.ts';
 import type { ContractSpec } from '@tessera/protocol';
@@ -57,7 +57,7 @@ import {
   type ChartMath,
 } from '../brackets.ts';
 import { breakevenOf, breakevenOffset, breakevenTip } from '../breakeven.ts';
-import { noteOnChart } from '../chartNotice.ts';
+import { AGAIN, noteOnChart } from '../chartNotice.ts';
 import { armedUnsentOn, beginPlacement, placementFor } from '../placement.ts';
 import { usePlacementKeys } from '../placementRun.ts';
 import { bindTicketKeys } from './commands.ts';
@@ -175,7 +175,7 @@ export function useTicketModel(chart: TicketChart, trade: TicketTrade, inst: Tic
   const risking = setup.sizing === 'risk';
   const qty = risking ? 1 : setup.qty;
   const market = useMemo(() => ocoMarket(math, qty, update), [math, qty, update]);
-  const report = (r: ActionResult | null, retry?: () => void) => {
+  const report = (r: ActionResult | null, retry?: ToastAction) => {
     if (r) noteOnChart(chart, r, { account: update?.account.displayName ?? null, retry });
   };
   const heldNow = useSyncExternalStore(heldOrderIntents().subscribe, () => heldOrderIntents().getSnapshot());
@@ -371,11 +371,15 @@ export function useTicketModel(chart: TicketChart, trade: TicketTrade, inst: Tic
         : `Close the ${position.qty > 0 ? 'long' : 'short'} ${String(Math.abs(position.qty))} ${symbol} at market and cancel its orders`);
   const cancelHere = () => {
     if (cancelOff || !accountId || !instrument) return;
-    void cancelWorking(accountId, instrument, symbol, toCancel).then((r) => report(r, cancelHere));
+    void cancelWorking(accountId, instrument, symbol, toCancel).then((r) =>
+      report(r, { label: AGAIN.cancel, run: cancelHere }),
+    );
   };
   const flattenHere = () => {
     if (!flatOff && accountId && instrument)
-      void flatten(accountId, position.instrument ?? instrument, symbol).then((r) => report(r, flattenHere));
+      void flatten(accountId, position.instrument ?? instrument, symbol).then((r) =>
+        report(r, { label: AGAIN.flatten, run: flattenHere }),
+      );
   };
   const posBracket = brackets.find((b) => b.kind === 'position') ?? null;
   const beOffset = breakevenOffset(oco);
@@ -388,7 +392,7 @@ export function useTicketModel(chart: TicketChart, trade: TicketTrade, inst: Tic
     setBeBusy(true);
     void breakeven(accountId, posBracket.instrument, symbol, beOffset, dp).then((r) => {
       setBeBusy(false);
-      report(r, r.tone === 'err' ? breakevenHere : undefined);
+      report(r, r.tone === 'err' ? { label: AGAIN.breakeven, run: breakevenHere } : undefined);
     });
   };
   const beKeys = useRef({ breakevenHere, beOff });

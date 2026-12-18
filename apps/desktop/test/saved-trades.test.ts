@@ -76,7 +76,7 @@ describe('saved trades words', () => {
   });
 
   it('says where a pull stands and what it has done', () => {
-    expect(pullStateWords(pull())).toBe('Fetching Sep 22 · 46%');
+    expect(pullStateWords(pull())).toBe('Downloading Sep 22 · 46%');
     expect(pullStateWords(pull({ current: null }))).toBe('Waiting its turn');
     expect(
       pullStateWords(
@@ -87,9 +87,9 @@ describe('saved trades words', () => {
     ).toBe('Waiting for rithmic-apex to connect');
     expect(pullStateWords(pull({ state: 'cancelled' }))).toBe('Cancelled');
     expect(pullStateWords(pull({ state: 'done' }))).toBe('Done');
-    expect(progressWords(pull())).toBe('3 of 5 days · 2 fetched · 1 already saved · 412,331 prints');
+    expect(progressWords(pull())).toBe('3 of 5 days · 2 downloaded · 1 already saved · 412,331 prints');
     expect(progressWords(pull({ progress: { ...pull().progress, continuous: 2 } }))).toBe(
-      '3 of 5 days · 2 fetched · 1 already saved · 2 from the continuous series · 412,331 prints',
+      '3 of 5 days · 2 downloaded · 1 already saved · 2 from the continuous series · 412,331 prints',
     );
   });
 

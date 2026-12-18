@@ -416,7 +416,10 @@ describe('the journal shows a loading state, then all of a section at once', () 
   it('Dashboard of an empty journal decides before it shows anything', async () => {
     const { loading, loaded } = await loadsInOneGo(EMPTY_JOURNAL, <Dashboard />);
     expectCalm(loading, /No trades yet|Import trades/);
-    expect(loaded).toContain('No trades yet. Import trades or connect an account to begin.');
+    expect(loaded).toContain('No trades yet');
+    expect(loaded).toContain('Import trades or connect an account to begin.');
+    fireEvent.click(screen.getByRole('button', { name: 'Import trades' }));
+    expect(journalUiStore.getState().section).toBe('import');
   });
 
   it('Dashboard with trades draws every widget at once', async () => {

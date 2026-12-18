@@ -8,7 +8,7 @@ A fresh install's first-run dialog logs in to Rithmic, then offers to download t
 - `fw-unknown` a size or time not measured yet reads `size not known yet` or `time not known yet`, with the reason in a tooltip. The estimates re-read every 2 s until known; on the sim the recording's first prints make them known within seconds.
 - `fw-estimate` `market.estimate_pull {"instrument":"NQ"}` answers the pull's `request`, `days`, `saved`, `outOfReach`, `size` (bytes and prints scaled from the same root's saved prints by the 1-minute volume still to fetch) and `seconds` (at the connection's measured pace); each is null until measurable.
 - `fw-status` while a pull runs, the footer shows `button "Downloading history: n of m days"` reading `History n/m days`, its tooltip one line per pull. It opens Settings › Data and leaves when no pull runs. Failed days read `History: n days failed` until clicked.
-- `fw-later` Settings › Data › `region "Pull a date range"` starts with the `The last week` row: the same list, total and Download.
+- `fw-later` Settings › Data › `region "Download a date range"` starts with the `The last week` row: the same list, total and Download.
 - `fw-resume` a runtime restarted mid-download resumes the same pulls once the login is back, asking nothing it saved before.
 - `fw-filled` afterwards every day of the week has prints and 1-minute bars saved (`market.data_coverage` scope `session`: `printsSaved == days`, `barsMissing: []`), and a pulled day replays from disk.
 

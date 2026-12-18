@@ -817,7 +817,17 @@ function EmptyJournal() {
   return (
     <div className="jd-page">
       <PageHead title="Dashboard" />
-      <p className="jd-empty">No trades yet. Import trades or connect an account to begin.</p>
+      <Empty
+        icon="trades"
+        title="No trades yet"
+        actions={
+          <Button variant="primary" onClick={() => setJournal({ section: 'import' })}>
+            Import trades
+          </Button>
+        }
+      >
+        Import trades or connect an account to begin.
+      </Empty>
     </div>
   );
 }

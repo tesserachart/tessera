@@ -372,7 +372,7 @@ describe('the alert form', () => {
     fireEvent.change(within(form).getByRole('textbox', { name: 'Message' }), { target: { value: 'gamma flip' } });
     fireEvent.click(within(form).getByRole('checkbox', { name: 'Desktop' }));
     fireEvent.click(within(form).getByRole('button', { name: 'Bar close' }));
-    fireEvent.click(within(form).getByRole('button', { name: 'Create' }));
+    fireEvent.click(within(form).getByRole('button', { name: 'Create alert' }));
     expect(submit).toHaveBeenCalledTimes(1);
     const f = submit.mock.calls[0]![0] as AlertForm;
     expect(toCreateInput(f, NOW)).toMatchObject({

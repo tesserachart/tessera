@@ -3,12 +3,6 @@
   flex-direction: column;
   min-height: 100%;
 }
-.jd-empty {
-  margin: 0;
-  padding: var(--sp-4) var(--sp-5);
-  color: var(--t3);
-  font: 400 var(--fs-body) / var(--lh-body) var(--sans);
-}
 .jd-fig {
   display: flex;
   flex-direction: column;

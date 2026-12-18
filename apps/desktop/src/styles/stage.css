@@ -840,12 +840,18 @@
 }
 
 .desk-toasts {
+  position: relative;
+  z-index: var(--z-sticky);
   display: flex;
-  flex: 1;
+  flex: 1 1 0;
+  align-self: flex-end;
   align-items: center;
   gap: var(--sp-1);
   min-width: 0;
+  min-height: 100%;
   padding: 0 var(--sp-1) 0 var(--sp-3);
+  background: var(--ink);
+  box-shadow: 0 -1px 0 var(--line);
 }
 .desk-toasts > .tone {
   flex: none;
@@ -857,18 +863,19 @@
 .desk-notice-summary {
   display: flex;
   flex: 1;
+  align-self: stretch;
   align-items: center;
   gap: var(--sp-2);
   min-width: 0;
-  height: var(--hit);
+  min-height: var(--hit);
   color: var(--t2);
   text-align: left;
 }
 .desk-notice-text {
   flex: 1;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  min-width: 0;
+  line-height: calc(var(--control-h) / 2);
+  overflow-wrap: anywhere;
 }
 .desk-notice-count,
 .desk-notice-summary > .t-icon {

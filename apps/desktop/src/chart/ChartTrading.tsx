@@ -27,6 +27,7 @@ import {
   Tooltip,
   cx,
   formatPrice,
+  type ToastAction,
 } from '@tessera/ui';
 import {
   useEffect,
@@ -483,7 +484,7 @@ export function ChartTrading(props: ChartTradingProps) {
   const symbol = displaySymbol(instrument);
   const root = instrumentRoot(exec.instrument, exec.spec?.root ?? null);
   const snap = (p: number) => toTick(p, math.tick);
-  const noteKey = (r: ActionResult, retry?: () => void) =>
+  const noteKey = (r: ActionResult, retry?: ToastAction) =>
     noteOnChart({ layoutId, tileId }, r, { account: playing, ...(retry ? { retry } : {}) });
   const keyLive = () =>
     ticketSendOf({

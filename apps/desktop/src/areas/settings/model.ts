@@ -103,7 +103,7 @@ export const CATEGORIES: readonly CategoryDef[] = [
     id: 'data',
     label: 'Data',
     icon: 'data',
-    about: 'Saved trades, pulls of past days, what Tessera keeps and a backup.',
+    about: 'Saved trades, downloads of past days, what Tessera keeps and a backup.',
     keywords: ['storage', 'database', 'backup', 'export', 'disk', 'directory', 'ticks', 'trades', 'csv'],
   },
   {
@@ -801,7 +801,7 @@ export const SECTIONS: Readonly<Record<SettingsCategory, readonly SectionDef[]>>
         {
           id: 'data.savedKeep',
           title: 'Sessions kept per contract',
-          help: 'Older days are deleted, except a pull’s until you release it',
+          help: 'Older days are deleted, except a download’s until you release it',
           keywords: ['limit', 'prune', 'retention', 'delete'],
         },
         {
@@ -814,9 +814,9 @@ export const SECTIONS: Readonly<Record<SettingsCategory, readonly SectionDef[]>>
     },
     {
       id: 'data.pulls',
-      title: 'Pull a date range',
+      title: 'Download a date range',
       description: 'Newest day first. Days already saved are not asked for.',
-      keywords: ['download', 'backfill', 'history', 'range', 'ticks', 'rth'],
+      keywords: ['pull', 'backfill', 'history', 'range', 'ticks', 'rth'],
       rows: [
         {
           id: 'data.pullWeek',
@@ -826,9 +826,9 @@ export const SECTIONS: Readonly<Record<SettingsCategory, readonly SectionDef[]>>
         },
         {
           id: 'data.pullNew',
-          title: 'New pull',
+          title: 'New download',
           help: 'A root (NQ) follows the roll',
-          keywords: ['download', 'backfill'],
+          keywords: ['pull', 'backfill'],
         },
       ],
     },

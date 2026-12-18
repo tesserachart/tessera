@@ -128,7 +128,7 @@ try {
 
   await page.getByRole('button', { name: /^Settings/ }).first().click();
   await page.getByRole('button', { name: 'Data', exact: true }).click();
-  const form = page.getByRole('region', { name: 'Pull a date range' });
+  const form = page.getByRole('region', { name: 'Download a date range' });
   await form.getByRole('textbox', { name: 'Contract or root' }).fill(RANGE.instrument);
   await form.getByLabel('First day').fill(RANGE.from);
   await form.getByLabel('Last day').fill(RANGE.to);

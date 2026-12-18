@@ -357,7 +357,7 @@ function TradeListView({
   const colIds = cols.map((c) => c.id);
   const deleteButton = (
     <ConfirmButton
-      question={`Delete ${plural(deletable.length, 'trade')}?`}
+      question={`Move ${plural(deletable.length, 'trade')} to the trash?`}
       blocked={!deletable.length}
       describedBy={deleteReason ? reasonId : undefined}
       onConfirm={() => {
@@ -365,7 +365,7 @@ function TradeListView({
         setPicked(new Set());
       }}
     >
-      Delete{deletable.length && deletable.length < picked.size ? ` ${String(deletable.length)}` : ''}
+      Move{deletable.length && deletable.length < picked.size ? ` ${String(deletable.length)}` : ''} to trash
     </ConfirmButton>
   );
   return (

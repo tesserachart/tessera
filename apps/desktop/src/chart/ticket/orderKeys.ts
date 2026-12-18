@@ -1,5 +1,7 @@
 import type { Side } from '@tessera/protocol';
+import type { ToastAction } from '@tessera/ui';
 import { limitLockWords } from '../../accounts/limits.ts';
+import { AGAIN } from '../chartNotice.ts';
 import { ORDER_KEYS, type OrderKeyAction } from '../../shell/orderHotkeys.ts';
 import { gridPress, gridWord, type GridOrder } from '../../shell/ticket.ts';
 import { cancelWorking, flatten, reverse, submitOrder, type ActionResult } from '../../shell/tradeActions.ts';
@@ -18,7 +20,7 @@ import {
 } from './send.ts';
 import { chartMathOf } from './useTicketModel.ts';
 
-export type KeyReport = (r: ActionResult, retry?: () => void) => void;
+export type KeyReport = (r: ActionResult, retry?: ToastAction) => void;
 
 function labelOf(action: OrderKeyAction): string {
   return ORDER_KEYS.find((d) => d.action === action)?.label ?? action;
@@ -67,7 +69,9 @@ export function runOrderKey(action: OrderKeyAction, t: TicketSend | { why: strin
         return;
       }
       const go = () =>
-        void flatten(accountId, position?.instrument ?? t.instrument, t.symbol).then((r) => report(r, go));
+        void flatten(accountId, position?.instrument ?? t.instrument, t.symbol).then((r) =>
+          report(r, { label: AGAIN.flatten, run: go }),
+        );
       go();
       return;
     }
@@ -83,7 +87,10 @@ export function runOrderKey(action: OrderKeyAction, t: TicketSend | { why: strin
         });
         return;
       }
-      const go = () => void cancelWorking(accountId, t.instrument, t.symbol, selection).then((r) => report(r, go));
+      const go = () =>
+        void cancelWorking(accountId, t.instrument, t.symbol, selection).then((r) =>
+          report(r, { label: AGAIN.cancel, run: go }),
+        );
       go();
       return;
     }

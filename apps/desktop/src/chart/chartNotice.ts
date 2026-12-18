@@ -21,9 +21,16 @@ export function chartToasts(_chart: { layoutId: string; tileId: string }): Toast
   return deskToasts;
 }
 
+export const AGAIN = {
+  flatten: 'Flatten again',
+  cancel: 'Cancel orders again',
+  breakeven: 'Breakeven again',
+} as const;
+
 export interface NoteOptions {
   account?: string | null;
-  retry?: () => void;
+  retry?: ToastAction;
+  fallback?: string;
 }
 
 export function noteOnChart(
@@ -32,10 +39,10 @@ export function noteOnChart(
   opts: NoteOptions = {},
 ): void {
   const src: ActionResult = typeof r === 'string' ? { tone: 'ok', text: r } : r;
-  const words = noticeWords(src, opts.account ?? null);
+  const words = noticeWords(src, opts.account ?? null, opts.fallback);
   const action: ToastAction | null =
     src.tone === 'err' && opts.retry
-      ? { label: 'Retry', run: opts.retry }
+      ? opts.retry
       : src.approval
         ? { label: 'Show', run: () => void import('../analyst/review.ts').then((m) => m.revealApproval()) }
         : null;

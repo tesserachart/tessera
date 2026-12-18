@@ -6,7 +6,6 @@ import { runTool } from '../../app/tools.ts';
 
 export interface Unavailable {
   requires: LayerRequirement | null;
-  reason: string;
 }
 
 export function requirementWords(req: LayerRequirement | null): string {
@@ -14,11 +13,16 @@ export function requirementWords(req: LayerRequirement | null): string {
   return 'Not available here';
 }
 
+export function requirementTip(req: LayerRequirement | null): string {
+  if (req === 'footprint') return 'This chart’s connection doesn’t say which side each trade hit. Pick one that does.';
+  return 'This chart’s connection can’t draw it. Pick another in Connections.';
+}
+
 export function unavailableKinds(out: LayerKindsOutput): Map<string, Unavailable> {
   const m = new Map<string, Unavailable>();
   for (const k of out.kinds) {
     if (k.available || !k.drawn) continue;
-    m.set(k.kind, { requires: k.requires, reason: k.reason ?? '' });
+    m.set(k.kind, { requires: k.requires });
   }
   return m;
 }

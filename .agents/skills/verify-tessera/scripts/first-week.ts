@@ -217,7 +217,7 @@ try {
     expectThat((await page.getByText(OFFER).count()) === 0, 'main offers no history after the login');
     await page.keyboard.press('Control+,');
     await page.getByRole('button', { name: 'Data', exact: true }).click();
-    await page.getByRole('region', { name: 'Pull a date range' }).scrollIntoViewIfNeeded();
+    await page.getByRole('region', { name: 'Download a date range' }).scrollIntoViewIfNeeded();
     await settle(1_500);
     await shot('3-settings-data');
   } else {

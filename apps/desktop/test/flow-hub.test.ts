@@ -24,7 +24,7 @@ import { noteFrom, rowTicksOf } from '../src/chart/layers/orderflow/common.ts';
 import { orderFlowCommands, toggleKind } from '../src/chart/orderflowCommands.ts';
 import { askLabel, askQuestion } from '../src/chart/orderflowAsk.ts';
 import { isOrderFlow, withOrderFlow } from '../src/chart/templates/builtin.ts';
-import { requirementWords, unavailableKinds } from '../src/chart/settings/availability.ts';
+import { requirementTip, requirementWords, unavailableKinds } from '../src/chart/settings/availability.ts';
 import { BigTradeView, LOWER_AFTER_MS, type BigTradeFilter } from '../src/market/flow/bigTrades.ts';
 import { Lifetime, READ_AGAIN_MS } from '../src/app/lifetime.ts';
 import { FlowHub, Refill, wholeAnswer, type InstrumentFlow } from '../src/market/flow/hub.ts';
@@ -3372,6 +3372,10 @@ describe('order-flow legend and menus', () => {
     expect([...m.keys()]).toEqual(['footprint']);
     expect(requirementWords(m.get('footprint')!.requires)).toBe('Needs trades with aggressor');
     expect(requirementWords(null)).toBe('Not available here');
+    expect(requirementTip('footprint')).toBe(
+      'This chart’s connection doesn’t say which side each trade hit. Pick one that does.',
+    );
+    expect(requirementTip('footprint')).not.toMatch(/footprint data|does not offer/);
   });
 });
 

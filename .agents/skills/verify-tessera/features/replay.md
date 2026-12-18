@@ -18,7 +18,7 @@ A chart can play back any day of trades saved on this machine, from disk, throug
 
 ## Driving it
 
-- **Saved days.** The sim's tick store starts empty, and the mock market keeps its own history, so a chart never saves a day on the frozen clock. Pull some first (`saved-trades.md`): Settings › Data › Pull a date range, `NQ`, 2026-09-28 to 2026-10-01, RTH, Pull (or `runtime.ts <port> market.pull_trades '{"instrument":"NQ","from":"2026-09-28","to":"2026-10-01","scope":"rth"}'`). `runtime.ts <port> market.list_replay_days '{}'` lists them.
+- **Saved days.** The sim's tick store starts empty, and the mock market keeps its own history, so a chart never saves a day on the frozen clock. Download some first (`saved-trades.md`): Settings › Data › Download a date range, `NQ`, 2026-09-28 to 2026-10-01, RTH, Download trades (or `runtime.ts <port> market.pull_trades '{"instrument":"NQ","from":"2026-09-28","to":"2026-10-01","scope":"rth"}'`). `runtime.ts <port> market.list_replay_days '{}'` lists them.
 - **Play.** Pick `Thu, 1 Oct 2026`. The tab reads `NQ Z6 replay 5m`, `toolbar "Replay"` shows `09:30:00` (the cash open) and `button "Pause"`. Tap `button "60 times"`; the clock runs a minute a second.
 - **History.** Before picking the day, open `NQ Z6` at 15m and wait about 15 s so its bars are stored. Pick `Thu, 1 Oct 2026`: the replay opens at `09:30:00` with the days before it and the night session drawn, and `market.get_candles` on the replay id returns no bar at or after its `cursor`. A sim whose chart never loaded NQ Z6 shows `No saved bars before the replay`.
 - **Jump.** `type` `11:00` into `textbox "Jump to a time"`, `press` Enter. The clock reads `11:01:00` a second later and the ticket's note names `NQZ6-R2`.

@@ -56,8 +56,11 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.t-shell-footer > .t-annun-slot:has(+ .desk-toasts) {
+  flex: 0 1 auto;
+  max-width: 50%;
+}
 .t-shell-footer .t-annun-slot + .desk-toasts {
-  flex: 2 1 0;
   border-left: 1px solid var(--line);
 }
 .t-shell-body > .t-palette-v5 {

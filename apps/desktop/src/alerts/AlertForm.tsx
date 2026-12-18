@@ -285,7 +285,7 @@ export function AlertFormView({
           Cancel
         </Button>
         <Button size="s" variant="primary" type="submit" disabled={busy}>
-          {f.id ? 'Save' : 'Create'}
+          {f.id ? 'Save' : 'Create alert'}
         </Button>
       </FormActions>
     </form>

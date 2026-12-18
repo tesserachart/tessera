@@ -60,14 +60,14 @@ export function pullStateWords(p: PullSummary): string {
       : `Waiting for ${p.current.waitingFor} to connect`;
   }
   const pct = p.current.pieces ? Math.floor((p.current.piecesDone / p.current.pieces) * 100) : 0;
-  return `Fetching ${dayWords(p.current.date)} · ${String(pct)}%`;
+  return `Downloading ${dayWords(p.current.date)} · ${String(pct)}%`;
 }
 
 export function progressWords(p: PullSummary): string {
   const g = p.progress;
   const done = g.days - g.waiting;
   const out = [`${count(done)} of ${plural(g.days, 'day')}`];
-  if (g.saved) out.push(`${count(g.saved)} fetched`);
+  if (g.saved) out.push(`${count(g.saved)} downloaded`);
   if (g.alreadySaved) out.push(`${count(g.alreadySaved)} already saved`);
   if (g.continuous) out.push(`${count(g.continuous)} from the continuous series`);
   if (g.noTrades) out.push(`${count(g.noTrades)} without trades`);

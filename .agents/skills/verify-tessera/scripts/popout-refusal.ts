@@ -106,9 +106,9 @@ try {
     failures.push(`the pop-out does not show Paper's refusal: "${popSays}"`);
   if (/No live price for NQZ6/.test(mainSays))
     failures.push(`the main window shows the pop-out's refusal too: "${mainSays}"`);
-  const retry = pop.getByRole('contentinfo', { name: 'Notices' }).getByRole('button', { name: 'Retry', exact: true });
+  const retry = pop.getByRole('contentinfo', { name: 'Notices' }).getByRole('button', { name: 'Flatten again', exact: true });
   if (!(await retry.isVisible({ timeout: 1_000 }).catch(() => false)))
-    failures.push('the pop-out shows no Retry for Flat');
+    failures.push('the pop-out shows no Flatten again for Flat');
 
   process.kill(pid, 'SIGUSR2');
   report('back: the mock market is up (SIGUSR2)');
@@ -119,8 +119,8 @@ try {
   );
   if (await retry.isVisible({ timeout: 1_000 }).catch(() => false)) {
     await retry.click({ timeout: 30_000 });
-    await until(async () => (await held()).length === 0, 30_000, 'Retry in the pop-out flattens the long');
-    report(`back: Retry in the pop-out; position ${(await held()).join(', ') || 'flat'}`);
+    await until(async () => (await held()).length === 0, 30_000, 'Flatten again in the pop-out flattens the long');
+    report(`back: Flatten again in the pop-out; position ${(await held()).join(', ') || 'flat'}`);
     report(`back: pop-out notices "${await footer(pop, 'Notices')}"`);
   }
   await pop.waitForTimeout(1_000);

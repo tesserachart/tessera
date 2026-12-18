@@ -18,6 +18,7 @@ import { editAlert } from '../alerts/formStore.ts';
 import { draggable, markPrice, markersOn, useAlerts } from '../alerts/store.ts';
 import { priceWords } from '../alerts/words.ts';
 import { noteOnChart } from './chartNotice.ts';
+import { NOT_DONE } from '../shell/noticeWords.ts';
 import { SETTLE_MS } from '../app/settle.ts';
 import { revealTile } from '../workspace/dock/open.ts';
 
@@ -129,7 +130,7 @@ export function ChartAlerts({
     const sending = { ...drag, sending: true };
     setDrag(sending);
     void moveAlert(a.id, Number(drag.price.toFixed(decimals))).then((why) => {
-      if (why) noteOnChart(target, { tone: 'err', text: why });
+      if (why) noteOnChart(target, { tone: 'err', text: why }, { fallback: NOT_DONE });
       const next = why ? null : { ...sending, settleUntil: Date.now() + SETTLE_MS };
       setDrag((cur) => (cur === sending ? next : cur));
     });
@@ -137,7 +138,7 @@ export function ChartAlerts({
 
   const said = (go: Promise<string | null>) =>
     void go.then((why) => {
-      if (why) noteOnChart(target, { tone: 'err', text: why });
+      if (why) noteOnChart(target, { tone: 'err', text: why }, { fallback: NOT_DONE });
     });
 
   return (

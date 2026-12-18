@@ -5,7 +5,7 @@ import { customRef, useCustomIndicators } from '../../indicators/custom.ts';
 import { focusPastClosingMenu } from '../focus.ts';
 import { openConnections } from '../../accounts/navigate.ts';
 import { addCustomToChart, addToChart } from './actions.ts';
-import { requirementWords, useUnavailableKinds } from './availability.ts';
+import { requirementTip, requirementWords, useUnavailableKinds } from './availability.ts';
 import { catalogGroups, searchIndicators } from './catalog.ts';
 import { isChart, useIndicatorUi, type ChartRef, closeAdd } from './store.ts';
 
@@ -85,7 +85,7 @@ function AddIndicatorPanel({ chart, layers }: { chart: ChartRef; layers: readonl
           role="option"
           aria-selected={i === index}
           aria-disabled="true"
-          title={why.reason || undefined}
+          title={requirementTip(why.requires)}
           className={cx('ind-add-row', 'is-unavailable', i === index && 'is-on')}
           onPointerMove={() => setSel(i)}
           onPointerDown={(e) => e.preventDefault()}

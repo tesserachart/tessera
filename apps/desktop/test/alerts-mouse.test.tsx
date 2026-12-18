@@ -96,7 +96,7 @@ describe('an alert, by mouse', () => {
         <AlertFormHost />
       </TestRuntime>,
     );
-    expect(screen.getByRole('button', { name: 'Create' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Create alert' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Delete' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Pause' })).toBeNull();
   });

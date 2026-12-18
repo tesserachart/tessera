@@ -148,7 +148,7 @@ export function SavedTradesSections({ dataDir }: { dataDir: string | null }) {
           <SettingsRow
             key={`pulled:${p.source}`}
             data-setting={`data.pulled.${p.source}`}
-            label="History pulled"
+            label="History downloaded"
             help={`${p.source} · what its history service sent, counted on this computer`}
           >
             <Fact>
@@ -229,7 +229,7 @@ export function SavedTradesSections({ dataDir }: { dataDir: string | null }) {
             />
             <Segmented label="Hours" options={SCOPE_OPTIONS} value={form.scope} onChange={(scope) => set({ scope })} />
             <Button size="s" variant="primary" disabled={start.busy} onClick={pull}>
-              {start.busy ? 'Starting…' : 'Pull'}
+              {start.busy ? 'Starting…' : 'Download trades'}
             </Button>
           </span>
         </Row>
