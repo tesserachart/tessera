@@ -67,6 +67,16 @@
 .tk-acct[data-state='open'] {
   background: var(--raise);
 }
+.tk-acct .who {
+  display: flex;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  justify-content: flex-end;
+  column-gap: var(--sp-1-5);
+  min-width: 0;
+  height: 1lh;
+  overflow: hidden;
+}
 .tk-acct .nm {
   min-width: 0;
   overflow: hidden;
@@ -100,16 +110,6 @@
 }
 .tk-head .tk-connect {
   margin-left: auto;
-}
-.tk-head:has(.tk-charted) .tk-acct .nm {
-  flex: none;
-  max-width: 14ch;
-}
-.tk-head:has(.tk-charted) .tk-acct .nl {
-  flex: 0 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .t-menu.tk-acct-pop {
@@ -227,11 +227,19 @@
   grid-template-columns: minmax(0, 1fr) calc(var(--sp-12) + var(--sp-2)) minmax(0, 1fr);
 }
 .tk-grid-row.is-exits {
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  display: flex;
+  flex-wrap: wrap;
   margin-top: var(--sp-1);
 }
-.tk-grid-row.is-exits .tk-exit {
-  padding: 0 var(--sp-1);
+.tk-exit-pair {
+  display: flex;
+  flex: 1 1 0;
+  gap: var(--sp-1);
+  min-width: max-content;
+}
+.tk-exit-pair > .tk-hit {
+  flex: 1 1 0;
+  min-width: max-content;
 }
 .tk-hit {
   display: flex;
@@ -246,7 +254,7 @@
   gap: var(--sp-1-5);
   min-width: 0;
   height: var(--control-h-s);
-  padding: 0 var(--sp-2);
+  padding: 0 var(--sp-1);
   overflow: hidden;
   white-space: nowrap;
   border: 1px solid transparent;
@@ -256,6 +264,14 @@
     background-color var(--dur-hover) linear,
     border-color var(--dur-hover) linear,
     color var(--dur-hover) linear;
+}
+.tk-order {
+  flex-wrap: wrap;
+  align-content: center;
+  row-gap: 0;
+  white-space: normal;
+  text-align: center;
+  text-wrap: balance;
 }
 .tk-order[data-side='buy'] {
   background: color-mix(in oklab, var(--up) 13%, var(--ink-2));
@@ -584,6 +600,14 @@
 @container tk (max-width: 299px) {
   .tk-presets {
     display: none;
+  }
+  .tk-grid-row[data-order='stop_limit'] {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+  .tk-grid-row[data-order='stop_limit'] > .tk-hit:has(> .tk-offset) {
+    grid-area: 2 / 1 / 3 / -1;
+    justify-self: center;
+    width: calc(var(--sp-12) + var(--sp-2));
   }
   .tk-order,
   .tk-exit {

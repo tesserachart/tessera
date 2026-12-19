@@ -79,39 +79,43 @@ export function OrderGrid({ m, tileId }: { m: TicketModel; tileId: string }) {
         </div>
       ))}
       <div className="tk-grid-row is-exits">
-        <ExitButton
-          label="Cancel"
-          action="cancelHere"
-          tip={m.cancelTip}
-          shortcut={shortcutOf('cancelAll')}
-          disabled={m.cancelOff}
-          onPress={exit}
-        />
-        <ExitButton
-          label="Breakeven"
-          action="breakevenHere"
-          tip={m.beTip}
-          shortcut={BREAKEVEN_KEY}
-          disabled={m.beOff}
-          onPress={exit}
-        />
-        <ExitButton
-          label="Reverse"
-          action="reverseHere"
-          tip={m.revTip}
-          shortcut={shortcutOf('reverse')}
-          disabled={m.revOff}
-          onPress={exit}
-        />
-        <ExitButton
-          label="Flatten"
-          action="flattenHere"
-          tip={m.flatTip}
-          shortcut={shortcutOf('flatten')}
-          disabled={m.flatOff}
-          primary={m.position.qty !== 0}
-          onPress={exit}
-        />
+        <div className="tk-exit-pair">
+          <ExitButton
+            label="Cancel"
+            action="cancelHere"
+            tip={m.cancelTip}
+            shortcut={shortcutOf('cancelAll')}
+            disabled={m.cancelOff}
+            onPress={exit}
+          />
+          <ExitButton
+            label="Breakeven"
+            action="breakevenHere"
+            tip={m.beTip}
+            shortcut={BREAKEVEN_KEY}
+            disabled={m.beOff}
+            onPress={exit}
+          />
+        </div>
+        <div className="tk-exit-pair">
+          <ExitButton
+            label="Reverse"
+            action="reverseHere"
+            tip={m.revTip}
+            shortcut={shortcutOf('reverse')}
+            disabled={m.revOff}
+            onPress={exit}
+          />
+          <ExitButton
+            label="Flatten"
+            action="flattenHere"
+            tip={m.flatTip}
+            shortcut={shortcutOf('flatten')}
+            disabled={m.flatOff}
+            primary={m.position.qty !== 0}
+            onPress={exit}
+          />
+        </div>
       </div>
     </div>
   );

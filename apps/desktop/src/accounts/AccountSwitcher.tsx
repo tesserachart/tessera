@@ -57,15 +57,18 @@ export function AccountSwitcher({
               disabled={disabled}
               aria-label={`Account: ${name}, ${locked ?? formatMoney(current.summary.netLiq)}`}
             >
-              <span className="nm">{name}</span>
+              <span className="who">
+                <span className="nm">{name}</span>
+                {locked || compact ? null : (
+                  <span className={cx('nl', PRICE_TEXT)}>{formatMoney(current.summary.netLiq)}</span>
+                )}
+              </span>
               {locked ? (
                 <span className="lk">
                   <Icon name="lock" className="lk-i" />
                   {locked}
                 </span>
-              ) : compact ? null : (
-                <span className={cx('nl', PRICE_TEXT)}>{formatMoney(current.summary.netLiq)}</span>
-              )}
+              ) : null}
               <Icon name="chevron-down" className="chev" />
             </button>
           </MenuTrigger>

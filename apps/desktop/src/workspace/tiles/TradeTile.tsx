@@ -9,6 +9,8 @@ import { registerTile } from './registry.ts';
 import { TicketSample } from './TicketSample.tsx';
 import { useTradeChart } from './trade.ts';
 
+export const TICKET_MIN_WIDTH = 240;
+
 export function TradeTile(_props: IDockviewPanelProps) {
   const chart = useTradeChart();
   const layoutKnown = useContext(LayoutKnownContext);
@@ -37,4 +39,5 @@ registerTile({
   shortcut: TRADE_KEY,
   order: 0,
   room: 248,
+  minWidth: TICKET_MIN_WIDTH,
 });

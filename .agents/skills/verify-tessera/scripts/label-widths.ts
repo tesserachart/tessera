@@ -16,6 +16,7 @@ mkdirSync(dir, { recursive: true });
 const WINDOW_MIN = { width: 1100, height: 680 };
 const TICKET_SHOTS = [280, 240, 200];
 const RIGHT_COLUMN_FOLD = 320;
+const TICKET_FLOOR = 240;
 
 const data = mkdtempSync(join(tmpdir(), 'tessera-labels-'));
 const bin = binArg ?? resolveRuntimeBinary(repo, { quiet: true, target: TEST_RUNTIME }).path;
@@ -69,6 +70,7 @@ interface Fault {
   text: string;
   fault: 'clipped' | 'wrapped';
   width: number;
+  hint?: boolean;
 }
 
 async function faults(page: Page, where: string, selector: string, width: number): Promise<Fault[]> {
@@ -112,6 +114,68 @@ async function faults(page: Page, where: string, selector: string, width: number
     },
     { where, selector, width },
   );
+}
+
+async function ticketCuts(page: Page, width: number): Promise<Fault[]> {
+  return page.evaluate((width) => {
+    const tk = document.querySelector('.tk');
+    if (!tk) return [];
+    const found = new Map<
+      string,
+      { where: string; text: string; fault: 'clipped' | 'wrapped'; width: number; hint: boolean }
+    >();
+    const part = (el: Element) =>
+      el.closest('.tk-exit')
+        ? 'exit'
+        : el.closest('.tk-head')
+          ? 'header'
+          : el.closest('.tk-grid')
+            ? 'order'
+            : el.closest('.tk-bracket')
+              ? 'bracket'
+              : el.closest('.tk-trade')
+                ? 'working'
+                : 'read-out';
+    const walk = document.createTreeWalker(tk, NodeFilter.SHOW_TEXT);
+    for (let n = walk.nextNode(); n; n = walk.nextNode()) {
+      const text = n.parentElement ? `${(n.textContent ?? '').trim()} (${part(n.parentElement)})` : '';
+      const el = n.parentElement;
+      if (!n.textContent?.trim() || !el || !el.getClientRects().length || getComputedStyle(el).visibility === 'hidden') continue;
+      const range = document.createRange();
+      range.selectNodeContents(n);
+      const span = range.getBoundingClientRect();
+      if (span.width <= 0) continue;
+      for (let box: HTMLElement | null = el; box && box !== tk; box = box.parentElement) {
+        const cs = getComputedStyle(box);
+        if (cs.overflowX === 'visible') continue;
+        const b = box.getBoundingClientRect();
+        const left = b.left + Number.parseFloat(cs.borderLeftWidth) + Number.parseFloat(cs.paddingLeft);
+        const right = b.right - Number.parseFloat(cs.borderRightWidth) - Number.parseFloat(cs.paddingRight);
+        const top = b.top + Number.parseFloat(cs.borderTopWidth);
+        const bottom = b.bottom - Number.parseFloat(cs.borderBottomWidth);
+        const outside = span.top >= bottom - 2 || span.bottom <= top + 2 || span.left >= right - 0.5 || span.right <= left + 0.5;
+        if (outside) break;
+        const button = box.matches('.tk-order, .tk-exit');
+        if (span.left < left - 0.5 || span.right > right + 0.5 || (button && (span.top < top - 0.5 || span.bottom > bottom + 0.5))) {
+          found.set(text, { where: 'held ticket', text, fault: 'clipped', width, hint: !!el.closest('.help') });
+          break;
+        }
+      }
+    }
+    for (const button of tk.querySelectorAll<HTMLElement>('.tk-order, .tk-exit')) {
+      const range = document.createRange();
+      range.selectNodeContents(button);
+      const rects = [...range.getClientRects()].filter((r) => r.width > 0);
+      const mid = (r: DOMRect) => r.top + r.height / 2;
+      const wraps = rects.some((a) => rects.some((b) => Math.abs(mid(a) - mid(b)) > Math.min(a.height, b.height) / 2));
+      const shown = [...button.querySelectorAll('*')].filter((c) => !c.children.length && c.getClientRects().length);
+      const text = `${(shown.length ? shown.map((c) => c.textContent).join(' ') : (button.textContent ?? '')).trim()} (${part(button)})`;
+      if (wraps && !found.has(text)) {
+        found.set(text, { where: 'held ticket', text, fault: 'wrapped', width, hint: false });
+      }
+    }
+    return [...found.values()];
+  }, width);
 }
 
 async function settle(page: Page, ms = 400) {
@@ -160,6 +224,15 @@ try {
   const ticket = page.getByRole('region', { name: /^Ticket: / });
   await ticket.locator('.tk-exit').first().waitFor({ timeout: 120_000 });
   await settle(page, 1_500);
+  await ticket.getByRole('switch', { name: 'Bracket' }).click();
+  const fold = ticket.locator('.tk-bracket .tk-fold').first();
+  if ((await fold.getAttribute('aria-expanded')) !== 'true') await fold.click();
+  await ticket.locator('.tk-more').click();
+  for (const rule of ['Breakeven', 'Trailing']) {
+    if (!(await ticket.getByRole('checkbox', { name: rule }).isChecked())) {
+      await ticket.locator('.tk-rule').getByText(rule, { exact: true }).click();
+    }
+  }
   await ticket.getByRole('button', { name: 'Buy market', exact: true }).click({ timeout: 120_000 });
   await ticket.locator('.tk-exit.is-primary:not(:disabled)').waitFor({ timeout: 30_000 });
   await settle(page, 600);
@@ -168,11 +241,13 @@ try {
     const tk = await ticketWidth(page);
     const row = await ticket.locator('.tk-grid-row.is-exits').boundingBox();
     if (!row) throw new Error('no exit row');
-    report.faults.push(...(await faults(page, name, '.tk-exit', width)));
-    const top = Math.max(tk.y, row.y - 120);
+    if (width >= TICKET_FLOOR) {
+      const cuts = await ticketCuts(page, width);
+      report.faults.push(...cuts.filter((f) => f.fault === 'clipped' && !f.hint).map((f) => ({ ...f, where: name })));
+    }
     await page.screenshot({
       path: join(dir, `${label}-${name}.png`),
-      clip: { x: tk.x, y: top, width: tk.width, height: row.y + row.height + 10 - top },
+      clip: { x: tk.x, y: tk.y, width: tk.width, height: row.y + row.height + 10 - tk.y },
     });
   };
 
@@ -185,18 +260,20 @@ try {
   report.ticket.columnNarrowest = narrowest;
   await shootTicket(`ticket-column-${String(narrowest)}`, narrowest);
 
-  const firstClip: Record<string, number> = {};
+  const firstCut: Record<string, number> = {};
   for (let w = narrowest - (narrowest % 2); w >= 100; w -= 2) {
     await page.evaluate((px) => {
       const tk = document.querySelector<HTMLElement>('.tk');
       if (tk) Object.assign(tk.style, { flex: 'none', width: `${String(px)}px` });
     }, w);
     await page.waitForTimeout(30);
-    for (const f of await faults(page, 'held ticket', '.tk-exit', w)) firstClip[f.text] ??= w;
+    for (const f of await ticketCuts(page, w)) {
+      firstCut[`${f.text} first ${f.fault === 'clipped' ? 'clips' : 'wraps'} at`] ??= w;
+      if (w >= TICKET_FLOOR && f.fault === 'clipped' && !f.hint) report.faults.push(f);
+    }
     if (TICKET_SHOTS.includes(w)) await shootTicket(`ticket-held-${String(w)}`, w);
   }
-  for (const [word, w] of Object.entries(firstClip)) report.ticket[`${word} first clips at`] = w;
-  report.faults = report.faults.filter((f) => !f.where.startsWith('ticket-held'));
+  Object.assign(report.ticket, firstCut);
 
   const journalPages = [
     { name: 'dashboard', view: { section: 'overview', range: 'all', account: 'all' }, root: '.jd-cal, .jr-page' },

@@ -9,7 +9,10 @@ const ACCOUNT = SAMPLE_ACCOUNTS[0]!;
 const POSITION: PositionReadout = { words: 'Long 2 @ 21,480.25', qty: 2, pnl: 450, instrument: 'NQZ6.CME' };
 const FRESH = { position: null, prices: null };
 const PRESETS = ['1', '2', '5', '10'].map((q) => ({ value: q, label: q }));
-const EXITS = ['Cancel', 'Breakeven', 'Reverse', 'Flatten'];
+const EXIT_PAIRS = [
+  ['Cancel', 'Breakeven'],
+  ['Reverse', 'Flatten'],
+];
 const TOUCH = '00,000.00';
 
 const leaveTicket = () => undefined;
@@ -39,8 +42,10 @@ export function TicketSample() {
       <header className="tk-head">
         <b className="tk-sym">NQ Z6</b>
         <button type="button" className="tk-acct">
-          <span className="nm">{ACCOUNT.account.displayName}</span>
-          <span className={cx('nl', PRICE_TEXT)}>{formatMoney(ACCOUNT.summary.netLiq)}</span>
+          <span className="who">
+            <span className="nm">{ACCOUNT.account.displayName}</span>
+            <span className={cx('nl', PRICE_TEXT)}>{formatMoney(ACCOUNT.summary.netLiq)}</span>
+          </span>
           <Icon name="chevron-down" className="chev" />
         </button>
       </header>
@@ -83,12 +88,16 @@ export function TicketSample() {
               </div>
             ))}
             <div className="tk-grid-row is-exits">
-              {EXITS.map((word) => (
-                <span key={word} className="tk-hit">
-                  <button type="button" className={cx('tk-exit', word === 'Flatten' && 'is-primary')}>
-                    {word}
-                  </button>
-                </span>
+              {EXIT_PAIRS.map((pair) => (
+                <div key={pair.join()} className="tk-exit-pair">
+                  {pair.map((word) => (
+                    <span key={word} className="tk-hit">
+                      <button type="button" className={cx('tk-exit', word === 'Flatten' && 'is-primary')}>
+                        {word}
+                      </button>
+                    </span>
+                  ))}
+                </div>
               ))}
             </div>
           </div>
