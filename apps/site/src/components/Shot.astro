@@ -16,6 +16,7 @@ interface Props {
   where: string;
   caption: string;
   end?: boolean;
+  onPhone?: 'picture' | 'caption';
 }
 
 const {
@@ -31,13 +32,18 @@ const {
   where,
   caption,
   end = false,
+  onPhone = 'picture',
 } = Astro.props;
+const captionOnly = onPhone === 'caption';
 const phoneSet = phone ? await getImage({ src: phone, widths: widthsUpTo(phone, [480, 720]) }) : undefined;
-const fullSize = shrinksSomewhere(width, phoneWidth) ? await getImage({ src: shot }) : undefined;
+const fullSize = captionOnly || shrinksSomewhere(width, phoneWidth) ? await getImage({ src: shot }) : undefined;
 const MAP_WIDTH = 240;
 ---
 
-<figure class:list={['shot', { end }]} style={`--w:${String(width)}px;--pw:${String(phoneWidth)}px`}>
+<figure
+  class:list={['shot', { end, 'caption-only': captionOnly }]}
+  style={`--w:${String(width)}px;--pw:${String(phoneWidth)}px`}
+>
   <picture>
     {phone && phoneSet && (
       <source
@@ -138,6 +144,9 @@ const MAP_WIDTH = 240;
     display: none;
   }
   @media (max-width: 699px) {
+    .shot.caption-only picture {
+      display: none;
+    }
     .box.desk {
       display: none;
     }
