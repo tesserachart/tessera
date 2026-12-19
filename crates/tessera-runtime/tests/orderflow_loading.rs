@@ -299,6 +299,17 @@ async fn a_desk_showing_big_trades_saves_the_auto_sessions_once_signed_in_with_n
     .await;
     let inv = h.state.invoker.clone();
     connect(&inv).await;
+    settle(
+        "the default chart opens on the login",
+        || {
+            h.state
+                .layouts
+                .get(Some("default"))
+                .is_ok_and(|l| l.charts.contains_key("chart-1"))
+        },
+        |placed| *placed,
+    )
+    .await;
     let chart = json!({"layoutId": "default", "tileId": "chart-1"});
     let with = |more: Value| {
         let mut input = chart.clone();
