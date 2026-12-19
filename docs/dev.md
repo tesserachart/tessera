@@ -204,7 +204,11 @@ typecheck, eslint, knip, vitest, perf, cargo-test, shell and smoke. `e2e-agent` 
   picture that new data changes is a refine. `--setup order-flow-5m` measures NQ 5m with VWAP, the volume profile, Delta
   and CVD and the footprint against its own baseline; `--setup rollover-5m` opens the same chart four and a half minutes
   after the 23:00 UTC daily open, with the feed silent on the volume-profile minutes of the trade date in progress and
-  each tick reply stopped at 10,000 prints; `--trace` prints each study's loading words as they change;
+  each tick reply stopped at 10,000 prints; `--setup live-desk-5m` opens NQ 5m with VWAP, the 5-day composite volume
+  profile, the 3:1 footprint, big trades and CVD with the same two quirks, at the time of day the clock stands at;
+  `--instrument` and `--now` open another contract or instant, `--clock-runs` starts the clock there and streams live
+  prints, and `--switch-from 1m` opens the chart on another timeframe and switches it after `--switch-after` seconds;
+  `--trace` prints each study's loading words as they change;
   `--scenes cold,reload,warm,next-day` adds `reload` (the cold page reloaded, the runtime still running) and `next-day`
   (a fresh directory where the desk was open the evening before, after that session closed, until it settled, then the
   runtime started again on the next day); `warm` and `next-day` open the saved desk as it was; `--scenes cold,warm,added`
@@ -334,6 +338,7 @@ The sim's knobs:
 | `TESSERA_TEST_REPLY_STOP=<n>`                     | With `MARKET=rithmic`, each tick reply stops at `n` prints.                                       |
 | `TESSERA_TEST_TRADES=replay`                      | No trade history; prints replay on request, as on Rithmic.                                        |
 | `TESSERA_TEST_NOW=<RFC 3339>`                     | Freeze the clock at that instant.                                                                 |
+| `TESSERA_TEST_CLOCK=running`                      | Run the clock on from `NOW` (or the mock's frozen instant), streaming live ticks.                 |
 | `TESSERA_TEST_STORED=<start>/<end>,…`             | Store the mock's prints of these spans before serving.                                            |
 | `TESSERA_TEST_REPLAY=refuse`                      | Refuse every tick replay.                                                                         |
 | `TESSERA_TEST_EXPIRED=unlisted`                   | The mock no longer lists its expired contracts, as on Rithmic (their prints are still refused).   |

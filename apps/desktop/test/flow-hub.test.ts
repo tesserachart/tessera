@@ -1910,6 +1910,34 @@ describe('big trades as charts read them', () => {
     release();
   });
 
+  it('counts a day whose prints are still being fetched as a session, so a cold walk asks only its days to load', async () => {
+    const rt = fakeRuntime({
+      answers: {
+        'market.get_big_trades': (input) => {
+          const span = input as { from: number; to: number };
+          return bigTradesOutput({ filling: true, orders: 0, gaps: [{ from: span.from, to: span.to }] });
+        },
+      },
+    });
+    const hub = new FlowHub({ now: () => T0 }, { keepMs: 0 });
+    const { flow, release } = hub.acquire('ES', 0.25, 2);
+    const big = bigTrades(flow, size(5), TESSERA_GROUPING, 2);
+    await vi.waitFor(() => expect(rt.toolCalls('market.get_big_trades').length).toBeGreaterThanOrEqual(2));
+    await quiet();
+    const spans = new Set(
+      rt.toolCalls('market.get_big_trades').map((c) => {
+        const span = c.input as { from: number; to: number };
+        return `${String(span.from)}-${String(span.to)}`;
+      }),
+    );
+    expect([...spans]).toEqual([
+      `${String(ns(T0 - DAY))}-${String(ns(T0))}`,
+      `${String(ns(T0 - 2 * DAY))}-${String(ns(T0 - DAY))}`,
+    ]);
+    big.release();
+    release();
+  });
+
   it('gives up after twice its ten days to load in calendar days when no day has prints', async () => {
     const rt = fakeRuntime({ answers: { 'market.get_big_trades': () => bigTradesOutput() } });
     const hub = new FlowHub({ now: () => T0 }, { keepMs: 0 });

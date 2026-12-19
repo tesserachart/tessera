@@ -18,6 +18,10 @@ fn busy() -> bool {
     std::env::var("TESSERA_TEST_MARKET").is_ok_and(|v| v == "busy")
 }
 
+fn clock_runs() -> bool {
+    std::env::var("TESSERA_TEST_CLOCK").is_ok_and(|v| v == "running")
+}
+
 fn rithmic_serves_mock() -> bool {
     std::env::var("TESSERA_TEST_MARKET").is_ok_and(|v| v == "rithmic")
 }
@@ -139,6 +143,11 @@ fn main() -> ExitCode {
         Arc::new(ShiftedClock::starting_at(
             Timestamp::parse(BUSY_AT).expect("BUSY_AT is RFC 3339"),
         ))
+    } else if clock_runs() {
+        let at = frozen_at().unwrap_or_else(|| {
+            Timestamp::parse(tessera_testkit::FROZEN_AT).expect("FROZEN_AT is RFC 3339")
+        });
+        Arc::new(ShiftedClock::starting_at(at))
     } else {
         frozen_at().map_or_else(frozen_clock, |at| -> SharedClock {
             Arc::new(ManualClock::new(at))
@@ -148,6 +157,8 @@ fn main() -> ExitCode {
         modules: || {
             let fakes = if busy() {
                 Fakes::busy()
+            } else if clock_runs() {
+                Fakes::default()
             } else {
                 Fakes::still(20)
             };

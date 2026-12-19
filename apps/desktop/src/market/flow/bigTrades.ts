@@ -91,6 +91,10 @@ function liveTier(answered: AnsweredRule, e: LiveEvent): BigTradeTier | null {
   return floors ? tierOf(answered.cuts, e.size) : null;
 }
 
+function holdsOrFetchesPrints(out: BigTradesOutput): boolean {
+  return out.orders > 0 || (out.filling && out.gaps.length > 0);
+}
+
 function untiered(t: BigTrade): BigTrade {
   return { ...t, tier: null, outcome: null };
 }
@@ -821,7 +825,7 @@ export class BigTradeFeed {
     const oldest = out.trades[0];
     const answered = out.count > out.trades.length && oldest ? normalizeEpochMs(oldest.t) : from;
     this.held = cover(this.held, answered, to, span.minSize);
-    if (span.kind !== 'band' && pass === 'first') this.advance(span, answered, out.orders > 0);
+    if (span.kind !== 'band' && pass === 'first') this.advance(span, answered, holdsOrFetchesPrints(out));
     this.error = null;
     if (out.filling) this.pending.add(spanKey(span));
     else this.pending.delete(spanKey(span));

@@ -44,6 +44,23 @@ const SCENES = {
     layers: kinds('vwap', 'volume_profile', 'delta', 'footprint', 'big_trades'),
     baseline: 'load-baseline.big-trades-5m.json',
   },
+  'live-desk-5m': {
+    tf: '5m',
+    template: null,
+    layers: [
+      { kind: 'vwap' },
+      {
+        kind: 'volume_profile',
+        params: { inputs: { period: 'composite', compositePeriod: 'session', length: 5 } },
+      },
+      { kind: 'footprint', params: { inputs: { ratio: 3 } } },
+      { kind: 'big_trades' },
+      { kind: 'delta' },
+    ],
+    baseline: 'load-baseline.live-desk-5m.json',
+    vpLabel: 'VP 5 days',
+    quirks: { minutesToday: 'silent', replyStop: 10_000 },
+  },
   'composite-5m': {
     tf: '5m',
     template: null,
@@ -83,6 +100,11 @@ const { values: args } = parseArgs({
     trace: { type: 'boolean' },
     'open-after': { type: 'string', default: '60' },
     feed: { type: 'string' },
+    'switch-from': { type: 'string' },
+    'switch-after': { type: 'string', default: '11' },
+    instrument: { type: 'string', default: 'NQ' },
+    now: { type: 'string' },
+    'clock-runs': { type: 'boolean', default: false },
   },
 });
 
@@ -111,7 +133,7 @@ interface Quirks {
 }
 const LOGIN = { system: 'Tessera Test', gateway: 'Chicago Area', user: 'trader', password: 'demo' };
 const TILE = { layoutId: 'default', tileId: 'chart-1' };
-const INSTRUMENT = 'NQ';
+
 const QUIET_MS = 3_000;
 const POLL_MS = 100;
 
@@ -142,6 +164,9 @@ if (MODES.length === 0 || ((MODES.includes('warm') || MODES.includes('reload')) 
   process.exit(2);
 }
 const OPEN_AFTER_MS = Number(args['open-after']) * 1000;
+const SWITCH_FROM = args['switch-from'] ?? null;
+const INSTRUMENT = args.instrument;
+const SWITCH_AFTER_MS = Number(args['switch-after']) * 1000;
 if (MODES.includes('busy') && Number(args.fill) === 0) {
   console.error('[bench] the busy scene opens the desk while a history fill runs: --fill must be above 0');
   process.exit(2);
@@ -200,7 +225,7 @@ const setup: Setup = {
   tf: args.tf ?? scene.tf,
   ...(scene.template ? { template: scene.template } : { layers: scene.layers.map((l) => (l.params ? l : l.kind)) }),
   feed: LIVE_FEED,
-  ...('now' in scene ? { now: scene.now } : {}),
+  ...(args.now ? { now: args.now } : 'now' in scene ? { now: scene.now } : {}),
   ...('quirks' in scene ? { quirks: scene.quirks } : {}),
   fillDays: Number(args.fill),
   runs: Number(args.runs),
@@ -232,6 +257,7 @@ class Sim {
       env: {
         ...process.env,
         TESSERA_TEST_MARKET: 'rithmic',
+        ...(args['clock-runs'] ? { TESSERA_TEST_CLOCK: 'running' } : {}),
         TESSERA_TEST_HISTORY_MS: String(LIVE_FEED.requestMs),
         TESSERA_TEST_PRINTS_PER_SECOND: String(LIVE_FEED.printsPerSecond),
         ...((now ?? setup.now) ? { TESSERA_TEST_NOW: now ?? setup.now } : {}),
@@ -343,7 +369,7 @@ async function openChart(sim: Sim, mode: Mode): Promise<{ layerKinds: Map<string
   const savedWorkspace = mode === 'warm' || mode === 'next-day';
   if (!savedWorkspace) {
     await sim.tool('chart.set_symbol', { ...TILE, instrument: INSTRUMENT });
-    await sim.tool('chart.set_timeframe', { ...TILE, tf: setup.tf });
+    await sim.tool('chart.set_timeframe', { ...TILE, tf: SWITCH_FROM ?? setup.tf });
     if (mode !== 'added') {
       if (setup.template) await sim.tool('chart.apply_template', { ...TILE, template: setup.template });
       for (const l of setup.template ? [] : scene.layers) await sim.tool('chart.add_layer', { ...TILE, ...l });
@@ -560,6 +586,8 @@ async function measure(
   };
   if (opened) await page.reload();
   else await page.goto(`${sim.origin}/#ticket=${sim.ticket}`);
+  if (SWITCH_FROM && mode !== 'reload' && mode !== 'warm')
+    setTimeout(() => void sim.tool('chart.set_timeframe', { ...TILE, tf: setup.tf }), SWITCH_AFTER_MS);
   const limit = setup.timeoutS * 1000;
   const added: Partial<Record<StudyKey, number>> = {};
   const until = async (done: (now: number) => boolean, cap: number) => {
