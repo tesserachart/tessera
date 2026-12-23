@@ -8,7 +8,7 @@ mod past;
 pub mod tape;
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -40,7 +40,7 @@ use crate::io::{
 };
 use crate::line;
 use crate::orderflow::bars::FootprintCache;
-use crate::orderflow::big_trades::{BigTradeModel, Grouping};
+use crate::orderflow::big_trades::{BigTradeModel, Grouping, ModelBuilder};
 use crate::provider::{BarsRequest, MarketDataProvider, MarketError, TradesRequest};
 use crate::router::{MarketRouter, source_of};
 use crate::saved::{self, Contract, Rewritten, SavedTrades};
@@ -132,6 +132,8 @@ struct Flow {
     prints_read: AtomicBool,
     model_asked: AtomicBool,
     model_kept_for: Mutex<Option<chrono::NaiveDate>>,
+    auto_waits_on_model: AtomicBool,
+    minutes_unanswered_to: AtomicI64,
     on_desk: AtomicBool,
 }
 
@@ -264,6 +266,8 @@ impl Flow {
             prints_read: AtomicBool::new(false),
             model_asked: AtomicBool::new(false),
             model_kept_for: Mutex::new(None),
+            auto_waits_on_model: AtomicBool::new(false),
+            minutes_unanswered_to: AtomicI64::new(i64::MIN),
             on_desk: AtomicBool::new(false),
         }
     }
@@ -289,6 +293,11 @@ impl Flow {
 
     fn goes_in_front(&self) -> bool {
         self.is_studied() || self.is_on_desk()
+    }
+
+    fn model_goes_before(&self, today_open: i64) -> bool {
+        self.auto_waits_on_model.load(Ordering::Relaxed)
+            && self.minutes_unanswered_to.load(Ordering::Relaxed) <= today_open
     }
 
     fn keeps_model_for(&self, date: chrono::NaiveDate) -> bool {
@@ -494,6 +503,7 @@ pub struct MarketHub {
     parked: Arc<Parked>,
     closed_bars: FootprintCache,
     models: Mutex<ModelMap>,
+    tallies: Mutex<HashMap<ModelKey, KeptTally>>,
     building: Mutex<HashMap<ModelKey, ModelBuild>>,
     me: Weak<MarketHub>,
     archive: Mutex<Option<Arc<dyn DepthArchive>>>,
@@ -590,6 +600,14 @@ pub struct ModelFresh {
     pub for_at_most: Option<Duration>,
     pub sessions_pulled: u64,
 }
+
+struct KeptTally {
+    tally: Arc<ModelBuilder>,
+    rewrites: u64,
+}
+
+const MAX_TALLIES: usize = MAX_RECORDED * 2;
+const BEHIND_THE_MODEL_POLL: Duration = Duration::from_millis(250);
 
 struct KeptModel {
     model: Arc<BigTradeModel>,
@@ -1367,6 +1385,9 @@ async fn fill_session(
                 () = studied_now => {}
             }
         }
+        if size == PULL_SPAN {
+            behind_the_model(router, disk, flow, id, session.open.0).await;
+        }
         let rank = if size < PULL_SPAN {
             studied_as(flow, line::Priority::Foreground)
         } else {
@@ -1380,6 +1401,46 @@ async fn fill_session(
         let prints: Vec<Print> = rows.iter().map(Print::of_row).collect();
         f.past.lock().commit(generation, span.start, &prints);
         f.step_landed();
+    }
+}
+
+async fn behind_the_model(
+    router: &Arc<MarketRouter>,
+    disk: Option<&Disk>,
+    flow: &Weak<Flow>,
+    id: &InstrumentId,
+    today_open: i64,
+) {
+    let Some(disk) = disk else { return };
+    if !router
+        .route(&disk.contract.instrument)
+        .is_ok_and(|p| p.serves_profile_minutes())
+    {
+        return;
+    }
+    let Some((from, to)) =
+        crate::orderflow::tools::model_reach(disk.calendar, Timestamp(today_open))
+    else {
+        return;
+    };
+    let sessions = Span::new(from.0, to.0);
+    loop {
+        let Some(f) = flow.upgrade().filter(|f| {
+            f.model_goes_before(today_open) && f.held().is_some_and(|k| k.from.is_some())
+        }) else {
+            return;
+        };
+        let d = disk.clone();
+        let whole = tokio::task::spawn_blocking(move || d.holds_whole(sessions)).await;
+        if !matches!(whole, Ok(Ok(false))) {
+            return;
+        }
+        let (router, disk, id) = (Arc::clone(router), disk.clone(), id.clone());
+        if !disk::pull_after_session_read(&f, router, disk, id, sessions).await {
+            return;
+        }
+        drop(f);
+        tokio::time::sleep(BEHIND_THE_MODEL_POLL).await;
     }
 }
 
@@ -1612,6 +1673,7 @@ impl MarketHub {
             parked: Arc::default(),
             closed_bars: FootprintCache::default(),
             models: Mutex::new(HashMap::new()),
+            tallies: Mutex::new(HashMap::new()),
             building: Mutex::new(HashMap::new()),
             me: me.clone(),
             archive: Mutex::new(None),
@@ -1884,6 +1946,58 @@ impl MarketHub {
         (!model.pulling || still_pulling).then_some(model)
     }
 
+    pub async fn whole_session_tally(
+        &self,
+        provider: &str,
+        id: &InstrumentId,
+        date: chrono::NaiveDate,
+        grouping: Grouping,
+        span: Span,
+    ) -> Option<Arc<ModelBuilder>> {
+        let key = ModelKey {
+            provider: provider.to_owned(),
+            instrument: id.clone(),
+            date,
+            grouping,
+        };
+        let (tally, rewrites) = {
+            let kept = self.tallies.lock();
+            let k = kept.get(&key)?;
+            (Arc::clone(&k.tally), k.rewrites)
+        };
+        if self.prints_rewrites(id) != rewrites {
+            return None;
+        }
+        let disk = disk_of(&self.router, &self.saved_trades()?, id).await?;
+        let whole = tokio::task::spawn_blocking(move || disk.holds_whole(span)).await;
+        matches!(whole, Ok(Ok(true))).then_some(tally)
+    }
+
+    pub fn keep_session_tally(
+        &self,
+        provider: &str,
+        id: &InstrumentId,
+        date: chrono::NaiveDate,
+        grouping: Grouping,
+        rewrites: u64,
+        tally: Arc<ModelBuilder>,
+    ) {
+        let key = ModelKey {
+            provider: provider.to_owned(),
+            instrument: id.clone(),
+            date,
+            grouping,
+        };
+        let mut kept = self.tallies.lock();
+        if !kept.contains_key(&key)
+            && kept.len() >= MAX_TALLIES
+            && let Some(oldest) = kept.keys().min_by_key(|k| k.date).cloned()
+        {
+            kept.remove(&oldest);
+        }
+        kept.insert(key, KeptTally { tally, rewrites });
+    }
+
     pub fn last_big_trade_model(
         &self,
         provider: &str,
@@ -2064,6 +2178,12 @@ impl MarketHub {
             linger: Duration::from_millis(linger.load(Ordering::Relaxed)),
             parked,
         })
+    }
+
+    pub fn auto_waits_on_model(&self, id: &InstrumentId, waits: bool) {
+        if let Some(f) = self.flows.lock().get(id) {
+            f.auto_waits_on_model.store(waits, Ordering::Relaxed);
+        }
     }
 
     pub fn reads_prints(&self, id: &InstrumentId) {

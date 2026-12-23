@@ -685,3 +685,76 @@ fn a_session_on_another_calendar_sizes_and_reaches_by_its_own_hours() {
         "half hours count from 00:00 UTC, the session's open: 00:00 has 2, 6 and 10 ticks, 01:00 three of 20, 00:30 none, so the session's 20"
     );
 }
+
+fn a_day_of_prints(d: u32, seed: i64) -> Vec<Trade> {
+    let open = new_york(day(d - 1), 18, 0);
+    let mut out = Vec::new();
+    for k in 0..600i64 {
+        let t = open.0 + k * 97 * S + (k * seed % 7) * MS;
+        let size = 1 + (k * seed + 11) % 40;
+        let side = match (k + seed) % 5 {
+            0 => Sell,
+            4 if k % 3 == 0 => Unknown,
+            _ => Buy,
+        };
+        let ticks = Decimal::new(25, 2) * Decimal::from((k * seed) % 13);
+        out.push(Trade {
+            price: Price(Decimal::from(5000) + ticks),
+            ..print(t, "5000", size, side)
+        });
+    }
+    out
+}
+
+fn read_into(b: &mut ModelBuilder, prints: &[Trade]) {
+    let mut agg = OrderAggregator::new(price("0.25"), Grouping::default());
+    for t in prints {
+        b.add_print(t);
+        if let Some(o) = agg.push(t) {
+            b.add(&o);
+        }
+    }
+    if let Some(o) = agg.finish() {
+        b.add(&o);
+    }
+}
+
+#[test]
+fn a_model_of_sessions_read_one_at_a_time_is_the_model_read_in_one_go() {
+    let calendar = SessionCalendar::CmeEquityIndex;
+    let sessions: Vec<Vec<Trade>> = [(5, 3), (6, 5), (7, 2), (8, 9), (9, 4)]
+        .map(|(d, seed)| a_day_of_prints(d, seed))
+        .into();
+    let mut whole = ModelBuilder::new(calendar, sizing());
+    for prints in &sessions {
+        read_into(&mut whole, prints);
+    }
+    let mut parts = ModelBuilder::new(calendar, sizing());
+    for prints in &sessions {
+        let mut part = ModelBuilder::new(calendar, sizing());
+        read_into(&mut part, prints);
+        parts.absorb(&part);
+    }
+    let one_go = whole.build(day(12), ModelCoverage::default());
+    assert!(one_go.sized() && one_go.sessions == 5);
+    assert_eq!(parts.build(day(12), ModelCoverage::default()), one_go);
+}
+
+#[test]
+fn a_session_read_in_two_parts_counts_once() {
+    let calendar = SessionCalendar::CmeEquityIndex;
+    let prints = a_day_of_prints(6, 5);
+    let cut_at = prints.partition_point(|t| t.ts < new_york(day(6), 3, 0));
+    let mut whole = ModelBuilder::new(calendar, sizing());
+    read_into(&mut whole, &prints[..cut_at]);
+    read_into(&mut whole, &prints[cut_at..]);
+    let mut parts = ModelBuilder::new(calendar, sizing());
+    for half in [&prints[..cut_at], &prints[cut_at..]] {
+        let mut part = ModelBuilder::new(calendar, sizing());
+        read_into(&mut part, half);
+        parts.absorb(&part);
+    }
+    let read = parts.build(day(12), ModelCoverage::default());
+    assert_eq!(read.sessions, 1);
+    assert_eq!(read, whole.build(day(12), ModelCoverage::default()));
+}

@@ -29,7 +29,7 @@ use tessera_market::io::{
     TradesUpdate,
 };
 use tessera_market::line::{self, Priority};
-use tessera_market::orderflow::tools::GetBigTrades;
+use tessera_market::orderflow::tools::{GetBigTrades, big_trade_threshold};
 use tessera_market::saved::{Contract, HeldWrites, Rewritten, SavedTrades};
 use tessera_market::{
     BarSeries, BarsRequest, KeepPiece, LiveBar, MarketDataProvider, MarketError, MarketRouter,
@@ -128,6 +128,7 @@ struct Replays {
     in_flight: AtomicUsize,
     most_in_flight: AtomicUsize,
     refuse_before: Mutex<Option<i64>>,
+    minutes_refused_after: Mutex<Option<i64>>,
     stalls_at: Mutex<Option<i64>>,
     serving: watch::Sender<bool>,
 }
@@ -152,6 +153,7 @@ impl Replays {
             in_flight: AtomicUsize::new(0),
             most_in_flight: AtomicUsize::new(0),
             refuse_before: Mutex::new(None),
+            minutes_refused_after: Mutex::new(None),
             stalls_at: Mutex::new(None),
             serving: watch::channel(true).0,
         })
@@ -275,7 +277,12 @@ impl MarketDataProvider for Replays {
         let span = Span::new(req.from.unwrap().0, end.max(req.from.unwrap().0));
         self.asked_minutes.lock().push(span);
         tokio::time::sleep(Duration::from_millis(5)).await;
-        if self.refuse_before.lock().is_some_and(|r| span.start < r) {
+        if self.refuse_before.lock().is_some_and(|r| span.start < r)
+            || self
+                .minutes_refused_after
+                .lock()
+                .is_some_and(|r| span.end > r)
+        {
             return Err(MarketError::InvalidRequest(
                 "reference data not available".into(),
             ));
@@ -2126,5 +2133,100 @@ async fn the_next_day_auto_is_final_once_yesterdays_tail_lands_while_older_days_
     assert!(
         hub.pulling(&nq()),
         "the older day is still held back, so the pull runs on"
+    );
+}
+
+async fn todays_read_beside_an_auto_size(minutes_today: bool) -> (Vec<Span>, Span, [Span; 5]) {
+    let dir = tempfile::tempdir().unwrap();
+    let saved = saved_in(&dir);
+    let now = at(10, 2, 12, 0);
+    let fake = Replays::new(now);
+    fake.serve_minutes();
+    let today = session(10, 2);
+    if !minutes_today {
+        *fake.minutes_refused_after.lock() = Some(today.start);
+    }
+    let hub = hub(&fake, &saved);
+    let trailing = [(9, 25), (9, 28), (9, 29), (9, 30), (10, 1)].map(|(m, d)| session(m, d));
+    let _footprint = hub
+        .acquire(PumpKey::Footprint(nq(), Timeframe::M1, 1))
+        .unwrap();
+    fake.send(print(now - NANOS_PER_SEC, AggressorSource::Exchange));
+    settle("today's read under way", || fake.asked().len(), |n| *n > 0).await;
+    hub.each_flow(
+        &nq(),
+        Timestamp(today.start),
+        Timestamp(now),
+        Timestamp(now),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    let sized = || async {
+        big_trade_threshold(&hub, &nq(), Timestamp(now))
+            .await
+            .unwrap()
+    };
+    sized().await;
+    let whole_on_disk = |s: &Span| {
+        saved
+            .store()
+            .missing(contract().key(), s.start, s.end)
+            .unwrap()
+            .iter()
+            .all(|h| !CAL.is_open(Timestamp(h.start)))
+    };
+    settle(
+        "the model's five trailing sessions pulled and saved",
+        || trailing.iter().map(whole_on_disk).collect::<Vec<_>>(),
+        |whole| whole.iter().all(|w| *w),
+    )
+    .await;
+    settled(&hub, &fake).await;
+    assert!(!sized().await.filling, "the Auto size is whole");
+    assert!(
+        whole_on_disk(&Span::new(today.start, now - NANOS_PER_SEC)),
+        "today's read finished too"
+    );
+    (fake.asked(), today, trailing)
+}
+
+async fn todays_older_asks_before_the_model_ends(minutes_today: bool) -> (usize, usize, Vec<Span>) {
+    let (asked, today, trailing) = todays_read_beside_an_auto_size(minutes_today).await;
+    let newest_half_hour = at(10, 2, 12, 0) - 30 * NANOS_PER_MINUTE;
+    let older_today = |a: &&Span| today.start <= a.start && a.end <= newest_half_hour;
+    let models = |a: &Span| {
+        trailing
+            .iter()
+            .any(|s| s.start <= a.start && a.end <= s.end)
+    };
+    let last_of_the_model = asked.iter().rposition(models).unwrap();
+    let before = asked[..last_of_the_model]
+        .iter()
+        .filter(older_today)
+        .count();
+    let all = asked.iter().filter(older_today).count();
+    (before, all, asked)
+}
+
+#[tokio::test(start_paused = true)]
+async fn todays_older_prints_wait_behind_the_models_sessions_while_an_auto_size_waits_on_them() {
+    let (before, all, asked) = todays_older_asks_before_the_model_ends(true).await;
+    assert!(
+        all >= 2,
+        "today's read asks its older prints in pieces: {asked:?}"
+    );
+    assert!(
+        before <= 1,
+        "past the piece already asked, today's older prints wait until every session the Auto size reads is asked: {asked:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn todays_older_prints_go_first_when_the_studies_read_today_from_prints() {
+    let (before, all, asked) = todays_older_asks_before_the_model_ends(false).await;
+    assert!(
+        before == all && all >= 2,
+        "with today's minutes refused the footprint reads today from prints, so today's read finishes before the model's pull: {asked:?}"
     );
 }

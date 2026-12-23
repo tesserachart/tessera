@@ -326,19 +326,39 @@ async fn build_model(
     let date = calendar.trade_date(at);
     let sessions_pulled = hub.sessions_pulled(id);
     let whole = &model_sessions(calendar, at);
+    let rewrites = hub.prints_rewrites(id);
     let mut builder = ModelBuilder::new(calendar, contract);
     let mut gaps = Gaps::default();
     for span in whole {
+        let held = stretch(span.from, span.to);
+        let kept = match span.date {
+            Some(date) => {
+                hub.whole_session_tally(provider, id, date, grouping, held)
+                    .await
+            }
+            None => None,
+        };
+        if let Some(tally) = kept {
+            builder.absorb(&tally);
+            continue;
+        }
+        let mut part = ModelBuilder::new(calendar, contract);
         let mut agg = OrderAggregator::new(contract.tick, grouping);
         let read = each_held_print(hub, id, span.from, span.to, |t| {
-            builder.add_print(t);
+            part.add_print(t);
             if let Some(o) = agg.push(t) {
-                builder.add(&o);
+                part.add(&o);
             }
         })
         .await?;
         if let Some(o) = agg.finish() {
-            builder.add(&o);
+            part.add(&o);
+        }
+        builder.absorb(&part);
+        if read.gaps.is_empty()
+            && let Some(date) = span.date
+        {
+            hub.keep_session_tally(provider, id, date, grouping, rewrites, Arc::new(part));
         }
         gaps = gaps.merged(read.gaps);
     }
@@ -371,6 +391,7 @@ pub async fn big_trade_threshold(
     let provider = router.route_async(id).await.map_err(market_error)?;
     let (_, spec) = provider.spec(id).await.map_err(market_error)?;
     let model = big_trade_model(hub, id, now, Grouping::default()).await?;
+    hub.auto_waits_on_model(id, model.pulling);
     let last = hub
         .history(id, None, None, Some(1))
         .await

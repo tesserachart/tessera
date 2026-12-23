@@ -165,6 +165,14 @@ impl Disk {
         })
     }
 
+    pub(crate) fn holds_whole(&self, span: Span) -> tessera_store::Result<bool> {
+        let covered = self
+            .saved
+            .store()
+            .covered(self.contract.key(), span.start, span.end)?;
+        Ok(Gaps::in_session(Some(self.calendar), holes(&covered, span)).is_empty())
+    }
+
     pub(crate) fn missing(&self, want: Span) -> tessera_store::Result<Vec<Span>> {
         let missing = self
             .saved

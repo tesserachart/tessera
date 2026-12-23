@@ -336,6 +336,19 @@ impl MinuteRanges {
         }
     }
 
+    fn absorb(&mut self, part: &MinuteRanges) {
+        self.close();
+        let mut part = part.clone();
+        part.close();
+        if self.by_half_hour.len() < part.by_half_hour.len() {
+            self.by_half_hour
+                .resize(part.by_half_hour.len(), Vec::new());
+        }
+        for (mine, theirs) in self.by_half_hour.iter_mut().zip(part.by_half_hour) {
+            mine.extend(theirs);
+        }
+    }
+
     fn reach_ticks(mut self) -> Vec<u32> {
         self.close();
         let mut all: Vec<u32> = self.by_half_hour.iter().flatten().copied().collect();
@@ -354,6 +367,7 @@ pub struct ModelBuilder {
     sizes: Vec<Qty>,
     minutes: HashSet<i64>,
     ranges: MinuteRanges,
+    first_date: Option<NaiveDate>,
     date: Option<NaiveDate>,
     sessions: u32,
     session_minutes: i64,
@@ -368,6 +382,7 @@ impl ModelBuilder {
             sizes: Vec::new(),
             minutes: HashSet::new(),
             ranges: MinuteRanges::new(contract.tick, calendar),
+            first_date: None,
             date: None,
             sessions: 0,
             session_minutes: 0,
@@ -386,14 +401,41 @@ impl ModelBuilder {
         let date = self.calendar.trade_date(o.t);
         if self.date != Some(date) {
             self.date = Some(date);
+            self.first_date.get_or_insert(date);
             self.sessions += 1;
-            self.session_minutes += self.calendar.session(date).map_or(0, |s| s.minute_count());
+            self.session_minutes += self.minutes_of(date);
         }
         self.orders += 1;
         self.minutes.insert(o.t.0.div_euclid(NANOS_PER_MINUTE));
         if self.contract.passes_floors(o) {
             self.sizes.push(o.size);
         }
+    }
+
+    fn minutes_of(&self, date: NaiveDate) -> i64 {
+        self.calendar.session(date).map_or(0, |s| s.minute_count())
+    }
+
+    pub fn absorb(&mut self, part: &ModelBuilder) {
+        self.sizes.extend_from_slice(&part.sizes);
+        self.minutes.extend(&part.minutes);
+        self.ranges.absorb(&part.ranges);
+        self.orders += part.orders;
+        let Some(first) = part.first_date else {
+            return;
+        };
+        let (sessions, minutes) = if self.date == Some(first) {
+            (
+                part.sessions - 1,
+                part.session_minutes - self.minutes_of(first),
+            )
+        } else {
+            (part.sessions, part.session_minutes)
+        };
+        self.first_date.get_or_insert(first);
+        self.sessions += sessions;
+        self.session_minutes += minutes;
+        self.date = part.date;
     }
 
     pub fn build(self, date: NaiveDate, coverage: ModelCoverage) -> BigTradeModel {

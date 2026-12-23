@@ -567,7 +567,7 @@ async fn run_fill(
                 && let Some((trading, finished)) = beside_the_trading_session(disk.calendar, part)
             {
                 tracing::info!(%id, "the connection gave no volume-profile minutes for the session still trading and the finished ones before it; the finished ones are asked again");
-                took(&fill, disk.calendar, id, trading, answer);
+                took(&fill, disk.calendar, (id, &flow), trading, answer);
                 fill.lock().ask_again(finished);
                 continue;
             }
@@ -576,13 +576,13 @@ async fn run_fill(
                 Ok(_) => Vec::new(),
             };
             if alone.is_empty() {
-                took(&fill, disk.calendar, id, part, answer);
+                took(&fill, disk.calendar, (id, &flow), part, answer);
                 continue;
             }
             tracing::info!(%id, dates = alone.len(), "the connection gave no volume-profile minutes for several sessions in one ask; asking each on its own");
             for date in alone {
                 let answer = ask_minutes(router, disk, (id, &flow), (&fill, lane), date).await;
-                took(&fill, disk.calendar, id, date, answer);
+                took(&fill, disk.calendar, (id, &flow), date, answer);
             }
         }
         fill.lock().done_asking(lane);
@@ -631,7 +631,7 @@ fn beside_the_trading_session(calendar: SessionCalendar, part: Span) -> Option<(
 fn took(
     fill: &Mutex<Fill>,
     calendar: SessionCalendar,
-    id: &InstrumentId,
+    (id, flow): (&InstrumentId, &Weak<Flow>),
     part: Span,
     answer: Result<i64, MarketError>,
 ) {
@@ -639,6 +639,10 @@ fn took(
     let covered_to = answer.unwrap_or_else(|e| {
         tracing::info!(%id, error = %e, "the connection gave no volume-profile minutes; that trade date reads from prints");
         fill.unanswered(part, calendar);
+        if let Some(f) = flow.upgrade() {
+            f.minutes_unanswered_to
+                .fetch_max(part.end, std::sync::atomic::Ordering::Relaxed);
+        }
         part.start
     });
     fill.answered(part, covered_to);
@@ -935,10 +939,10 @@ mod tests {
         for (date, session) in alone.iter().zip(finished.iter().rev()) {
             assert!(date.start <= session.start && session.end <= date.end);
         }
-        took(&fill, CAL, &id, alone[0], Ok(alone[0].end));
+        took(&fill, CAL, (&id, &Weak::new()), alone[0], Ok(alone[0].end));
         let silent = Err(MarketError::Unavailable("no answer".into()));
-        took(&fill, CAL, &id, alone[1], silent);
-        took(&fill, CAL, &id, alone[2], Ok(alone[2].end));
+        took(&fill, CAL, (&id, &Weak::new()), alone[1], silent);
+        took(&fill, CAL, (&id, &Weak::new()), alone[2], Ok(alone[2].end));
         let mut fill = fill.into_inner();
         fill.done_asking(Lane::Studies);
         let prints = fill.ticks_only();
@@ -1009,7 +1013,7 @@ mod tests {
         took(
             &fill,
             CAL,
-            &id,
+            (&id, &Weak::new()),
             silent,
             Err(MarketError::Unavailable("no answer".into())),
         );

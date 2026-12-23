@@ -1,4 +1,5 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -105,6 +106,7 @@ const { values: args } = parseArgs({
     instrument: { type: 'string', default: 'NQ' },
     now: { type: 'string' },
     'clock-runs': { type: 'boolean', default: false },
+    'minutes-today': { type: 'string' },
   },
 });
 
@@ -198,6 +200,7 @@ interface Run {
   sheet: Sheet;
   fills: Partial<Record<Mode, Fill>>;
   calls: Partial<Record<Mode, Call[]>>;
+  ends: Partial<Record<Mode, End>>;
 }
 
 interface Baseline {
@@ -220,13 +223,24 @@ interface Setup {
   timeoutS: number;
 }
 
+function quirksOf(scene: Quirks | undefined, minutesToday: string | undefined): { quirks?: Quirks } {
+  if (minutesToday === undefined) return scene ? { quirks: scene } : {};
+  if (!['served', 'silent', 'refused'].includes(minutesToday)) {
+    console.error('[bench] --minutes-today is served, silent or refused');
+    process.exit(2);
+  }
+  const { minutesToday: _, ...rest } = scene ?? {};
+  const quirks: Quirks = minutesToday === 'served' ? rest : { ...rest, minutesToday: minutesToday as 'silent' };
+  return Object.keys(quirks).length > 0 ? { quirks } : {};
+}
+
 const setup: Setup = {
   instrument: INSTRUMENT,
   tf: args.tf ?? scene.tf,
   ...(scene.template ? { template: scene.template } : { layers: scene.layers.map((l) => (l.params ? l : l.kind)) }),
   feed: LIVE_FEED,
   ...(args.now ? { now: args.now } : 'now' in scene ? { now: scene.now } : {}),
-  ...('quirks' in scene ? { quirks: scene.quirks } : {}),
+  ...quirksOf('quirks' in scene ? scene.quirks : undefined, args['minutes-today']),
   fillDays: Number(args.fill),
   runs: Number(args.runs),
   timeoutS: Number(args.timeout),
@@ -395,6 +409,136 @@ async function openChart(sim: Sim, mode: Mode): Promise<{ layerKinds: Map<string
   }
   if (mode === 'sign-in') await new Promise((done) => setTimeout(done, OPEN_AFTER_MS));
   return { layerKinds, fill };
+}
+
+interface WireTrade {
+  t: number;
+  size: number;
+  price: number;
+  side: string;
+  tier: string | null;
+  outcome: { kind: string } | null;
+}
+
+interface BigTradesAnswer {
+  count: number;
+  tiers: Record<string, number>;
+  buyVolume: number;
+  sellVolume: number;
+  orders: number;
+  filling: boolean;
+  tiersFilling: boolean;
+  rule: { cuts: unknown };
+  trades: WireTrade[];
+}
+
+interface DayEnd {
+  tradeDate: string;
+  count: number;
+  tiers: Record<string, number>;
+  buyVolume: number;
+  sellVolume: number;
+  orders: number;
+  cuts: unknown;
+  settled: boolean;
+  digest: string;
+}
+
+interface StudyEnd {
+  tradeDate: string;
+  volume: number;
+  delta: number;
+  poc: number | null;
+  vah: number | null;
+  val: number | null;
+  bars: number;
+  barVolume: number;
+  barDelta: number;
+  digest: string;
+}
+
+interface End {
+  bigTrades: DayEnd[];
+  studies: StudyEnd[];
+}
+
+const digestOf = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 16);
+
+interface ProfileEnd {
+  profiles: {
+    volume: number;
+    delta: number;
+    poc: number | null;
+    vah: number | null;
+    val: number | null;
+    rows: unknown[];
+  }[];
+}
+
+interface FootprintEnd {
+  bars: { t: number; volume: number; delta: number; cells: unknown[] }[];
+}
+
+async function studyEnd(sim: Sim, s: { tradeDate: string; open: number; close: number }): Promise<StudyEnd> {
+  const profile = await sim.tool<ProfileEnd>('market.get_volume_profile', {
+    instrument: INSTRUMENT,
+    from: s.open,
+    to: s.close,
+    rowTicks: 1,
+    maxRows: 500,
+  });
+  const footprint = await sim.tool<FootprintEnd>('market.get_footprint', {
+    instrument: INSTRUMENT,
+    tf: '15m',
+    from: s.open,
+    to: s.close,
+    rowTicks: 4,
+    limit: 200,
+  });
+  const p = profile.profiles[0];
+  return {
+    tradeDate: s.tradeDate,
+    volume: p?.volume ?? 0,
+    delta: p?.delta ?? 0,
+    poc: p?.poc ?? null,
+    vah: p?.vah ?? null,
+    val: p?.val ?? null,
+    bars: footprint.bars.length,
+    barVolume: footprint.bars.reduce((sum, b) => sum + b.volume, 0),
+    barDelta: footprint.bars.reduce((sum, b) => sum + b.delta, 0),
+    digest: digestOf([p?.rows ?? [], footprint.bars.map((b) => [b.t, b.cells])]),
+  };
+}
+
+async function endState(sim: Sim): Promise<End> {
+  const around = await sim.tool<{ sessions: { tradeDate: string; open: number; close: number }[] }>(
+    'market.get_sessions',
+    { instrument: INSTRUMENT },
+  );
+  const bigTrades: DayEnd[] = [];
+  const studies: StudyEnd[] = [];
+  for (const s of around.sessions.slice(0, 2)) {
+    studies.push(await studyEnd(sim, s));
+    const out = await sim.tool<BigTradesAnswer>('market.get_big_trades', {
+      instrument: INSTRUMENT,
+      from: s.open,
+      to: s.close,
+      limit: 5000,
+    });
+    const rows = out.trades.map((t) => [t.t, t.size, t.price, t.side, t.tier, t.outcome?.kind ?? null]);
+    bigTrades.push({
+      tradeDate: s.tradeDate,
+      count: out.count,
+      tiers: out.tiers,
+      buyVolume: out.buyVolume,
+      sellVolume: out.sellVolume,
+      orders: out.orders,
+      cuts: out.rule.cuts,
+      settled: !out.filling && !out.tiersFilling,
+      digest: digestOf(rows),
+    });
+  }
+  return { bigTrades, studies };
 }
 
 async function fillState(sim: Sim, id: string | null): Promise<Fill> {
@@ -573,7 +717,7 @@ async function measure(
   run: number,
   opened: Page | null = null,
   label: string = mode,
-): Promise<{ timings: Partial<Record<StudyKey, Timing>>; fill: Fill; calls: Call[]; page: Page }> {
+): Promise<{ timings: Partial<Record<StudyKey, Timing>>; fill: Fill; calls: Call[]; end: End; page: Page }> {
   const { layerKinds, fill } = await openChart(sim, mode);
   const page = opened ?? (await newPage(browser));
   const watch = new Watch(layerKinds);
@@ -617,7 +761,8 @@ async function measure(
   }
   const calls = await page.evaluate(() => (window as unknown as { __benchCalls: Call[] }).__benchCalls);
   const filled = await fillState(sim, fill);
-  return { timings: watch.finish(added), fill: filled, calls, page };
+  const end = await endState(sim);
+  return { timings: watch.finish(added), fill: filled, calls, end, page };
 }
 
 async function newPage(browser: Browser): Promise<Page> {
@@ -632,6 +777,7 @@ async function oneRun(browser: Browser, run: number): Promise<Run> {
   const sheet: Sheet = {};
   const fills: Run['fills'] = {};
   const calls: Run['calls'] = {};
+  const ends: Run['ends'] = {};
   let dataDir = '';
   let sim: Sim | null = null;
   let page: Page | null = null;
@@ -666,13 +812,14 @@ async function oneRun(browser: Browser, run: number): Promise<Run> {
       sheet[mode] = m.timings;
       fills[mode] = m.fill;
       calls[mode] = m.calls;
+      ends[mode] = m.end;
     }
   } finally {
     await closePage();
     await sim?.stop();
     if (dataDir) rmSync(dataDir, { recursive: true, force: true });
   }
-  return { sheet, fills, calls };
+  return { sheet, fills, calls, ends };
 }
 
 function median(xs: readonly (number | null)[]): number | null {
@@ -805,6 +952,22 @@ function report(sheet: Sheet, runs: readonly Run[], baseline: Baseline | null): 
     return `${m} ${String(f.saved)} of ${String(f.days)} days saved (${f.prints.toLocaleString('en-US')} prints fetched)`;
   });
   console.info(`\nhistory fill when each measure ended (run 1): ${fills.join(', ')}`);
+  for (const m of MODES)
+    runs.forEach((r, i) => {
+      const end = r.ends[m];
+      if (!end) return;
+      const days = end.bigTrades.map(
+        (d) =>
+          `${d.tradeDate} ${String(d.count)} big (${Object.entries(d.tiers)
+            .map(([k, n]) => `${k} ${String(n)}`)
+            .join(', ')}) of ${String(d.orders)} orders, ${d.settled ? 'settled' : 'still filling'} #${d.digest}`,
+      );
+      const studies = end.studies.map(
+        (d) =>
+          `${d.tradeDate} profile ${String(d.volume)} (delta ${String(d.delta)}, POC ${String(d.poc)}, VA ${String(d.val)}–${String(d.vah)}), ${String(d.bars)} footprint bars of ${String(d.barVolume)} (delta ${String(d.barDelta)}) #${d.digest}`,
+      );
+      console.info(`end of ${m} (run ${String(i + 1)}): big trades ${days.join('; ')}; studies ${studies.join('; ')}`);
+    });
   if (baseline)
     console.info(
       `Δ: seconds against the baseline of ${baseline.commit} (${baseline.date}, apps/desktop/bench/load-baseline.json), + is slower`,
