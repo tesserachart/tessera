@@ -29,6 +29,8 @@ use tokio_tungstenite::tungstenite::Message;
 
 const FRONT_MONTH: i32 = 113;
 const REFERENCE_DATA: i32 = 14;
+const TIME_BAR_REPLAY: i32 = 202;
+const EXPIRED_REFUSAL: [&str; 2] = ["7", "reference data not available"];
 const LISTED: [&str; 3] = ["NQZ6", "ESZ6", "NQH7"];
 const CHART_TIMEFRAMES: [Timeframe; 5] = [
     Timeframe::M1,
@@ -46,6 +48,8 @@ struct Wire {
     fronts: HashMap<String, String>,
     unwatched_front_months: usize,
     silent: HashSet<String>,
+    undated: HashSet<String>,
+    retired: HashSet<String>,
 }
 
 struct Gateway {
@@ -130,7 +134,8 @@ fn reply(wire: &Mutex<Wire>, body: &[u8], watching: &mut bool) -> Option<Message
             let mut r = ResponseReferenceData::default();
             r.template_id = 15;
             r.user_msg = um;
-            if LISTED.contains(&symbol.as_str()) {
+            let undated = wire.lock().undated.contains(&symbol);
+            if LISTED.contains(&symbol.as_str()) || undated {
                 r.rp_code = ok();
                 r.product_code = Some(symbol[..2].to_owned());
                 r.symbol = Some(symbol);
@@ -139,7 +144,7 @@ fn reply(wire: &Mutex<Wire>, body: &[u8], watching: &mut bool) -> Option<Message
                 r.min_qprice_change = Some(0.25);
                 r.min_qprice_change_precision = Some(2);
                 r.single_point_value = Some(20.0);
-                r.expiration_date = Some(far_expiry());
+                r.expiration_date = (!undated).then(far_expiry);
             } else {
                 r.rp_code = vec!["7".into(), "no data".into()];
             }
@@ -173,11 +178,15 @@ fn reply(wire: &Mutex<Wire>, body: &[u8], watching: &mut bool) -> Option<Message
             r.rp_code = ok();
             frame(&r)
         }
-        202 => {
+        TIME_BAR_REPLAY => {
             let mut r = ResponseTimeBarReplay::default();
             r.template_id = 203;
             r.user_msg = um;
-            r.rp_code = ok();
+            r.rp_code = if wire.lock().retired.contains(&symbol) {
+                EXPIRED_REFUSAL.map(String::from).to_vec()
+            } else {
+                ok()
+            };
             frame(&r)
         }
         208 => {
@@ -286,7 +295,7 @@ impl Gateway {
             100 => "market data (100)",
             115 => "depth snapshot (115)",
             117 => "depth updates (117)",
-            202 => "time bar replay (202)",
+            TIME_BAR_REPLAY => "time bar replay (202)",
             208 => "profile minutes (208)",
             _ => "other",
         };
@@ -519,5 +528,58 @@ async fn an_expired_month_rithmic_never_answers_is_unlisted_and_its_days_come_fr
         matches!(later, Err(MarketError::Unavailable(_))),
         "silence on a month after the front is still an error: {later:?}"
     );
+    market.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_undated_month_before_the_front_rithmic_refuses_as_expired_takes_no_orders() {
+    let gw = Gateway::start().await;
+    {
+        let mut w = gw.wire.lock();
+        w.undated
+            .extend(["NQU6".to_owned(), "ESU6".to_owned(), "NQM7".to_owned()]);
+        w.retired.extend(["NQU6".to_owned(), "NQM7".to_owned()]);
+    }
+    let market = gw.market();
+    market.reconnect().await.unwrap();
+    let replays = |symbol: &str| {
+        gw.wire
+            .lock()
+            .log
+            .get(&(TIME_BAR_REPLAY, symbol.to_owned()))
+            .copied()
+            .unwrap_or(0)
+    };
+    let expired = symbols::instrument_id("NQU6", "CME");
+
+    assert!(
+        market.spec(&expired).await.unwrap().0.tradable,
+        "with no front month known yet, nothing is replayed"
+    );
+    assert_eq!(replays("NQU6"), 0);
+
+    front_of(&market, "NQ").await;
+    front_of(&market, "ES").await;
+    let (gone, spec) = market.spec(&expired).await.unwrap();
+    assert_eq!(
+        (gone.expiry, spec.expiry, spec.last_trade),
+        (None, None, None),
+        "Rithmic's missing dates stay missing"
+    );
+    assert!(!gone.tradable, "Rithmic refused its replay as expired");
+    assert!(!market.spec(&expired).await.unwrap().0.tradable);
+    assert_eq!(replays("NQU6"), 1, "the verdict is kept for the session");
+
+    let trading = symbols::instrument_id("ESU6", "CME");
+    assert!(market.spec(&trading).await.unwrap().0.tradable);
+    assert_eq!(replays("ESU6"), 1, "Rithmic still replays it");
+
+    let later = symbols::instrument_id("NQM7", "CME");
+    assert!(market.spec(&later).await.unwrap().0.tradable);
+    assert_eq!(replays("NQM7"), 0, "a month after the front is never asked");
+
+    let dated = symbols::instrument_id("NQZ6", "CME");
+    assert!(market.spec(&dated).await.unwrap().0.tradable);
+    assert_eq!(replays("NQZ6"), 0, "a dated month is never asked");
     market.shutdown().await;
 }

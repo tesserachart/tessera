@@ -137,7 +137,30 @@ impl RithmicMarket {
             Self::year(),
         ))
     }
+
+    async fn retired(&self, key: FeedKey) -> bool {
+        let session = Arc::clone(&self.session);
+        let end = Timestamp::now().0.div_euclid(NANOS_PER_SEC);
+        let window = Window {
+            start: end - RETIRED_PROBE_SECS,
+            end,
+        };
+        let probe = key.clone();
+        let replayed = async move {
+            replay(
+                &session,
+                &probe,
+                BarPlan::for_timeframe(Timeframe::M1),
+                window,
+            )
+            .await
+            .map(drop)
+        };
+        lookups::retired(&self.session, &key, replayed).await
+    }
 }
+
+const RETIRED_PROBE_SECS: i64 = 15 * 60;
 
 async fn replay(
     session: &Arc<Session>,
@@ -659,7 +682,13 @@ impl MarketDataProvider for RithmicMarket {
         &self,
         instrument: &InstrumentId,
     ) -> Result<(Instrument, ContractSpec), MarketError> {
-        self.load_spec(instrument).await
+        let (mut listed, spec) = self.load_spec(instrument).await?;
+        let key = self.key(instrument)?;
+        let undated = spec.expiry.is_none() && spec.last_trade.is_none();
+        if listed.tradable && undated && self.session.lookups.before_front(&key) {
+            listed.tradable = !self.retired(key).await;
+        }
+        Ok((listed, spec))
     }
 
     fn continuous_of(&self, contract: &InstrumentId) -> Option<InstrumentId> {

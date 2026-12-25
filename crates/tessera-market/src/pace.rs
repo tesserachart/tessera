@@ -12,7 +12,7 @@ pub struct Pace {
 impl Pace {
     pub fn prints_per_second(&self) -> Option<f64> {
         let seconds = self.busy.as_secs_f64();
-        (self.prints > 0 && seconds > 0.0).then(|| self.prints as f64 / seconds)
+        (self.prints > 0 && seconds > 0.0).then_some(self.prints as f64 / seconds)
     }
 }
 

@@ -117,6 +117,7 @@ where
 pub(crate) struct Lookups {
     fronts: Kept<FeedKey, InstrumentId>,
     references: Kept<FeedKey, Reference>,
+    retired: Kept<FeedKey, bool>,
     last_fronts: Mutex<HashMap<FeedKey, InstrumentId>>,
 }
 
@@ -145,7 +146,7 @@ impl Lookups {
         self.references.forget_refusals();
     }
 
-    fn before_front(&self, contract: &FeedKey) -> bool {
+    pub(crate) fn before_front(&self, contract: &FeedKey) -> bool {
         let year = symbols::reference_year();
         let Some(asked) = symbols::parse_contract(&contract.0, year) else {
             return false;
@@ -239,6 +240,26 @@ pub(crate) async fn reference(
         .references
         .get_or_ask(contract, move || ask_reference(s, k).boxed())
         .await
+}
+
+pub(crate) async fn retired(
+    session: &Arc<Session>,
+    contract: &FeedKey,
+    replay: impl Future<Output = Result<(), MarketError>> + Send + 'static,
+) -> bool {
+    let verdict = async move {
+        match replay.await {
+            Ok(()) => Ok(Ok(false)),
+            Err(MarketError::Expired(_)) => Ok(Ok(true)),
+            Err(e) => Err(e),
+        }
+    };
+    session
+        .lookups
+        .retired
+        .get_or_ask(contract, move || verdict.boxed())
+        .await
+        .unwrap_or(false)
 }
 
 async fn ask_reference(session: Arc<Session>, contract: FeedKey) -> Asked<Reference> {

@@ -8,7 +8,7 @@ import { chromium } from 'playwright';
 import { resolveRuntimeBinary, TEST_RUNTIME } from '../../../../apps/desktop/dev/runtime-bin.ts';
 import { RuntimeRpc, type LayoutModel } from '../../../../e2e/agent/support/runtime.ts';
 
-const [out = '.e2e/artifacts/verify/expired-contract', uiDir, label = 'pr'] = process.argv.slice(2);
+const [out = '.e2e/artifacts/verify/expired-contract', uiDir, label = 'pr', dates = 'dated'] = process.argv.slice(2);
 const repo = resolve(import.meta.dirname, '../../../..');
 const dir = resolve(out);
 mkdirSync(dir, { recursive: true });
@@ -20,7 +20,14 @@ const bin = resolveRuntimeBinary(repo, { quiet: true, target: TEST_RUNTIME }).pa
 const runtime = spawn(
   bin,
   ['serve', '--port', '0', '--ui-dir', uiDir ?? join(repo, 'apps/desktop/dist'), '--data-dir', data, '--launch-tickets'],
-  { stdio: ['pipe', 'pipe', 'ignore'], env: { ...process.env, TESSERA_NO_RITHMIC: '1' } },
+  {
+    stdio: ['pipe', 'pipe', 'ignore'],
+    env: {
+      ...process.env,
+      TESSERA_NO_RITHMIC: '1',
+      ...(dates === 'undated' ? { TESSERA_TEST_EXPIRED: 'undated' } : {}),
+    },
+  },
 );
 const ready = await new Promise<{ port: number; token: string; ticket: string }>((done, fail) => {
   runtime.once('exit', (code) => fail(new Error(`the sim runtime exited (${String(code)})`)));
@@ -67,7 +74,7 @@ async function desk(): Promise<{ id: string; unsaved: boolean; charts: ChartView
   };
 }
 
-const report: Record<string, unknown> = { label };
+const report: Record<string, unknown> = { label, dates };
 const browser = await chromium.launch({ headless: true });
 const context = await browser.newContext({ viewport: { width: 1600, height: 1000 }, deviceScaleFactor: 2 });
 const page = await context.newPage();
@@ -92,6 +99,12 @@ try {
   });
   await rpc.tool('workspace.save', { layoutId: first.id });
   report.saved = await desk();
+  report.savedSpec = await rpc
+    .tool<{ instrument: { tradable: boolean }; spec: { expiry: string | null; lastTrade: number | null } }>(
+      'market.get_contract_spec',
+      { instrument: EXPIRED },
+    )
+    .then((s) => ({ tradable: s.instrument.tradable, expiry: s.spec.expiry, lastTrade: s.spec.lastTrade }));
 
   await page.reload();
   await page.getByRole('main', { name: 'Workspace' }).waitFor({ timeout: 60_000 });

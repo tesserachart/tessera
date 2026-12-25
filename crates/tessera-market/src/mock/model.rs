@@ -319,7 +319,7 @@ struct RthPosition {
 
 fn rth_position(session: &TradingSession, t: Timestamp) -> Option<RthPosition> {
     let rth = session.rth?;
-    rth.contains(t).then(|| RthPosition {
+    rth.contains(t).then_some(RthPosition {
         minutes_since_open: ((t.0 - rth.start.0) / NANOS_PER_MINUTE) as f64,
         length_minutes: (rth.len_nanos() / NANOS_PER_MINUTE) as f64,
     })

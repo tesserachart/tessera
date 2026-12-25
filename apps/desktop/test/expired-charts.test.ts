@@ -8,6 +8,7 @@ import {
   expiredRolls,
   forgetExpiredChecks,
   frontMonthFor,
+  hasEnded,
   hasExpired,
   moveExpiredCharts,
   rolledChart,
@@ -20,7 +21,7 @@ const NS_PER_MS = 1e6;
 const DAY_MS = 86_400_000;
 const NOW = Date.UTC(2026, 11, 18, 15, 0);
 
-function contract(id: string, expiry: string | null, lastTradeMs: number | null): ContractSpecOutput {
+function contract(id: string, expiry: string | null, lastTradeMs: number | null, tradable = true): ContractSpecOutput {
   const [symbol, exchange] = id.split('.');
   const root = /^[A-Z]+?(?=[FGHJKMNQUVXZ]\d+$)/.exec(symbol!)?.[0] ?? symbol!;
   return {
@@ -34,7 +35,7 @@ function contract(id: string, expiry: string | null, lastTradeMs: number | null)
       root,
       expiry,
       isFront: false,
-      tradable: true,
+      tradable,
     },
     spec: {
       instrument: id,
@@ -63,6 +64,21 @@ function market(known: Record<string, ContractSpecOutput | 'unsure'>): SpecOf & 
 }
 
 const FRONT_H7 = { 'NQZ6.CME': Z6, 'NQH7.CME': H7, 'NQM7.CME': M7, NQ: H7 };
+
+const DEC_24 = Date.UTC(2026, 11, 24, 15, 0);
+const ES_H7 = contract('ESH7.CME-RITHMIC', '2027-03-19', Date.UTC(2027, 2, 19, 13, 30));
+const NQ_H7 = contract('NQH7.CME-RITHMIC', '2027-03-19', Date.UTC(2027, 2, 19, 13, 30));
+
+function undated(id: string, tradable: boolean): ContractSpecOutput {
+  return contract(id, null, null, tradable);
+}
+
+const RITHMIC_AFTER_ROLL = {
+  'NQZ6.CME-RITHMIC': undated('NQZ6.CME-RITHMIC', false),
+  'ESZ6.CME-RITHMIC': undated('ESZ6.CME-RITHMIC', false),
+  NQ: NQ_H7,
+  ES: ES_H7,
+};
 
 function drawing(id: string, instrument: string): Drawing {
   return { id, kind: 'horizontal', instrument, points: [], locked: false } as unknown as Drawing;
@@ -219,5 +235,91 @@ describe('a chart saved on an expired contract', () => {
     expect(await moveExpiredCharts('bench', () => NOW, m)).toEqual([]);
     expect(m.asked.filter((a) => a === 'NQZ6.CME')).toHaveLength(1);
     expect(deskToasts.getSnapshot().filter((t) => t.state === 'open')).toHaveLength(1);
+  });
+
+  describe('when the connection sends no expiry or last trade', () => {
+    it('moves a month the connection no longer trades to the later front month', async () => {
+      expect(await frontMonthFor('NQZ6.CME-RITHMIC', DEC_24, market(RITHMIC_AFTER_ROLL))).toEqual({
+        to: 'NQH7.CME-RITHMIC',
+        unsure: false,
+      });
+    });
+
+    it('stays on a month the connection still trades once it knows the front month', async () => {
+      const m = market({ ...RITHMIC_AFTER_ROLL, 'NQZ6.CME-RITHMIC': undated('NQZ6.CME-RITHMIC', true) });
+      expect(await frontMonthFor('NQZ6.CME-RITHMIC', DEC_24, m)).toEqual({ to: null, unsure: false });
+      expect(m.asked).toEqual(['NQZ6.CME-RITHMIC', 'NQ', 'NQZ6.CME-RITHMIC']);
+    });
+
+    it('asks the month again once the connection knows its front month, as Rithmic judges it only then', async () => {
+      const m = market(RITHMIC_AFTER_ROLL);
+      const judgesAfterFront: SpecOf = (instrument) =>
+        instrument === 'NQZ6.CME-RITHMIC' && !m.asked.includes('NQ')
+          ? Promise.resolve({ kind: 'found', out: undated(instrument, true) })
+          : m(instrument);
+      expect(await frontMonthFor('NQZ6.CME-RITHMIC', DEC_24, judgesAfterFront)).toEqual({
+        to: 'NQH7.CME-RITHMIC',
+        unsure: false,
+      });
+      const fresh = market(RITHMIC_AFTER_ROLL);
+      const waiting: SpecOf = (instrument) => {
+        if (instrument === 'NQ') return fresh(instrument);
+        fresh.asked.push(instrument);
+        return Promise.resolve(
+          fresh.asked.includes('NQ') ? { kind: 'unsure' } : { kind: 'found', out: undated(instrument, true) },
+        );
+      };
+      expect(await frontMonthFor('NQZ6.CME-RITHMIC', DEC_24, waiting)).toEqual({ to: null, unsure: true });
+      expect(fresh.asked).toEqual(['NQZ6.CME-RITHMIC', 'NQ', 'NQZ6.CME-RITHMIC']);
+    });
+
+    it('stays on a later month chosen on purpose, even one the connection does not trade', async () => {
+      const m = market({ ...RITHMIC_AFTER_ROLL, 'NQM7.CME-RITHMIC': undated('NQM7.CME-RITHMIC', false) });
+      expect(await frontMonthFor('NQM7.CME-RITHMIC', DEC_24, m)).toEqual({ to: null, unsure: false });
+      const same = market({ ...RITHMIC_AFTER_ROLL, 'NQH7.CME-RITHMIC': undated('NQH7.CME-RITHMIC', false) });
+      expect(await frontMonthFor('NQH7.CME-RITHMIC', DEC_24, same)).toEqual({ to: null, unsure: false });
+    });
+
+    it('never reads an untradable symbol with no month code, or a replay, as expired', async () => {
+      expect(hasEnded(undated('NQ.CME-RITHMIC', false), DEC_24)).toBe(false);
+      expect(hasEnded(undated('SPX.CBOE', false), DEC_24)).toBe(false);
+      const m = market(RITHMIC_AFTER_ROLL);
+      expect(await frontMonthFor('NQZ6.CME-RITHMIC-R1', DEC_24, m)).toEqual({ to: null, unsure: false });
+      expect(m.asked).toEqual([]);
+    });
+
+    it('reopens both saved charts on H7 with their studies, drawings and notice', async () => {
+      write(layoutsStore, { layouts: {}, chartToolRevision: {}, views: {} });
+      putLayout({
+        id: 'flow',
+        name: 'Order flow',
+        revision: 1,
+        updatedAt: 0,
+        activeChartId: 'chart-1',
+        dock: null,
+        trade: null,
+        charts: {
+          'chart-1': chart('chart-1', 'NQZ6.CME-RITHMIC'),
+          'chart-2': chart('chart-2', 'ESZ6.CME-RITHMIC'),
+        },
+      });
+      const moved = await moveExpiredCharts('flow', () => DEC_24, market(RITHMIC_AFTER_ROLL));
+      expect(moved).toEqual([
+        { tileId: 'chart-1', from: 'NQZ6.CME-RITHMIC', to: 'NQH7.CME-RITHMIC' },
+        { tileId: 'chart-2', from: 'ESZ6.CME-RITHMIC', to: 'ESH7.CME-RITHMIC' },
+      ]);
+      const charts = read(layoutsStore).layouts.flow!.charts;
+      expect(charts['chart-1']).toMatchObject({ instrument: 'NQH7.CME-RITHMIC', timeframe: '5m' });
+      expect(charts['chart-2']).toMatchObject({ instrument: 'ESH7.CME-RITHMIC', timeframe: '5m' });
+      expect(charts['chart-1']!.layers.map((l) => l.id)).toEqual(['vwap-1']);
+      expect(charts['chart-2']!.layers.map((l) => l.id)).toEqual(['vwap-1']);
+      expect(charts['chart-1']!.drawings?.map((d) => d.instrument)).toEqual(['NQH7.CME-RITHMIC', 'ESZ6.CME']);
+      expect(charts['chart-2']!.drawings?.map((d) => d.instrument)).toEqual(['ESH7.CME-RITHMIC', 'ESZ6.CME']);
+      const shown = deskToasts.getSnapshot().filter((t) => t.state === 'open');
+      expect(shown.map((t) => `${t.title} · ${String(t.detail)}`)).toEqual([
+        'NQ Z6 expired · Chart moved to NQ H7',
+        'ES Z6 expired · Chart moved to ES H7',
+      ]);
+    });
   });
 });

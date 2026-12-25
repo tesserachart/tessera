@@ -532,3 +532,27 @@ async fn the_sim_keeps_an_expired_quarterly_for_its_history_but_not_for_trading(
         .unwrap();
     assert!(front.tradable);
 }
+
+#[tokio::test]
+async fn the_sim_can_send_an_expired_quarterly_without_dates_as_rithmic_does() {
+    let mut cfg = MockConfig::new(Arc::new(ManualClock::new(sim_now())) as _);
+    cfg.dates_expired = false;
+    let mock = MockMarket::new(cfg);
+    let (expired, spec) = mock
+        .spec(&InstrumentId::new("ESU6.CME").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        (expired.expiry, spec.expiry, spec.last_trade),
+        (None, None, None)
+    );
+    assert!(!expired.tradable);
+    let (_, front) = mock
+        .spec(&InstrumentId::new("ESZ6.CME").unwrap())
+        .await
+        .unwrap();
+    assert!(
+        front.expiry.is_some(),
+        "only expired months lose their dates"
+    );
+}

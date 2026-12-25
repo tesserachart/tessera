@@ -80,7 +80,7 @@ impl Concept for Atr {
                 Some(a) => Some((a * (period - 1.0) + r) / period),
                 None => {
                     sum += r;
-                    (i + 1 == p.period).then(|| sum / period)
+                    (i + 1 == p.period).then_some(sum / period)
                 }
             };
             atr.push(current);

@@ -75,6 +75,7 @@ pub struct MockConfig {
     pub keeps_trade_history: bool,
     pub refuses_replays: bool,
     pub lists_expired: bool,
+    pub dates_expired: bool,
     pub scenario: Option<Arc<dyn Scenario>>,
 }
 
@@ -90,6 +91,7 @@ impl MockConfig {
             keeps_trade_history: true,
             refuses_replays: false,
             lists_expired: true,
+            dates_expired: true,
             scenario: None,
         }
     }
@@ -106,6 +108,7 @@ impl std::fmt::Debug for MockConfig {
             .field("keeps_trade_history", &self.keeps_trade_history)
             .field("refuses_replays", &self.refuses_replays)
             .field("lists_expired", &self.lists_expired)
+            .field("dates_expired", &self.dates_expired)
             .field("scenario", &self.scenario.is_some())
             .finish()
     }
@@ -434,9 +437,18 @@ struct Expired {
     last_trade: Timestamp,
 }
 
+fn undated(mut instrument: Instrument, mut spec: ContractSpec) -> (Instrument, ContractSpec) {
+    instrument.expiry = None;
+    spec.expiry = None;
+    spec.last_trade = None;
+    spec.roll_date = None;
+    (instrument, spec)
+}
+
 fn expired_contracts(
     catalog: &Catalog,
     series: &HashMap<InstrumentId, Arc<RwLock<Series>>>,
+    dated: bool,
 ) -> HashMap<InstrumentId, Expired> {
     let mut out = HashMap::new();
     for product in catalog.products() {
@@ -460,6 +472,11 @@ fn expired_contracts(
                 break;
             };
             instrument.tradable = false;
+            let (instrument, spec) = if dated {
+                (instrument, spec)
+            } else {
+                undated(instrument, spec)
+            };
             out.insert(
                 instrument.id.clone(),
                 Expired {
@@ -675,7 +692,7 @@ impl MockMarket {
             })
             .collect();
 
-        let expired = expired_contracts(&catalog, &series);
+        let expired = expired_contracts(&catalog, &series, config.dates_expired);
         let continuous = continuous_fronts(&catalog);
         let (events, _) = broadcast::channel(16_384);
         Self {

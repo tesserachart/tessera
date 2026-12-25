@@ -342,6 +342,7 @@ The sim's knobs:
 | `TESSERA_TEST_STORED=<start>/<end>,…`             | Store the mock's prints of these spans before serving.                                            |
 | `TESSERA_TEST_REPLAY=refuse`                      | Refuse every tick replay.                                                                         |
 | `TESSERA_TEST_EXPIRED=unlisted`                   | The mock no longer lists its expired contracts, as on Rithmic (their prints are still refused).   |
+| `TESSERA_TEST_EXPIRED=undated`                    | The mock's expired contracts carry no expiry or last trade, as Rithmic sends them, and no orders. |
 | `TESSERA_TEST_MARKET_AFTER_MS`, `…_LOGIN_MS`      | Add the mock market late, or keep it logging in, for that long.                                   |
 | `TESSERA_TEST_LEVELS=live`                        | Level sources reach the network instead of the fake vendor (key `demo`).                          |
 | `TESSERA_TEST_FIRM`, `TESSERA_TEST_FIRM_ACCOUNTS` | A read-only prop firm login on the mock, and its accounts.                                        |

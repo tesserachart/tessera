@@ -64,6 +64,20 @@ export function hasExpired(spec: ContractSpecOutput['spec'], now: number): boole
   return spec.expiry !== null && spec.expiry < dateIn(now, spec.tz);
 }
 
+function undated(spec: ContractSpecOutput['spec']): boolean {
+  return spec.lastTrade === null && spec.expiry === null;
+}
+
+export function hasEnded({ instrument, spec }: ContractSpecOutput, now: number): boolean {
+  if (!undated(spec)) return hasExpired(spec, now);
+  return !instrument.tradable && datedParts(instrument.id) !== null;
+}
+
+function stillTrading(out: ContractSpecOutput, now: number): boolean {
+  if (undated(out.spec)) return datedParts(out.instrument.id) === null;
+  return !hasExpired(out.spec, now);
+}
+
 function laterContract(
   front: ContractSpecOutput,
   charted: { root: string; venue: string | null; month: Month },
@@ -82,12 +96,18 @@ interface FrontAnswer {
   unsure: boolean;
 }
 
+async function endedOnSecondLook(instrument: string, now: number, specOf: SpecOf): Promise<FrontAnswer | null> {
+  const again = await specOf(instrument);
+  if (again.kind === 'unsure') return { to: null, unsure: true };
+  return again.kind === 'found' && hasEnded(again.out, now) ? null : { to: null, unsure: false };
+}
+
 export async function frontMonthFor(instrument: string, now: number, specOf: SpecOf): Promise<FrontAnswer> {
   const none: FrontAnswer = { to: null, unsure: false };
   if (isReplay(instrument)) return none;
   const own = await specOf(instrument);
   if (own.kind === 'unsure') return { to: null, unsure: true };
-  if (own.kind === 'found' && !hasExpired(own.out.spec, now)) return none;
+  if (own.kind === 'found' && stillTrading(own.out, now)) return none;
   const root =
     own.kind === 'found' ? (own.out.spec.root ?? datedParts(instrument)?.root) : datedParts(instrument)?.root;
   if (!root) return none;
@@ -96,16 +116,14 @@ export async function frontMonthFor(instrument: string, now: number, specOf: Spe
   if (front.kind === 'unknown' || front.out.instrument.id === instrument) return none;
   if (hasExpired(front.out.spec, now)) return none;
   const frontMonth = monthOfExpiry(front.out.spec.expiry);
-  const month =
-    own.kind === 'found'
-      ? monthOfExpiry(own.out.spec.expiry)
-      : frontMonth
-        ? codedMonth(instrument, frontMonth.year)
-        : null;
-  if (!month) return none;
-  return laterContract(front.out, { root, venue: venueOf(instrument), month })
-    ? { to: front.out.instrument.id, unsure: false }
-    : none;
+  const ownMonth = own.kind === 'found' ? monthOfExpiry(own.out.spec.expiry) : null;
+  const month = ownMonth ?? (frontMonth ? codedMonth(instrument, frontMonth.year) : null);
+  if (!month || !laterContract(front.out, { root, venue: venueOf(instrument), month })) return none;
+  if (own.kind === 'found' && !hasEnded(own.out, now)) {
+    const kept = await endedOnSecondLook(instrument, now, specOf);
+    if (kept) return kept;
+  }
+  return { to: front.out.instrument.id, unsure: false };
 }
 
 export function rolledChart(c: ChartState, from: string, to: string): ChartState {

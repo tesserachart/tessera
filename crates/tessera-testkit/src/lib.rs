@@ -61,6 +61,7 @@ pub struct Fakes {
     pub mock_connected: bool,
     pub refuses_replays: bool,
     pub lists_expired: bool,
+    pub dates_expired: bool,
     pub stored: Vec<Span>,
     pub market_after: Option<Duration>,
     pub logs_in_after: Option<Duration>,
@@ -78,6 +79,7 @@ impl Default for Fakes {
             mock_connected: true,
             refuses_replays: false,
             lists_expired: true,
+            dates_expired: true,
             stored: Vec::new(),
             market_after: None,
             logs_in_after: None,
@@ -115,6 +117,7 @@ impl Fakes {
             cfg.keeps_trade_history = self.keeps_trade_history;
             cfg.refuses_replays = self.refuses_replays;
             cfg.lists_expired = self.lists_expired;
+            cfg.dates_expired = self.dates_expired;
             if let Some(tick) = self.tick {
                 cfg.tick_interval = tick;
             }

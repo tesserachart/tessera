@@ -74,6 +74,10 @@ fn expired_listed() -> bool {
     !std::env::var("TESSERA_TEST_EXPIRED").is_ok_and(|v| v == "unlisted")
 }
 
+fn expired_dated() -> bool {
+    !std::env::var("TESSERA_TEST_EXPIRED").is_ok_and(|v| v == "undated")
+}
+
 fn instant(text: &str, var: &str) -> Timestamp {
     Timestamp::parse(text.trim())
         .unwrap_or_else(|e| panic!("{var}: {text:?} is not an RFC 3339 instant: {e}"))
@@ -167,6 +171,7 @@ fn main() -> ExitCode {
                 keeps_trade_history: !trades_replayed(),
                 refuses_replays: replays_refused(),
                 lists_expired: expired_listed(),
+                dates_expired: expired_dated(),
                 stored: stored(),
                 market_after: millis("TESSERA_TEST_MARKET_AFTER_MS"),
                 logs_in_after: millis("TESSERA_TEST_MARKET_LOGIN_MS"),
