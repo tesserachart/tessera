@@ -3,7 +3,7 @@ import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, rmSync } from 
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { Session, until } from './webdriver.ts';
+import { Session, until, untilSaying } from './webdriver.ts';
 import { osWindows, type OsWindow } from './x11.ts';
 
 export interface Binaries {
@@ -78,7 +78,9 @@ export class Desktop {
     const screen = `${String(SCREEN.width)}x${String(SCREEN.height)}x24`;
     const children = [group('Xvfb', [display, '-screen', '0', screen, '-nolisten', 'tcp'], process.env, log)];
     await until(`the X display ${display}`, () => Promise.resolve(existsSync(`/tmp/.X11-unix/X${display.slice(1)}`)));
-    children.push(group('openbox', ['--sm-disable'], env, log));
+    const wmReady = join(profile, 'window-manager-ready');
+    children.push(group('openbox', ['--sm-disable', '--startup', `touch ${wmReady}`], env, log));
+    await until('the window manager', () => Promise.resolve(existsSync(wmReady)));
     const port = await freePort();
     const nativePort = await freePort();
     children.push(
@@ -110,6 +112,11 @@ export class Desktop {
           !document.querySelector('.t-sh-splash')`,
       ),
     );
+    await untilSaying('the window manager to list every app window', async () => {
+      const handles = (await session.handles()).length;
+      const listed = this.windows().length;
+      return listed === handles ? { listed } : `it lists ${String(listed)} of the app's ${String(handles)}`;
+    });
     return session;
   }
 

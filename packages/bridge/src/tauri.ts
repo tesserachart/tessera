@@ -215,8 +215,8 @@ export function makeTauriBridge(): Bridge {
   };
 }
 
-async function logicalBounds(win: Pick<Window, 'outerPosition' | 'outerSize' | 'scaleFactor'>): Promise<WindowBounds> {
-  const [pos, size, scale] = await Promise.all([win.outerPosition(), win.outerSize(), win.scaleFactor()]);
+async function logicalBounds(win: Pick<Window, 'outerPosition' | 'innerSize' | 'scaleFactor'>): Promise<WindowBounds> {
+  const [pos, size, scale] = await Promise.all([win.outerPosition(), win.innerSize(), win.scaleFactor()]);
   const f = scale > 0 ? scale : 1;
   return {
     x: Math.round(pos.x / f),

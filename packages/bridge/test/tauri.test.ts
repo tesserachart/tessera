@@ -42,6 +42,8 @@ beforeEach(() => {
         case 'plugin:window|outer_position':
           return { x: 80, y: 120 };
         case 'plugin:window|outer_size':
+          return { width: 80, height: 120 };
+        case 'plugin:window|inner_size':
           return { width: 1800, height: 1400 };
         case 'plugin:window|scale_factor':
           return 2;
@@ -119,7 +121,7 @@ describe('Tauri bridge', () => {
     });
   });
 
-  it('opens one window per tile, focuses it when asked again, and reports its bounds in logical pixels', async () => {
+  it('opens one window per tile, focuses it when asked again, and reports the size it opens windows at in logical pixels', async () => {
     const bridge = makeTauriBridge();
     expect(await bridge.openWindow({ kind: 'chart', id: 'pop chart.2', title: 'NQ Z6' })).toBe(true);
     expect(await bridge.openWindow({ kind: 'chart', id: 'pop chart.2', title: 'NQ Z6' })).toBe(true);
